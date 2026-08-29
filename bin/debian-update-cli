@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # --- [ debian-update-cli: Main Upgrade Terminal Suite ] ---
 
+set -euo pipefail
+
 export NEEDRESTART_MODE=a
 
-CURRENT_VERSION="0.11.2"
+CURRENT_VERSION="0.11.5"
 GITHUB_REPO="tux/debian-update"
 
 BOLD="\033[1m"
@@ -74,49 +76,19 @@ except Exception:
     fi
 }
 
-# --- [ Held-Back Package Inspection ] ---
-check_held_back_packages() {
-    local held_pkgs=()
-
-    while read -r pkg; do
-        [ -n "$pkg" ] && held_pkgs+=("$pkg")
-    done < <(apt-mark showhold 2>/dev/null || true)
-
-    while read -r pkg; do
-        if [ -n "$pkg" ] && [[ ! " ${held_pkgs[*]:-} " =~ " ${pkg} " ]]; then
-            held_pkgs+=("$pkg")
+# --- [ Passive Secure Boot Check Helper ] ---
+is_secure_boot_enabled() {
+    for sb_var in /sys/firmware/efi/efivars/SecureBoot-*; do
+        if [ -f "$sb_var" ]; then
+            local val
+            val=$(od -An -t u1 "$sb_var" 2>/dev/null | awk '{print $NF}' || echo "0")
+            if [ "$val" = "1" ]; then
+                return 0
+            fi
         fi
-    done < <(apt-get -s upgrade 2>/dev/null | awk '/The following packages have been kept back:/{flag=1; next} /^[A-Z]/{flag=0} flag {print}' | tr -s ' ' '\n' | grep -v '^$' || true)
-
-    if [ ${#held_pkgs[@]} -eq 0 ]; then
-        return 0
-    fi
-
-    local sim_output
-    sim_output=$(apt-get -s install "${held_pkgs[@]}" 2>&1 || true)
-
-    local has_removals=0
-    if echo "$sim_output" | grep -iE "(REMOVED|REMOVING|fjernes)" >/dev/null 2>&1; then
-        has_removals=1
-    fi
-
-    local has_unmet=0
-    if echo "$sim_output" | grep -iE "(unmet dependencies|uoppfylte)" >/dev/null 2>&1; then
-        has_unmet=1
-    fi
-
-    if [ $has_removals -eq 1 ] || [ $has_unmet -eq 1 ]; then
-        echo -e "${YELLOW}$(_ HELD_SKIPPED_RISK)${RESET}"
-    else
-        local pkgs_str
-        pkgs_str=$(IFS=", "; echo "${held_pkgs[*]}")
-        echo -e "${GREEN}$(_ HELD_SAFE_OFFER packages="$pkgs_str")${RESET}"
-        read -r -p "$(_ PROMPT_INSTALL_SAFE_HELD)" REPLY || REPLY="Y"
-        REPLY=${REPLY:-Y}
-        if [[ "$REPLY" =~ ^[YyJjSsOo]$ ]]; then
-            sudo NEEDRESTART_MODE=a apt-get install -y "${held_pkgs[@]}"
-        fi
-    fi
+        break
+    done
+    return 1
 }
 
 # --- [ Main Upgrade Routine ] ---
@@ -144,10 +116,7 @@ if os.path.exists(status_file):
             d = json.load(f)
             sources = [(_("CAT_APT"), d.get("apt_updates", [])),
                        (_("CAT_FLATPAK"), d.get("flatpak_updates", [])),
-                       (_("CAT_SNAP"), d.get("snap_updates", [])),
-                       (_("CAT_APPIMAGES"), d.get("appimage_updates", [])),
-                       (_("CAT_DEBGET"), d.get("debget_updates", [])),
-                       (_("HELD_BACK_MANUAL"), d.get("apt_held_back", []))]
+                       (_("CAT_SNAP"), d.get("snap_updates", []))]
             has_up = False
             for name, pkgs in sources:
                 if pkgs:
@@ -179,8 +148,6 @@ if os.path.exists(status_file):
         echo -e "${YELLOW}$(_ CHECKING_APT_LISTBUGS)${RESET}"
     fi
 
-    check_held_back_packages
-
     sudo NEEDRESTART_MODE=a apt upgrade
 
     # 2. Flatpak Packages
@@ -196,49 +163,18 @@ if os.path.exists(status_file):
         sudo snap refresh || true
     fi
 
-    # 4. AppImages
-    if command -v am >/dev/null 2>&1 || command -v appimageupdatetool >/dev/null 2>&1; then
-        echo -e "\n${BLUE}${BOLD}$(_ UPGRADING_APPIMAGES)${RESET}"
-        if command -v am >/dev/null 2>&1; then
-            echo -e "${GREEN}$(_ UPDATING_APPIMAGES_AM)${RESET}"
-            timeout 60s am update || echo -e "${YELLOW}$(_ AM_TIMEOUT)${RESET}"
-        elif command -v appimageupdatetool >/dev/null 2>&1; then
-            echo -e "${GREEN}$(_ UPDATING_APPIMAGES_TOOL)${RESET}"
-            local search_dirs=()
-            [ -d /opt/appimages ] && search_dirs+=(/opt/appimages)
-            search_dirs+=(/home/* /root)
-            find "${search_dirs[@]}" -maxdepth 3 \( -name "*.AppImage" -o -name "*.appimage" \) 2>/dev/null | while read -r img; do
-                [ -f "$img" ] || continue
-                echo "$(_ CHECKING_APPIMAGE img="$img")"
-                timeout 15s appimageupdatetool --overwrite "$img" || true
-            done
+    # 4. Internal Secure Boot Kernel & Module Signing (Silent if SB disabled or already signed)
+    if is_secure_boot_enabled; then
+        local signer_script="/usr/share/debian-update/lib/debian-update-sign"
+        if [ ! -f "$signer_script" ]; then
+            signer_script="$(dirname "$(readlink -f "$0")")/../lib/debian-update-sign"
+        fi
+        if [ -f "$signer_script" ]; then
+            sudo "$signer_script" || true
         fi
     fi
 
-    # 5. Third-Party .deb Packages (deb-get)
-    if command -v deb-get >/dev/null 2>&1; then
-        echo -e "\n${BLUE}${BOLD}$(_ UPGRADING_DEBGET)${RESET}"
-        echo -e "${GREEN}$(_ REFRESHING_DEBGET)${RESET}"
-        sudo deb-get update >/dev/null 2>&1 || true
-
-        local debget_pkgs=()
-        while read -r pkg; do
-            [ -n "$pkg" ] && debget_pkgs+=("$pkg")
-        done < <(deb-get list 2>/dev/null | grep -i "upgradeable" | awk '{print $1}' || true)
-
-        if [ ${#debget_pkgs[@]} -gt 0 ]; then
-            local pkgs_str=$(IFS=", "; echo "${debget_pkgs[*]}")
-            echo -e "${GREEN}$(_ CAT_DEBGET): ${pkgs_str}${RESET}"
-            read -r -p "$(_ PROMPT_UPGRADE_DEBGET)" REPLY || REPLY="N"
-            if [[ "$REPLY" =~ ^[YyJjSsOo]$ ]]; then
-                timeout 60s sudo NEEDRESTART_MODE=a deb-get install "${debget_pkgs[@]}" || echo -e "${YELLOW}$(_ DEBGET_TIMEOUT)${RESET}"
-            fi
-        else
-            echo -e "${GREEN}$(_ NO_PENDING_UPDATES)${RESET}"
-        fi
-    fi
-
-    # Maintenance & Cleanup
+    # 5. Maintenance & Cleanup
     echo -e "\n${BLUE}${BOLD}$(_ SYSTEM_CLEANUP_TITLE)${RESET}"
     read -r -p "$(_ PROMPT_CLEANUP)" REPLY || REPLY="N"
     if [[ "$REPLY" =~ ^[YyJjSsOo]$ ]]; then

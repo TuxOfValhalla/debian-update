@@ -11,17 +11,13 @@ TMP_DIR=$(mktemp -d /tmp/debian-update-check.XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "false" > "$TMP_DIR/snap_installed"
-echo "false" > "$TMP_DIR/debget_installed"
-echo "false" > "$TMP_DIR/appimage_installed"
 
 # --- [ Parallel Package Managers Check ] ---
 
 # 1. APT
 (
     if command -v apt-get >/dev/null 2>&1; then
-        timeout 30s apt-get update -qq >/dev/null 2>&1 || true
-        timeout 10s apt-get -s dist-upgrade 2>/dev/null | grep -E '^Inst ' | awk '{print $2}' > "$TMP_DIR/apt_updates" || true
-        timeout 5s apt-mark showhold 2>/dev/null > "$TMP_DIR/apt_held" || true
+        timeout 10s apt-get -s upgrade 2>/dev/null | grep -E '^Inst ' | awk '{print $2}' > "$TMP_DIR/apt_updates" || true
     fi
 ) &
 
@@ -40,58 +36,40 @@ echo "false" > "$TMP_DIR/appimage_installed"
     fi
 ) &
 
-# 4. AppImage
-(
-    if command -v am >/dev/null 2>&1; then
-        echo "true" > "$TMP_DIR/appimage_installed"
-        timeout 20s am list --upgradable 2>/dev/null > "$TMP_DIR/appimage_updates" || true
-    elif command -v appimageupdatetool >/dev/null 2>&1; then
-        echo "true" > "$TMP_DIR/appimage_installed"
-        timeout 15s find /home/* /root /opt/appimages -maxdepth 3 \( -name "*.AppImage" -o -name "*.appimage" \) 2>/dev/null | while read -r img; do
-            [ -f "$img" ] || continue
-            if timeout 5s appimageupdatetool -check-for-update "$img" >/dev/null 2>&1; then
-                basename "$img" >> "$TMP_DIR/appimage_updates"
-            fi
-        done || true
-    fi
-) &
-
-# 5. deb-get
-(
-    if command -v deb-get >/dev/null 2>&1; then
-        echo "true" > "$TMP_DIR/debget_installed"
-        timeout 20s deb-get update >/dev/null 2>&1 || true
-        timeout 10s deb-get list 2>/dev/null | grep -i "upgradeable" | awk '{print $1}' > "$TMP_DIR/debget_updates" || true
-    fi
-) &
-
 wait
 
-# --- [ Status Cache Export ] ---
+# --- [ Status Cache Export & Passive Secure Boot Detection ] ---
 
 REBOOT_REQ="false"
 [ -f /var/run/reboot-required ] || [ -f /run/reboot-required ] && REBOOT_REQ="true"
 
+# Passive Secure Boot check via sysfs efivars (read-only, no external commands)
 SB_STATE="disabled"
-if command -v mokutil >/dev/null 2>&1; then
-    if mokutil --sb-state 2>/dev/null | grep -qi "enabled"; then
-        SB_STATE="enabled"
+for sb_var in /sys/firmware/efi/efivars/SecureBoot-*; do
+    if [ -f "$sb_var" ]; then
+        sb_val=$(od -An -t u1 "$sb_var" 2>/dev/null | awk '{print $NF}')
+        if [ "$sb_val" = "1" ]; then
+            SB_STATE="enabled"
+        fi
     fi
-fi
+    break
+done
 
 APT_UPDATES_RAW=$(cat "$TMP_DIR/apt_updates" 2>/dev/null || true)
-HELD_BACK_RAW=$(cat "$TMP_DIR/apt_held" 2>/dev/null || true)
 FLATPAK_UPDATES_RAW=$(cat "$TMP_DIR/flatpak_updates" 2>/dev/null || true)
 SNAP_UPDATES_RAW=$(cat "$TMP_DIR/snap_updates" 2>/dev/null || true)
 SNAP_INSTALLED=$(cat "$TMP_DIR/snap_installed")
-APPIMAGE_UPDATES_RAW=$(cat "$TMP_DIR/appimage_updates" 2>/dev/null || true)
-APPIMAGE_INSTALLED=$(cat "$TMP_DIR/appimage_installed")
-DEBGET_UPDATES_RAW=$(cat "$TMP_DIR/debget_updates" 2>/dev/null || true)
-DEBGET_INSTALLED=$(cat "$TMP_DIR/debget_installed")
 
-export APT_UPDATES_RAW HELD_BACK_RAW FLATPAK_UPDATES_RAW SNAP_UPDATES_RAW SNAP_INSTALLED
-export APPIMAGE_UPDATES_RAW APPIMAGE_INSTALLED DEBGET_UPDATES_RAW DEBGET_INSTALLED
-export REBOOT_REQ SB_STATE STATUS_FILE
+# NVIDIA version check
+NVIDIA_ACTIVE_VER=""
+if [ -f "/sys/module/nvidia/version" ]; then
+    NVIDIA_ACTIVE_VER=$(cat /sys/module/nvidia/version 2>/dev/null || true)
+elif [ -f "/proc/driver/nvidia/version" ]; then
+    NVIDIA_ACTIVE_VER=$(head -n 1 /proc/driver/nvidia/version | awk '{print $8}' 2>/dev/null || true)
+fi
+
+export APT_UPDATES_RAW FLATPAK_UPDATES_RAW SNAP_UPDATES_RAW SNAP_INSTALLED
+export REBOOT_REQ SB_STATE STATUS_FILE NVIDIA_ACTIVE_VER
 
 python3 - << 'PYJSON'
 import os, json, time
@@ -103,15 +81,11 @@ def to_list(env_key):
 now_dt = datetime.now(timezone.utc)
 data = {
     "apt_updates": to_list("APT_UPDATES_RAW"),
-    "apt_held_back": to_list("HELD_BACK_RAW"),
     "flatpak_updates": to_list("FLATPAK_UPDATES_RAW"),
     "snap_updates": to_list("SNAP_UPDATES_RAW"),
     "snap_installed": os.environ.get("SNAP_INSTALLED", "false").lower() == "true",
-    "appimage_updates": to_list("APPIMAGE_UPDATES_RAW"),
-    "appimage_installed": os.environ.get("APPIMAGE_INSTALLED", "false").lower() == "true",
-    "debget_updates": to_list("DEBGET_UPDATES_RAW"),
-    "debget_installed": os.environ.get("DEBGET_INSTALLED", "false").lower() == "true",
     "reboot_required": os.environ.get("REBOOT_REQ", "false").lower() == "true",
+    "nvidia_driver_version": os.environ.get("NVIDIA_ACTIVE_VER", ""),
     "secure_boot": {
         "state": os.environ.get("SB_STATE", "disabled"),
         "warnings": []
@@ -127,5 +101,8 @@ with open(tmp_file, "w") as f:
     json.dump(data, f, indent=2)
 
 os.replace(tmp_file, status_file)
-os.chmod(status_file, 0o666)
+try:
+    os.chmod(status_file, 0o666)
+except OSError:
+    pass
 PYJSON

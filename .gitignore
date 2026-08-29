@@ -1,3 +1,5 @@
 *.deb
 status.json
 *.tmp
+__pycache__/
+*.pyc

@@ -3,24 +3,23 @@
 
 set -euo pipefail
 
-DEV_DIR="/home/tux/development/debian-update"
-VERSION="0.11.2-1"
+SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VERSION="0.11.5-1"
 PKG_NAME="debian-update_${VERSION}_all"
 BUILD_ROOT="/tmp/${PKG_NAME}"
-GENERIC_DEB="${DEV_DIR}/debian-update.deb"
-VERSIONED_DEB="${DEV_DIR}/releases/debian-update_${VERSION}_all.deb"
-SRC_DIR="${DEV_DIR}"
+GENERIC_DEB="${SRC_DIR}/debian-update.deb"
+VERSIONED_DEB="${SRC_DIR}/releases/debian-update_${VERSION}_all.deb"
 
 echo "==> Preparing package structure in /tmp for v${VERSION}..."
 rm -rf "${BUILD_ROOT}"
-mkdir -p "${BUILD_ROOT}"/{DEBIAN,usr/bin,usr/lib/debian-update,usr/share/debian-update/lib,usr/share/debian-update/locales,usr/share/applications,usr/share/icons/hicolor/128x128/apps,usr/share/doc/debian-update,usr/lib/systemd/system,etc/polkit-1/rules.d} "${DEV_DIR}/releases"
+mkdir -p "${BUILD_ROOT}"/{DEBIAN,usr/bin,usr/lib/debian-update,usr/share/debian-update/lib,usr/share/debian-update/locales,usr/share/applications,usr/share/icons/hicolor/128x128/apps,usr/share/doc/debian-update,usr/lib/systemd/system,etc/polkit-1/rules.d} "${SRC_DIR}/releases"
 
 # --- [ File Operations ] ---
 echo "==> Copying application files..."
 cp "${SRC_DIR}/bin/debian-update-cli" "${BUILD_ROOT}/usr/bin/"
-cp "${SRC_DIR}/bin/debian-update-debget" "${BUILD_ROOT}/usr/bin/"
 cp "${SRC_DIR}/lib/debian-update-tray" "${BUILD_ROOT}/usr/lib/debian-update/"
 cp "${SRC_DIR}/lib/check_backend.sh" "${BUILD_ROOT}/usr/share/debian-update/lib/"
+cp "${SRC_DIR}/lib/debian-update-sign" "${BUILD_ROOT}/usr/share/debian-update/lib/"
 cp "${SRC_DIR}/lib/debian_update_i18n.py" "${BUILD_ROOT}/usr/share/debian-update/lib/"
 cp "${SRC_DIR}"/locales/*.json "${BUILD_ROOT}/usr/share/debian-update/locales/"
 cp "${SRC_DIR}/desktop/debian-update-tray.desktop" "${BUILD_ROOT}/usr/share/applications/"
@@ -40,12 +39,12 @@ Section: admin
 Priority: optional
 Architecture: all
 Maintainer: tux <tux@localhost>
-Depends: python3, python3-pyqt5, python3-pyqt5.qtsvg, systemd, needrestart
-Recommends: flatpak, deb-get, apt-listbugs, mokutil, sbsigntool
-Suggests: snapd, am, appimageupdatetool
+Depends: python3:any, python3-pyqt5, python3-pyqt5.qtsvg
+Recommends: needrestart, flatpak, apt-listbugs, sbsigntool
+Suggests: snapd
 Description: System tray indicator and CLI upgrade suite for Debian Testing/Sid
  A lightweight system tray applet and CLI suite for Debian.
- Periodically checks APT, Flatpak, Snap, AppImages & 3rd-party .deb (deb-get) via systemd,
+ Periodically checks APT, Flatpak & Snap via systemd,
  verifies Secure Boot and kernel/NVIDIA signatures, safely upgrades packages,
  and cleans orphan dependencies.
 CONTROL_EOF
@@ -102,9 +101,9 @@ echo "==> Setting permissions..."
 find "${BUILD_ROOT}" -type d -exec chmod 755 {} \;
 find "${BUILD_ROOT}" -type f -exec chmod 644 {} \;
 chmod 755 "${BUILD_ROOT}/usr/bin/debian-update-cli"
-chmod 755 "${BUILD_ROOT}/usr/bin/debian-update-debget"
 chmod 755 "${BUILD_ROOT}/usr/lib/debian-update/debian-update-tray"
 chmod 755 "${BUILD_ROOT}/usr/share/debian-update/lib/check_backend.sh"
+chmod 755 "${BUILD_ROOT}/usr/share/debian-update/lib/debian-update-sign"
 chmod 755 "${BUILD_ROOT}/DEBIAN/postinst"
 chmod 755 "${BUILD_ROOT}/DEBIAN/prerm"
 

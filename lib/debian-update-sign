@@ -1,0 +1,242 @@
+#!/usr/bin/env bash
+# --- [ debian-update-sign: Internal Secure Boot Kernel & Module Signer ] ---
+
+set -euo pipefail
+
+# 1. Passive Secure Boot Check (100% silent if disabled or not UEFI)
+is_secure_boot_enabled() {
+    for sb_var in /sys/firmware/efi/efivars/SecureBoot-*; do
+        if [ -f "$sb_var" ]; then
+            local val
+            val=$(od -An -t u1 "$sb_var" 2>/dev/null | awk '{print $NF}' || echo "0")
+            if [ "$val" = "1" ]; then
+                return 0
+            fi
+        fi
+        break
+    done
+    return 1
+}
+
+if ! is_secure_boot_enabled; then
+    # Completely silent on non-Secure Boot systems
+    exit 0
+fi
+
+# 2. Intelligent Key Discovery on STANDARD System Locations ONLY
+SIGNING_KEY=""
+SIGNING_CERT=""
+
+# Check /etc/dkms/framework.conf or framework.conf.d first
+if [ -f /etc/dkms/framework.conf ]; then
+    conf_key=$(grep -E '^\s*mok_signing_key=' /etc/dkms/framework.conf 2>/dev/null | cut -d= -f2 | tr -d '"' | tr -d "'" || true)
+    conf_cert=$(grep -E '^\s*mok_certificate=' /etc/dkms/framework.conf 2>/dev/null | cut -d= -f2 | tr -d '"' | tr -d "'" || true)
+    if [ -n "$conf_key" ] && [ -f "$conf_key" ] && [ -n "$conf_cert" ] && [ -f "$conf_cert" ]; then
+        SIGNING_KEY="$conf_key"
+        SIGNING_CERT="$conf_cert"
+    fi
+fi
+
+# Standard system search paths (NO custom or foreign disks)
+if [ -z "$SIGNING_KEY" ]; then
+    STANDARD_PAIRS=(
+        "/var/lib/dkms/mok.key:/var/lib/dkms/mok.pub"
+        "/var/lib/dkms/mok.key:/var/lib/dkms/mok.der"
+        "/var/lib/shim-signed/mok/MOK.priv:/var/lib/shim-signed/mok/MOK.der"
+        "/var/lib/shim-signed/mok/MOK.priv:/var/lib/shim-signed/mok/MOK.pem"
+        "/etc/debian-update/mok.key:/etc/debian-update/mok.pub"
+    )
+
+    for pair in "${STANDARD_PAIRS[@]}"; do
+        key_path="${pair%%:*}"
+        cert_path="${pair##*:}"
+        if [ -f "$key_path" ] && [ -f "$cert_path" ]; then
+            SIGNING_KEY="$key_path"
+            SIGNING_CERT="$cert_path"
+            break
+        fi
+    done
+fi
+
+if [ -z "$SIGNING_KEY" ] || [ -z "$SIGNING_CERT" ]; then
+    # No standard keys found; exit cleanly without error or prompting
+    exit 0
+fi
+
+# Extract Certificate Subject/CN to match against existing signatures
+CERT_CN=""
+if command -v openssl >/dev/null 2>&1; then
+    CERT_CN=$(openssl x509 -inform DER -in "$SIGNING_CERT" -noout -subject 2>/dev/null | sed 's/.*CN\s*=\s*//' | cut -d/ -f1 | tr -d '\r\n' || true)
+    if [ -z "$CERT_CN" ]; then
+        CERT_CN=$(openssl x509 -inform PEM -in "$SIGNING_CERT" -noout -subject 2>/dev/null | sed 's/.*CN\s*=\s*//' | cut -d/ -f1 | tr -d '\r\n' || true)
+    fi
+fi
+[ -z "$CERT_CN" ] && CERT_CN="DKMS module signing key"
+
+# 3. Locate sign-file and modinfo binaries
+SIGN_FILE_BIN=""
+for candidate in \
+    "$(find /usr/lib/linux-kbuild-*/scripts/sign-file 2>/dev/null | sort -V | tail -n 1)" \
+    "/usr/src/linux-headers-$(uname -r)/scripts/sign-file" \
+    "/usr/bin/kmodsign" \
+    "$(which sign-file 2>/dev/null || true)"; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+        SIGN_FILE_BIN="$candidate"
+        break
+    fi
+done
+
+MODINFO_BIN=""
+for c in "/usr/sbin/modinfo" "/sbin/modinfo" "/usr/bin/modinfo" "/bin/kmod" "$(which modinfo 2>/dev/null || true)"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then
+        MODINFO_BIN="$c"
+        break
+    fi
+done
+
+# 4. Check for Unsigned Modules
+module_dirs=()
+for d in /lib/modules/*/updates /lib/modules/*/extra; do
+    [ -d "$d" ] && module_dirs+=("$d")
+done
+
+unsigned_modules=()
+if [ -n "$SIGN_FILE_BIN" ] && [ ${#module_dirs[@]} -gt 0 ]; then
+    while read -r mod; do
+        [ -f "$mod" ] || continue
+        
+        is_signed=false
+        if [ -n "$MODINFO_BIN" ]; then
+            mod_signer=""
+            if [ "$MODINFO_BIN" = "/bin/kmod" ] || [ "$MODINFO_BIN" = "/usr/bin/kmod" ]; then
+                mod_signer=$("$MODINFO_BIN" modinfo -F signer "$mod" 2>/dev/null || true)
+            else
+                mod_signer=$("$MODINFO_BIN" -F signer "$mod" 2>/dev/null || true)
+            fi
+            if [ -n "$mod_signer" ]; then
+                is_signed=true
+            fi
+        fi
+
+        if [ "$is_signed" = "false" ]; then
+            case "$mod" in
+                *.ko)
+                    if grep -q "~Module signature append~" "$mod" 2>/dev/null; then
+                        is_signed=true
+                    fi
+                    ;;
+            esac
+        fi
+
+        if [ "$is_signed" = "false" ]; then
+            unsigned_modules+=("$mod")
+        fi
+    done < <(find "${module_dirs[@]}" -type f \( -name "*.ko" -o -name "*.ko.xz" -o -name "*.ko.zst" -o -name "*.ko.gz" \) 2>/dev/null | sort -u || true)
+fi
+
+# 5. Check for Unsigned Kernels
+unsigned_kernels=()
+if command -v sbsign >/dev/null 2>&1; then
+    for kern in /boot/vmlinuz-*; do
+        [ -f "$kern" ] || continue
+        
+        if command -v sbverify >/dev/null 2>&1; then
+            sb_out=$(sbverify --list "$kern" 2>/dev/null || true)
+            if [ -n "$sb_out" ] && echo "$sb_out" | grep -qiE "($CERT_CN|DKMS module signing key|Debian Secure Boot)"; then
+                # Kernel is already signed
+                continue
+            fi
+        fi
+
+        unsigned_kernels+=("$kern")
+    done
+fi
+
+# 6. If everything is already signed, exit completely silently
+if [ ${#unsigned_modules[@]} -eq 0 ] && [ ${#unsigned_kernels[@]} -eq 0 ]; then
+    exit 0
+fi
+
+# --- [ Localization helper for active signing phase ] ---
+I18N_PY="/usr/share/debian-update/lib/debian_update_i18n.py"
+if [ ! -f "$I18N_PY" ]; then
+    I18N_PY="$(dirname "$(readlink -f "$0")")/debian_update_i18n.py"
+fi
+
+_() {
+    if [ -f "$I18N_PY" ]; then
+        python3 "$I18N_PY" "$@"
+    else
+        echo "$1"
+    fi
+}
+
+echo -e "\n\033[1;34m\033[1m$(_ SIGNING_MODULES)\033[0m"
+
+# 7. Perform Signing on Unsigned Modules
+if [ ${#unsigned_modules[@]} -gt 0 ] && [ -n "$SIGN_FILE_BIN" ]; then
+    for mod in "${unsigned_modules[@]}"; do
+        case "$mod" in
+            *.ko.xz)
+                if command -v xz >/dev/null 2>&1; then
+                    xz -d "$mod"
+                    raw_mod="${mod%.xz}"
+                    "$SIGN_FILE_BIN" sha256 "$SIGNING_KEY" "$SIGNING_CERT" "$raw_mod" 2>/dev/null || true
+                    xz -z "$raw_mod"
+                fi
+                ;;
+            *.ko.zst)
+                if command -v zstd >/dev/null 2>&1; then
+                    zstd -d --rm "$mod" 2>/dev/null || true
+                    raw_mod="${mod%.zst}"
+                    "$SIGN_FILE_BIN" sha256 "$SIGNING_KEY" "$SIGNING_CERT" "$raw_mod" 2>/dev/null || true
+                    zstd -q --rm "$raw_mod" 2>/dev/null || true
+                fi
+                ;;
+            *.ko.gz)
+                if command -v gzip >/dev/null 2>&1; then
+                    gunzip "$mod"
+                    raw_mod="${mod%.gz}"
+                    "$SIGN_FILE_BIN" sha256 "$SIGNING_KEY" "$SIGNING_CERT" "$raw_mod" 2>/dev/null || true
+                    gzip -9 "$raw_mod"
+                fi
+                ;;
+            *.ko)
+                "$SIGN_FILE_BIN" sha256 "$SIGNING_KEY" "$SIGNING_CERT" "$mod" 2>/dev/null || true
+                ;;
+        esac
+    done
+fi
+
+# 8. Perform Signing on Unsigned Kernels
+if [ ${#unsigned_kernels[@]} -gt 0 ] && command -v sbsign >/dev/null 2>&1; then
+    pem_cert="$SIGNING_CERT"
+    temp_pem=""
+    if [[ "$SIGNING_CERT" =~ \.(der|pub)$ ]]; then
+        temp_pem=$(mktemp /tmp/sb_cert.XXXXXX.pem)
+        if openssl x509 -inform DER -in "$SIGNING_CERT" -out "$temp_pem" 2>/dev/null; then
+            pem_cert="$temp_pem"
+        elif openssl x509 -inform PEM -in "$SIGNING_CERT" -out "$temp_pem" 2>/dev/null; then
+            pem_cert="$temp_pem"
+        else
+            rm -f "$temp_pem"
+            pem_cert=""
+        fi
+    fi
+
+    if [ -n "$pem_cert" ]; then
+        for kern in "${unsigned_kernels[@]}"; do
+            tmp_signed="${kern}.signed"
+            if sbsign --key "$SIGNING_KEY" --cert "$pem_cert" --output "$tmp_signed" "$kern" 2>/dev/null; then
+                if [ -f "$tmp_signed" ] && [ -s "$tmp_signed" ]; then
+                    mv "$tmp_signed" "$kern"
+                fi
+            fi
+            rm -f "$tmp_signed" 2>/dev/null || true
+        done
+    fi
+
+    [ -n "$temp_pem" ] && rm -f "$temp_pem" 2>/dev/null || true
+fi
+
+exit 0

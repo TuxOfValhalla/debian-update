@@ -9,8 +9,8 @@ import time
 import re
 import shutil
 from PyQt5.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QAction, QActionGroup
-from PyQt5.QtGui import QIcon, QPixmap, QPainter, QColor, QBrush, QPen, QFont
-from PyQt5.QtCore import QFileSystemWatcher, QTimer, Qt, QRectF
+from PyQt5.QtGui import QIcon, QPixmap, QPainter, QColor, QBrush, QPen, QFont, QDesktopServices
+from PyQt5.QtCore import QFileSystemWatcher, QTimer, Qt, QRectF, QUrl
 
 sys.path.insert(0, "/usr/share/debian-update/lib")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
@@ -21,11 +21,43 @@ except ImportError:
         return key
 
 STATUS_FILE = "/var/cache/debian-update/status.json"
+CONFIG_FILE = os.path.expanduser("~/.config/debian-update/config.json")
+KOFI_URL = "https://ko-fi.com/tuxofvalhalla"
 ICON_OK = "/usr/share/icons/hicolor/128x128/apps/debian-update-ok.png"
 ICON_PENDING = "/usr/share/icons/hicolor/128x128/apps/debian-update-pending.png"
 ICON_CHECKING = "/usr/share/icons/hicolor/128x128/apps/debian-update-checking.png"
 
 # --- [ Helper Functions ] ---
+def should_show_kofi_link():
+    now = time.time()
+    first_seen = None
+    cfg = {}
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+                first_seen = cfg.get("first_installed_ts")
+        except Exception:
+            cfg = {}
+
+    if first_seen is None:
+        first_seen = now
+        cfg["first_installed_ts"] = first_seen
+        try:
+            os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=2)
+        except Exception:
+            pass
+
+    elapsed = max(0, now - float(first_seen))
+    # Active in the first 24 hours (86400 seconds)
+    if elapsed < 86400:
+        return True
+
+    # Active for 24 hours every 30 days (30 * 86400 = 2592000 seconds)
+    cycle_pos = elapsed % (30 * 86400)
+    return cycle_pos < 86400
 def get_time_since_last_check(data):
     if not data or "last_check_ts" not in data:
         if os.path.exists(STATUS_FILE):
@@ -183,13 +215,10 @@ class DebianUpdateTray(QSystemTrayIcon):
         apt_list = data.get("apt_updates", []) if data else []
         flatpak_list = data.get("flatpak_updates", []) if data else []
         snap_list = data.get("snap_updates", []) if data else []
-        appimage_list = data.get("appimage_updates", []) if data else []
-        debget_list = data.get("debget_updates", []) if data else []
-        held_list = data.get("apt_held_back", []) if data else []
         reboot_req = data.get("reboot_required", False) if data else False
         nvidia_mismatch = data.get("nvidia_gl_mismatch", False) if data else False
 
-        total_updates = len(apt_list) + len(flatpak_list) + len(snap_list) + len(appimage_list) + len(debget_list)
+        total_updates = len(apt_list) + len(flatpak_list) + len(snap_list)
 
         if nvidia_mismatch:
             if not self.is_pulsing:
@@ -203,11 +232,8 @@ class DebianUpdateTray(QSystemTrayIcon):
             if apt_list: details.append(f"{_('CAT_APT')}: {len(apt_list)}")
             if flatpak_list: details.append(f"{_('CAT_FLATPAK')}: {len(flatpak_list)}")
             if snap_list: details.append(f"{_('CAT_SNAP')}: {len(snap_list)}")
-            if appimage_list: details.append(f"{_('CAT_APPIMAGES')}: {len(appimage_list)}")
-            if debget_list: details.append(f"{_('CAT_DEBGET')}: {len(debget_list)}")
             if details:
                 tooltip += "\n• " + "\n• ".join(details)
-            if held_list: tooltip += f"\n• " + _("TOOLTIP_HELD", count=len(held_list))
             if reboot_req: tooltip += "\n" + _("TOOLTIP_REBOOT")
             self.setToolTip(tooltip)
         else:
@@ -227,11 +253,8 @@ class DebianUpdateTray(QSystemTrayIcon):
         apt_list = data.get("apt_updates", []) if data else []
         flatpak_list = data.get("flatpak_updates", []) if data else []
         snap_list = data.get("snap_updates", []) if data else []
-        appimage_list = data.get("appimage_updates", []) if data else []
-        debget_list = data.get("debget_updates", []) if data else []
-        held_list = data.get("apt_held_back", []) if data else []
 
-        total_updates = len(apt_list) + len(flatpak_list) + len(snap_list) + len(appimage_list) + len(debget_list)
+        total_updates = len(apt_list) + len(flatpak_list) + len(snap_list)
 
         pending_menu = self.menu.addMenu(_("UPDATES_AVAILABLE", count=total_updates))
 
@@ -239,9 +262,7 @@ class DebianUpdateTray(QSystemTrayIcon):
             pipeline = [
                 (_("CAT_APT"), apt_list),
                 (_("CAT_FLATPAK"), flatpak_list),
-                (_("CAT_SNAP"), snap_list),
-                (_("CAT_APPIMAGES"), appimage_list),
-                (_("CAT_DEBGET"), debget_list)
+                (_("CAT_SNAP"), snap_list)
             ]
 
             for title, pkgs in pipeline:
@@ -251,13 +272,6 @@ class DebianUpdateTray(QSystemTrayIcon):
                         action = QAction(f"  {pkg}", pending_menu)
                         action.setEnabled(False)
                         pending_menu.addAction(action)
-
-            if held_list:
-                pending_menu.addSection(_("HELD_BACK_MANUAL"))
-                for pkg in held_list:
-                    action = QAction(f"  {pkg}", pending_menu)
-                    action.setEnabled(False)
-                    pending_menu.addAction(action)
         else:
             no_up = QAction(_("ALL_PACKAGES_UP_TO_DATE"), pending_menu)
             no_up.setEnabled(False)
@@ -283,10 +297,6 @@ class DebianUpdateTray(QSystemTrayIcon):
         upgrade_action = QAction(_("UPDATE_NOW"), self.menu)
         upgrade_action.triggered.connect(self.launch_upgrade)
         self.menu.addAction(upgrade_action)
-
-        debget_action = QAction(_("GET_DEB_FILES"), self.menu)
-        debget_action.triggered.connect(self.launch_debget)
-        self.menu.addAction(debget_action)
 
         self.menu.addSeparator()
 
@@ -315,9 +325,18 @@ class DebianUpdateTray(QSystemTrayIcon):
 
         self.menu.addSeparator()
 
+        if should_show_kofi_link():
+            kofi_action = QAction(_("SUPPORT_PROJECT"), self.menu)
+            kofi_action.triggered.connect(self.open_kofi)
+            self.menu.addAction(kofi_action)
+            self.menu.addSeparator()
+
         quit_action = QAction(_("QUIT"), self.menu)
         quit_action.triggered.connect(self.app.quit)
         self.menu.addAction(quit_action)
+
+    def open_kofi(self):
+        QDesktopServices.openUrl(QUrl(KOFI_URL))
 
     def trigger_check(self):
         self.setIcon(QIcon(ICON_CHECKING))
@@ -327,9 +346,6 @@ class DebianUpdateTray(QSystemTrayIcon):
             subprocess.Popen(["systemctl", "start", "--no-block", "debian-update-check.service"])
         except Exception:
             pass
-
-    def launch_debget(self):
-        self.launch_in_terminal(["/usr/bin/debian-update-debget"], "Debian-Update: Third-Party .deb Manager")
 
     def launch_upgrade(self):
         self.launch_in_terminal(["/usr/bin/debian-update-cli"], "Debian-Update")
@@ -350,10 +366,17 @@ class DebianUpdateTray(QSystemTrayIcon):
             except Exception:
                 pass
 
-        for fallback in ["konsole", "gnome-terminal", "ptyxis", "xfce4-terminal", "xterm"]:
+        for fallback in [
+            "kgx", "gnome-console", "ptyxis", "konsole", "gnome-terminal",
+            "xfce4-terminal", "mate-terminal", "alacritty", "kitty",
+            "foot", "cosmic-term", "wezterm", "tilix", "terminator", "xterm"
+        ]:
             if shutil.which(fallback):
                 try:
-                    subprocess.Popen([fallback, "-e"] + cmd)
+                    if fallback in ["kgx", "gnome-console", "ptyxis"]:
+                        subprocess.Popen([fallback, "--"] + cmd)
+                    else:
+                        subprocess.Popen([fallback, "-e"] + cmd)
                     return
                 except Exception:
                     continue

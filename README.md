@@ -1,92 +1,87 @@
 # debian-update
 
-A lightweight, multi-source update management system and system tray integration designed specifically for Debian (including Debian Sid).
+A lightweight system tray indicator and terminal upgrade suite designed for Debian GNU/Linux systems (Stable, Testing, and Sid).
 
-> **Disclaimer:** This software is developed with the assistance of AI, but is actively maintained, debugged, and used daily by the author in a production environment to identify and fix issues. 
-This software should be considered as being in the Alpha phase of development, or in early release, until version 1.0.0 is released.
-Use of this software should be safe, as it is rigorously tested by me, but as always, install on your own risk, and please give feedback if you want features, or if there are annoyances or bugs in the software that you would like me to fix.
+`debian-update` provides passive background update monitoring and an interactive, structured upgrade workflow for APT, Flatpak, and Snap packages, with built-in Secure Boot module and kernel verification.
 
 ---
 
-## 📸 Screenshots & Previews
+## Previews
 
-### System Tray Integration
+### System Tray Interface
 <p float="left">
-  <img src="assets/systray_preview01.png" width="220" alt="System Tray Preview" />
-  <img src="assets/systray_dropdown_menu.png" width="220" alt="System Tray Menu" />
-  <img src="assets/systray_updates_submenu.png" width="220" alt="Updates Submenu" />
+  <img src="assets/systray_preview01.png" width="230" alt="System Tray Preview" />
+  <img src="assets/systray_dropdown_menu.png" width="230" alt="System Tray Menu" />
+  <img src="assets/systray_updates_submenu.png" width="230" alt="Updates Submenu" />
 </p>
 
-### Command Line Interface (CLI)
+### Command Line Interface
 <p float="left">
-  <img src="assets/CLI_tool.png" width="650" alt="CLI Tool Overview" />
-</p>
-
-<p float="left">
-  <img src="assets/CLI_tool_deb_packages.png" width="650" alt="Third-Party DEB Manager" />
+  <img src="assets/CLI_tool.png" width="680" alt="CLI Tool Overview" />
 </p>
 
 ---
 
-## ✨ Features
+## Features
 
-* **Multi-Source Update Tracking:**
-  * **APT Packages:** Native APT update checks using dist-upgrade simulation mode for accurate tracking during Debian Sid/testing library transitions.
-  * **Third-Party .deb Packages (Optional):** Integrated management via deb-get (*100% optional*).
-  * **Flatpaks:** Checks system and user Flatpak applications and runtimes.
-  * **AppImages (Optional):** Scans and updates AppImages using AM or appimageupdatetool (*100% optional*).
-  * **Snaps (Optional):** Scans and updates snap packages (*100% optional*).
-  
-* **Self-Updating Mechanism:**
-  * Checks GitHub Releases prior to running system updates.
-  * Safely upgrades its own .deb package in-place using RAM buffering and process re-execution without interrupting execution.
-  * *Notice: If you experience any issues with self-updating, please submit an issue on GitHub for immediate resolution.*
+* **Update Monitoring & Desktop Integration:**
+  * **Non-intrusive Background Checker:** Evaluates pending upgrades on an hourly schedule via a systemd timer without locking the APT database.
+  * **System Tray Indicator:** Qt-based status applet displaying real-time counts and categorized lists of pending packages.
+  * **Desktop Notifications:** Standards-compliant notifications on Freedesktop-compatible desktop environments (KDE Plasma, GNOME, XFCE, etc.).
 
-* **Desktop Integration:**
-  * **Background Service:** Periodic checks managed by a non-intrusive systemd timer (OnBootSec=2min, OnUnitActiveSec=1h).
-  * **System Tray Indicator:** Qt-based status icon displaying pending update counts in tooltip and context menu.
-  * **Notifications:** Native desktop notifications via KDE Plasma / Freedesktop notification daemon.
+* **Package Management:**
+  * **APT Packages:** Safe upgrade simulation and interactive execution. Respects Debian's package manager policies and prompts before modifying packages.
+  * **Flatpak Applications:** Detects and updates system-wide and user-installed Flatpak applications and runtimes.
+  * **Snap Packages (Optional):** Detects and refreshes Snap packages if snapd is installed.
+  * **Service Inspection:** Integrated `needrestart` checks to identify and restart daemons using outdated in-memory libraries.
 
-* **Multi language support:**
-  * **Northern languages:** Norwegian (bokmål, nynorsk) Northern Sami, Swedish, Danish, Icelandic, Finnish and Danish are all supported.
-  * **European Languages and Russian:** German, French, Spanish, Portuguese, Dutch, Polish, Italian and Russian.
-  * **Eastern Asian Languages and Hindi:** Chinese, Japanese, Korean and Hindi.
-  
+* **Secure Boot Support:**
+  * **Passive Verification:** Detects UEFI Secure Boot status directly from Linux sysfs (`/sys/firmware/efi/efivars/`).
+  * **Automated Signing:** Automatically signs newly installed kernels (`sbsign`) and DKMS/NVIDIA modules (`sign-file`/`kmodsign`) using authorized system MOK keys (`/var/lib/dkms/`, `/var/lib/shim-signed/mok/`).
+  * **Zero Interference:** On systems where Secure Boot is disabled or unsupported, the signing subsystem remains completely silent and inactive.
+
+* **Internationalization (i18n):**
+  * Full native interface support for 20 languages: English, Norwegian (Bokmål & Nynorsk), Northern Sami, Danish, Swedish, Icelandic, Finnish, German, French, Spanish, Portuguese, Italian, Dutch, Polish, Russian, Chinese, Japanese, Korean, and Hindi.
+
 ---
 
-## 🚀 Installation
+## Installation
 
-### Option A: Download Pre-built Package
-Download `debian-update.deb` from the latest GitHub Release.
-
-### Option B: Build from Source
-```bash
-git clone https://github.com/TuxOfValhalla/debian-update.git
-cd debian-update
-./build_deb.sh
-```
-
-### Install Package
-Install the `.deb` package (whether downloaded or self-built):
+### Method 1: Pre-built Debian Package
+Download the latest `debian-update.deb` from the [Releases](https://github.com/TuxOfValhalla/debian-update/releases) page and install:
 
 ```bash
 sudo apt install ./debian-update.deb
 ```
 
+### Method 2: Build from Source
+Building the package requires standard Debian packaging utilities:
+
+```bash
+# Clone the repository
+git clone https://github.com/TuxOfValhalla/debian-update.git
+cd debian-update
+
+# Build the .deb package
+./build_deb.sh
+
+# Install the built package
+sudo apt install ./debian-update.deb
+```
+
 ---
 
-## ☕ Support the Project
+## Dependencies
 
-If you find `debian-update` useful and want to buy me a coffee to support development:
-
-[![buy me a coffee](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/tuxofvalhalla)
+* **Required (`Depends`):** `python3:any`, `python3-pyqt5`, `python3-pyqt5.qtsvg`
+* **Recommended (`Recommends`):** `needrestart`, `flatpak`, `apt-listbugs`, `sbsigntool`
+* **Optional (`Suggests`):** `snapd`
 
 ---
 
-## 📄 License & Disclaimer
+## License & Disclaimer
 
-Distributed under the **GPL-3.0 License**.
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](LICENSE) for details.
 
-### ⚠️ Project & Trademark Disclaimer
-* **Independent Project:** `debian-update` is an independent open-source tool and is **not** affiliated with, endorsed by, or part of the official Debian Project.
-* **Logo Usage:** The Debian logo and trademark are property of Software in the Public Interest, Inc. (SPI) and are used under the Debian Logo License / fair use principles for project identification purposes only.
+### Notice
+`debian-update` is an independent open-source project and is not affiliated with, maintained by, or endorsed by the Debian Project. The Debian name and logo are trademarks of Software in the Public Interest, Inc.
