@@ -63,5 +63,5 @@
   "NVIDIA_SYNC_OK": "NVIDIA Flatpak GL keyrsluumhverfi voru samstillt.",
   "NVIDIA_SYNC_FAIL": "NVIDIA Flatpak GL samstilling mistókst eða engin tenging. Aðgerða krafist í bakka.",
   "SIGNING_MODULES": "Undirritar kjarnaeiningar og kjarna fyrir Secure Boot...",
-  "SUPPORT_PROJECT": "Styðja verkefnið (Ko-fi)"
+  "SUPPORT_PROJECT": "Styðja þetta verkefni?"
 }

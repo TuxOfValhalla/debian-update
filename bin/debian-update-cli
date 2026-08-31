@@ -5,7 +5,7 @@ set -euo pipefail
 
 export NEEDRESTART_MODE=a
 
-CURRENT_VERSION="0.11.5"
+CURRENT_VERSION="1.0.0"
 GITHUB_REPO="tux/debian-update"
 
 BOLD="\033[1m"

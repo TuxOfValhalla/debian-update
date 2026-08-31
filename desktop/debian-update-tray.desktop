@@ -6,4 +6,6 @@ Exec=/usr/lib/debian-update/debian-update-tray
 Icon=debian-update-pending
 Terminal=false
 Categories=System;TrayIcon;
+StartupNotify=false
 X-GNOME-Autostart-enabled=true
+X-KDE-autostart-after=panel

@@ -63,5 +63,5 @@
   "NVIDIA_SYNC_OK": "NVIDIA Flatpak GL रनटाइम सफलतापूर्वक सिंक्रनाइज़ किए गए।",
   "NVIDIA_SYNC_FAIL": "NVIDIA Flatpak GL सिंक्रनाइज़ेशन विफल रहा।",
   "SIGNING_MODULES": "Secure Boot के लिए कर्नेल मॉड्यूल और कर्नेल पर हस्ताक्षर कर रहे हैं...",
-  "SUPPORT_PROJECT": "परियोजना का समर्थन करें (Ko-fi)"
+  "SUPPORT_PROJECT": "क्या इस परियोजना का समर्थन करें?"
 }

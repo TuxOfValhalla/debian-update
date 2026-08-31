@@ -63,5 +63,5 @@
   "NVIDIA_SYNC_OK": "Runtimes NVIDIA Flatpak GL sincronizados con éxito.",
   "NVIDIA_SYNC_FAIL": "Sincronización de NVIDIA Flatpak GL fallida o sin conexión. Acción requerida en la bandeja.",
   "SIGNING_MODULES": "Firmando módulos del kernel y kernels para Secure Boot...",
-  "SUPPORT_PROJECT": "Apoyar el proyecto (Ko-fi)"
+  "SUPPORT_PROJECT": "¿Apoyar este projecto?"
 }

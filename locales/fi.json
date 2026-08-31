@@ -63,5 +63,5 @@
   "NVIDIA_SYNC_OK": "NVIDIA Flatpak GL -kirjastot synkronoitu onnistuneesti.",
   "NVIDIA_SYNC_FAIL": "NVIDIA Flatpak GL -synkronointi epäonnistui tai yhteys poikki. Toimenpiteitä vaaditaan ilmoitusalueella.",
   "SIGNING_MODULES": "Allekirjoitetaan ytimen moduulit ja ytimet Secure Bootia varten...",
-  "SUPPORT_PROJECT": "Tue projektia (Ko-fi)"
+  "SUPPORT_PROJECT": "Tukea tätä projektia?"
 }

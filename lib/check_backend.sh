@@ -17,13 +17,17 @@ echo "false" > "$TMP_DIR/snap_installed"
 # 1. APT
 (
     if command -v apt-get >/dev/null 2>&1; then
-        timeout 10s apt-get -s upgrade 2>/dev/null | grep -E '^Inst ' | awk '{print $2}' > "$TMP_DIR/apt_updates" || true
+        if [ "$(id -u)" -eq 0 ]; then
+            timeout 30s apt-get update -qq >/dev/null 2>&1 || true
+        fi
+        timeout 15s apt-get -s upgrade 2>/dev/null | grep -E '^Inst ' | awk '{print $2}' > "$TMP_DIR/apt_updates" || true
     fi
 ) &
 
 # 2. Flatpak
 (
     if command -v flatpak >/dev/null 2>&1; then
+        timeout 25s flatpak update --appstream --noninteractive >/dev/null 2>&1 || true
         timeout 20s flatpak remote-ls --updates --columns=ref 2>/dev/null > "$TMP_DIR/flatpak_updates" || true
     fi
 ) &
@@ -95,14 +99,10 @@ data = {
 }
 
 status_file = os.environ.get("STATUS_FILE", "/var/cache/debian-update/status.json")
-tmp_file = status_file + ".tmp"
-
-with open(tmp_file, "w") as f:
-    json.dump(data, f, indent=2)
-
-os.replace(tmp_file, status_file)
 try:
+    with open(status_file, "w") as f:
+        json.dump(data, f, indent=2)
     os.chmod(status_file, 0o666)
-except OSError:
+except Exception:
     pass
 PYJSON

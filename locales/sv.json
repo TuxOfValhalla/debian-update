@@ -63,5 +63,5 @@
   "NVIDIA_SYNC_OK": "NVIDIA Flatpak GL-körtider synkroniserades framgångsrikt.",
   "NVIDIA_SYNC_FAIL": "NVIDIA Flatpak GL-synkronisering misslyckades eller offline. Åtgärd krävs i meddelandefältet.",
   "SIGNING_MODULES": "Signerar kärnmoduler och kärnor för Secure Boot...",
-  "SUPPORT_PROJECT": "Stöd projektet (Ko-fi)"
+  "SUPPORT_PROJECT": "Stödja detta projekt?"
 }

@@ -8,9 +8,10 @@ import subprocess
 import time
 import re
 import shutil
+import math
 from PyQt5.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QAction, QActionGroup
 from PyQt5.QtGui import QIcon, QPixmap, QPainter, QColor, QBrush, QPen, QFont, QDesktopServices
-from PyQt5.QtCore import QFileSystemWatcher, QTimer, Qt, QRectF, QUrl
+from PyQt5.QtCore import QFileSystemWatcher, QTimer, Qt, QRectF, QUrl, QSize
 
 sys.path.insert(0, "/usr/share/debian-update/lib")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
@@ -26,6 +27,7 @@ KOFI_URL = "https://ko-fi.com/tuxofvalhalla"
 ICON_OK = "/usr/share/icons/hicolor/128x128/apps/debian-update-ok.png"
 ICON_PENDING = "/usr/share/icons/hicolor/128x128/apps/debian-update-pending.png"
 ICON_CHECKING = "/usr/share/icons/hicolor/128x128/apps/debian-update-checking.png"
+ICON_KOFI = "/usr/share/icons/hicolor/128x128/apps/ko-fi.png"
 
 # --- [ Helper Functions ] ---
 def should_show_kofi_link():
@@ -58,6 +60,7 @@ def should_show_kofi_link():
     # Active for 24 hours every 30 days (30 * 86400 = 2592000 seconds)
     cycle_pos = elapsed % (30 * 86400)
     return cycle_pos < 86400
+
 def get_time_since_last_check(data):
     if not data or "last_check_ts" not in data:
         if os.path.exists(STATUS_FILE):
@@ -90,41 +93,46 @@ def get_time_since_last_check(data):
 def get_next_check_in():
     try:
         out = subprocess.check_output(
-            ["systemctl", "status", "debian-update-check.timer"],
-            stderr=subprocess.DEVNULL, text=True, timeout=3
+            ["systemctl", "list-timers", "debian-update-check.timer", "--no-legend"],
+            stderr=subprocess.DEVNULL, universal_newlines=True
         )
-        for line in out.splitlines():
-            if "Trigger:" in line and "left" in line:
-                match = re.search(r';\s*(.*?)\s*left', line, re.IGNORECASE)
-                if match:
-                    raw = match.group(1).strip()
-                    cleaned = re.sub(r'(\d+)\s*min', r'\1m', raw)
-                    cleaned = re.sub(r'(\d+)\s*hours?', r'\1h', cleaned)
-                    cleaned = re.sub(r'(\d+)\s*days?', r'\1d', cleaned)
-                    return re.sub(r'(\d+)\s*sec', r'\1s', cleaned)
+        if out.strip():
+            parts = out.strip().split()
+            if len(parts) >= 5:
+                return parts[4]
     except Exception:
         pass
+    return _("SOON")
 
-    return _("UNKNOWN")
+def get_app_icon(theme_name, file_path):
+    if not os.path.exists(file_path):
+        dev_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", os.path.basename(file_path))
+        if os.path.exists(dev_path):
+            file_path = dev_path
+    return QIcon.fromTheme(theme_name, QIcon(file_path))
 
-# --- [ Tray Icon Class ] ---
+# --- [ Main System Tray Applet Class ] ---
 class DebianUpdateTray(QSystemTrayIcon):
     def __init__(self, app):
-        super().__init__()
-        self.app = app
-        self.last_notified_count = 0
+        self.icon_ok = get_app_icon("debian-update-ok", ICON_OK)
+        self.icon_pending = get_app_icon("debian-update-pending", ICON_PENDING)
+        self.icon_checking = get_app_icon("debian-update-checking", ICON_CHECKING)
+        self.icon_kofi = get_app_icon("ko-fi", ICON_KOFI)
 
+        super().__init__(self.icon_ok)
+        self.app = app
         self.menu = QMenu()
         self.setContextMenu(self.menu)
         self.menu.aboutToShow.connect(self.build_menu)
+
+        self.last_notified_count = 0
+        self.pulse_start_time = 0.0
+        self.is_pulsing = False
+
         self.activated.connect(self.on_activated)
 
         self.pulse_timer = QTimer()
         self.pulse_timer.timeout.connect(self.animate_pulse_frame)
-        self.pulse_ticks = 0
-        self.pulse_scale = 1.0
-        self.pulse_growing = False
-        self.is_pulsing = False
 
         cache_dir = os.path.dirname(STATUS_FILE)
         os.makedirs(cache_dir, exist_ok=True)
@@ -157,57 +165,53 @@ class DebianUpdateTray(QSystemTrayIcon):
         except (json.JSONDecodeError, OSError):
             return None
 
-    def create_warning_overlay_icon(self, base_icon_path, scale=1.0):
-        pixmap = QPixmap(base_icon_path)
-        if pixmap.isNull():
+    def render_pulsing_icon(self, base_icon_path, scale=1.0):
+        src_pixmap = QPixmap(base_icon_path)
+        if src_pixmap.isNull():
             return QIcon(base_icon_path)
 
-        scaled_pixmap = pixmap.scaled(128, 128, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        painter = QPainter(scaled_pixmap)
-        painter.setRenderHint(QPainter.Antialiasing)
+        canvas = QPixmap(128, 128)
+        canvas.fill(Qt.transparent)
 
-        badge_size = 40 * scale
-        x = 128 - badge_size - 4
-        y = 4
+        painter = QPainter(canvas)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
 
-        painter.setBrush(QBrush(QColor(255, 140, 0)))
-        painter.setPen(QPen(QColor(255, 255, 255), 3))
-        painter.drawEllipse(QRectF(x, y, badge_size, badge_size))
+        target_size = max(1.0, 128.0 * scale)
+        offset = (128.0 - target_size) / 2.0
 
-        painter.setPen(QPen(QColor(255, 255, 255), 4))
-        painter.setFont(QFont("sans-serif", int(20 * scale), QFont.Bold))
-        painter.drawText(QRectF(x, y, badge_size, badge_size), Qt.AlignCenter, "!")
-
+        painter.drawPixmap(
+            QRectF(offset, offset, target_size, target_size),
+            src_pixmap,
+            QRectF(0.0, 0.0, float(src_pixmap.width()), float(src_pixmap.height()))
+        )
         painter.end()
-        return QIcon(scaled_pixmap)
+        return QIcon(canvas)
 
     def trigger_pulse_animation(self):
-        if not self.is_pulsing:
-            self.is_pulsing = True
-            self.pulse_ticks = 0
-            self.pulse_scale = 1.0
-            self.pulse_growing = False
-            self.pulse_timer.start(100)
+        self.is_pulsing = True
+        self.pulse_start_time = time.time()
+        self.pulse_timer.start(33)  # 30 fps (33 ms interval)
 
     def animate_pulse_frame(self):
-        self.pulse_ticks += 1
-        if self.pulse_ticks >= 50:
-            self.pulse_timer.stop()
-            self.is_pulsing = False
-            self.pulse_scale = 1.0
-            self.setIcon(self.create_warning_overlay_icon(ICON_PENDING, scale=1.0))
+        if not self.is_pulsing:
             return
 
-        if self.pulse_growing:
-            self.pulse_scale += 0.05
-            if self.pulse_scale >= 1.25:
-                self.pulse_growing = False
-        else:
-            self.pulse_scale -= 0.05
-            if self.pulse_scale <= 0.85:
-                self.pulse_growing = True
+        elapsed = time.time() - self.pulse_start_time
+        # Duration: exactly 10 seconds total
+        if elapsed >= 10.0:
+            self.pulse_timer.stop()
+            self.is_pulsing = False
+            # Guaranteed 100% reset to full size
+            self.setIcon(self.icon_pending)
+            return
 
-        self.setIcon(self.create_warning_overlay_icon(ICON_PENDING, scale=self.pulse_scale))
+        # 6 smooth cycles in 10 seconds (frequency = 0.6 Hz, +50% faster)
+        # Cosine wave oscillates smoothly between 1.00 (100%) and 0.75 (75%)
+        angle = 2.0 * math.pi * 0.6 * elapsed
+        scale = 0.875 + 0.125 * math.cos(angle)
+
+        self.setIcon(self.render_pulsing_icon(ICON_PENDING, scale=scale))
 
     def update_status(self):
         data = self.load_status()
@@ -226,7 +230,8 @@ class DebianUpdateTray(QSystemTrayIcon):
             tooltip = _("NVIDIA_SYNC_FAIL")
             self.setToolTip(tooltip)
         elif total_updates > 0:
-            self.setIcon(QIcon(ICON_PENDING))
+            if not self.is_pulsing:
+                self.setIcon(self.icon_pending)
             tooltip = _("UPDATES_AVAILABLE", count=total_updates)
             details = []
             if apt_list: details.append(f"{_('CAT_APT')}: {len(apt_list)}")
@@ -237,12 +242,16 @@ class DebianUpdateTray(QSystemTrayIcon):
             if reboot_req: tooltip += "\n" + _("TOOLTIP_REBOOT")
             self.setToolTip(tooltip)
         else:
-            self.setIcon(QIcon(ICON_OK))
+            if self.is_pulsing:
+                self.pulse_timer.stop()
+                self.is_pulsing = False
+            self.setIcon(self.icon_ok)
             self.setToolTip(_("SYSTEM_UP_TO_DATE"))
 
         if total_updates > 0 and total_updates != self.last_notified_count:
-            self.showMessage(_("DEBIAN_UPDATE_TITLE"), _("UPDATES_AVAILABLE_COUNT", count=total_updates), self.icon(), 5000)
+            self.showMessage(_("DEBIAN_UPDATE_TITLE"), _("UPDATES_AVAILABLE_COUNT", count=total_updates), self.icon_pending, 5000)
             self.last_notified_count = total_updates
+            self.trigger_pulse_animation()
         elif total_updates == 0:
             self.last_notified_count = 0
 
@@ -326,7 +335,7 @@ class DebianUpdateTray(QSystemTrayIcon):
         self.menu.addSeparator()
 
         if should_show_kofi_link():
-            kofi_action = QAction(_("SUPPORT_PROJECT"), self.menu)
+            kofi_action = QAction(self.icon_kofi, _("SUPPORT_PROJECT"), self.menu)
             kofi_action.triggered.connect(self.open_kofi)
             self.menu.addAction(kofi_action)
             self.menu.addSeparator()
@@ -339,13 +348,21 @@ class DebianUpdateTray(QSystemTrayIcon):
         QDesktopServices.openUrl(QUrl(KOFI_URL))
 
     def trigger_check(self):
-        self.setIcon(QIcon(ICON_CHECKING))
+        self.setIcon(self.icon_checking)
         self.setToolTip(_("CHECKING_FOR_UPDATES"))
         self.app.processEvents()
         try:
             subprocess.Popen(["systemctl", "start", "--no-block", "debian-update-check.service"])
         except Exception:
             pass
+        backend_script = "/usr/share/debian-update/lib/check_backend.sh"
+        if not os.path.exists(backend_script):
+            backend_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_backend.sh")
+        if os.path.exists(backend_script):
+            try:
+                subprocess.Popen([backend_script])
+            except Exception:
+                pass
 
     def launch_upgrade(self):
         self.launch_in_terminal(["/usr/bin/debian-update-cli"], "Debian-Update")
@@ -386,7 +403,6 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("debian-update")
-    app.setDesktopFileName("debian-update-tray")
 
     tray = DebianUpdateTray(app)
     tray.show()

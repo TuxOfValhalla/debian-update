@@ -63,5 +63,5 @@
   "NVIDIA_SYNC_OK": "NVIDIA Flatpak GL-runtimes ble vellykket synkronisert.",
   "NVIDIA_SYNC_FAIL": "NVIDIA Flatpak GL-synkronisering mislyktes eller er frakoblet. Handling kreves i tray.",
   "SIGNING_MODULES": "Signerer kjernemoduler og kjerner for Secure Boot...",
-  "SUPPORT_PROJECT": "Støtt prosjektet (Ko-fi)"
+  "SUPPORT_PROJECT": "Støtte dette prosjektet?"
 }

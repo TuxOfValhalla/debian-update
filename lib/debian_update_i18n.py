@@ -61,19 +61,39 @@ class I18nEngine:
         if self.manual_override and self.manual_override != "system":
             return self.manual_override
 
+        alias_map = {
+            "no": "nb",
+            "sme": "se",
+            "zh_cn": "zh",
+            "zh_tw": "zh",
+            "pt_br": "pt"
+        }
+
         for env_var in ('LC_ALL', 'LC_MESSAGES', 'LANG', 'LANGUAGE'):
             val = os.environ.get(env_var)
             if val:
-                code = val.split('.')[0].split('_')[0].split(':')[0].lower()
-                if code and code not in ('c', 'posix'):
-                    return code
+                primary = val.split(':')[0]
+                full_code = primary.split('.')[0].lower()
+                short_code = full_code.split('_')[0]
+
+                if full_code in alias_map:
+                    return alias_map[full_code]
+                if short_code in alias_map:
+                    return alias_map[short_code]
+                if short_code and short_code not in ('c', 'posix'):
+                    return short_code
 
         try:
             sys_lang = locale.getdefaultlocale()[0]
             if sys_lang:
-                code = sys_lang.split('_')[0].lower()
-                if code and code not in ('c', 'posix'):
-                    return code
+                full_code = sys_lang.split('.')[0].lower()
+                short_code = full_code.split('_')[0]
+                if full_code in alias_map:
+                    return alias_map[full_code]
+                if short_code in alias_map:
+                    return alias_map[short_code]
+                if short_code and short_code not in ('c', 'posix'):
+                    return short_code
         except Exception:
             pass
 

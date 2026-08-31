@@ -63,5 +63,5 @@
   "NVIDIA_SYNC_OK": "NVIDIA Flatpak GL 运行时同步成功。",
   "NVIDIA_SYNC_FAIL": "NVIDIA Flatpak GL 同步失败或处于离线状态。请在托盘中处理。",
   "SIGNING_MODULES": "正在为 Secure Boot 签署内核模块和内核...",
-  "SUPPORT_PROJECT": "支持该项目 (Ko-fi)"
+  "SUPPORT_PROJECT": "支持这个项目吗？"
 }

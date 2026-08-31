@@ -63,5 +63,5 @@
   "NVIDIA_SYNC_OK": "Среда выполнения NVIDIA Flatpak GL успешно синхронизирована.",
   "NVIDIA_SYNC_FAIL": "Сбой синхронизации NVIDIA Flatpak GL или нет сети. Требуется действие в трее.",
   "SIGNING_MODULES": "Подпись модулей ядра и ядер для Secure Boot...",
-  "SUPPORT_PROJECT": "Поддержать проект (Ko-fi)"
+  "SUPPORT_PROJECT": "Поддержать этот проект?"
 }

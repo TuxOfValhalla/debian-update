@@ -63,5 +63,5 @@
   "NVIDIA_SYNC_OK": "NVIDIA Flatpak GL 런타임이 성공적으로 동기화되었습니다.",
   "NVIDIA_SYNC_FAIL": "NVIDIA Flatpak GL 동기화 실패 또는 오프라인 상태입니다.",
   "SIGNING_MODULES": "Secure Boot를 위한 커널 모듈 및 커널 서명 중...",
-  "SUPPORT_PROJECT": "프로젝트 후원하기 (Ko-fi)"
+  "SUPPORT_PROJECT": "이 프로젝트를 후원하시겠습니까?"
 }

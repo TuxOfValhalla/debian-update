@@ -63,5 +63,5 @@
   "NVIDIA_SYNC_OK": "Pomyślnie zsynchronizowano środowiska uruchomieniowe NVIDIA Flatpak GL.",
   "NVIDIA_SYNC_FAIL": "Synchronizacja NVIDIA Flatpak GL nie powiodła się lub brak połączenia. Wymagane działanie w zasobniku.",
   "SIGNING_MODULES": "Podpisywanie modułów jądra i jąder dla Secure Boot...",
-  "SUPPORT_PROJECT": "Wesprzyj projekt (Ko-fi)"
+  "SUPPORT_PROJECT": "Wesprzeć ten projekt?"
 }

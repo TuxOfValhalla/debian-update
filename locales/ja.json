@@ -63,5 +63,5 @@
   "NVIDIA_SYNC_OK": "NVIDIA Flatpak GL ランタイムが正常に同期されました。",
   "NVIDIA_SYNC_FAIL": "NVIDIA Flatpak GL 同期に失敗しました。トレイで確認してください。",
   "SIGNING_MODULES": "Secure Boot 用にカーネルモジュールとカーネルに署名しています...",
-  "SUPPORT_PROJECT": "プロジェクトを支援 (Ko-fi)"
+  "SUPPORT_PROJECT": "このプロジェクトを支援しますか？"
 }
