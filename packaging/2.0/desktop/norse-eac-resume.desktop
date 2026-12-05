@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Norse EAC Auto-Resume
+Comment=Auto-launches a queued norse-eac-run game after BootNext reboot into CachyOS EAC
+Exec=/usr/bin/debian-update eac-resume
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

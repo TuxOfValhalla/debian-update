@@ -1,0 +1,12 @@
+Norse Cursor Type 1
+===================
+
+Bundled vector Hyprcursor (`hyprcursors/*.hlc`) and XCursor (`cursors/*`)
+theme shipped with debian-update under the GNU General Public License,
+version 3 or (at your option) any later version (`GPL-3.0-or-later`).
+
+Attribution:
+- Derived from the MacTahoe-cursors vector/XCursor set (upstream
+  vinceliuice/MacTahoe-icon-theme, GPL-3.0), repackaged without backup
+  archives (`cursors_orig`) under the theme name `Norse Cursor Type 1`
+  (`Norse-Cursor-Type-1`).

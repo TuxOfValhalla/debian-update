@@ -1,0 +1,32 @@
+[package]
+name = "debian-update-cli"
+description = "Interactive update runner of debian-update: the update run (APT, Flatpak, Snap) and its terminal renderer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "debian_update_cli"
+path = "src/lib.rs"
+
+# D16: the binary the tray starts in a terminal window (1.0's `debian-update-cli` script).
+[[bin]]
+name = "debian-update"
+path = "src/main.rs"
+
+[dependencies]
+debian-update-core.workspace = true
+debian-update-i18n.workspace = true
+# D16: `signal` to stop the running download on a Ctrl-C before consent (SIGTERM to sudo) and to
+# end a step past its time limit, as in the Fedora port's exec.rs.
+nix = { workspace = true, features = ["signal"] }
+
+[dev-dependencies]
+debian-update-core = { workspace = true, features = ["testkit"] }

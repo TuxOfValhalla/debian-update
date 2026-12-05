@@ -1,0 +1,367 @@
+{
+  "version": 1,
+  "description": "Verdict semantics as data, shared by every implementation of the log format.",
+  "verdicts": [
+    {
+      "name": "Pass",
+      "has_scope": false,
+      "logs": null,
+      "logged_level": null,
+      "blocks": false,
+      "description": "Nothing to say. Silent: no record is written and nothing is shown."
+    },
+    {
+      "name": "Note",
+      "has_scope": false,
+      "logs": true,
+      "logged_level": "INFO",
+      "blocks": false,
+      "description": "A message for the user; the operation goes on. Logged as INFO."
+    },
+    {
+      "name": "Hold",
+      "has_scope": true,
+      "scope_is_list": true,
+      "fields": [
+        "scope",
+        "reason",
+        "fix",
+        "until"
+      ],
+      "logs": true,
+      "logged_level": "HOLD",
+      "accepted_logged_levels": [
+        "HOLD",
+        "WARN"
+      ],
+      "blocks": true,
+      "blocks_only": "own scope",
+      "guard_only": true,
+      "description": "The listed scopes are held back and everything else goes on; the previous good state stays. fix is optional. until is optional (RFC 3339 UTC; null means until the check passes). Writers log a hold as HOLD; readers also accept WARN, which older writers use."
+    },
+    {
+      "name": "Veto",
+      "has_scope": true,
+      "scope_is_list": false,
+      "fields": [
+        "scope",
+        "msg"
+      ],
+      "logs": true,
+      "logged_level": "VETO",
+      "blocks": true,
+      "blocks_only": "own scope",
+      "guard_only": true,
+      "description": "Stops the chain of its own scope. Guards only. Never stops anything outside the scope."
+    }
+  ],
+  "rules": [
+    {
+      "id": "R1",
+      "description": "Pass logs nothing and shows nothing."
+    },
+    {
+      "id": "R2",
+      "description": "A hold or veto only applies to its own scope; other scopes are unaffected. Scope match is exact string equality; dependents come from the app's dependency table, not from the verdict."
+    },
+    {
+      "id": "R3",
+      "description": "Only a hook listed in the guard list may hold or veto. A hold or veto from any other hook is downgraded to a Note (text: the reason plus fix, or the veto message)."
+    },
+    {
+      "id": "R4",
+      "description": "The text of a hold is the reason, then a space and the fix when there is one; otherwise just the reason."
+    },
+    {
+      "id": "R5",
+      "description": "A hook error is a Note logged as INFO, never a refusal."
+    },
+    {
+      "id": "R6",
+      "description": "Holds of one dispatch are aggregated: held scopes are sorted and de-duplicated."
+    }
+  ],
+  "guards_example": [
+    "GuardA",
+    "GuardB"
+  ],
+  "cases": [
+    {
+      "id": "C1",
+      "description": "Pass from any hook.",
+      "hook": "Other",
+      "verdict": {
+        "kind": "Pass"
+      },
+      "expect": {
+        "kind": "Pass",
+        "logged_level": null
+      }
+    },
+    {
+      "id": "C2",
+      "description": "Note from any hook is logged as INFO.",
+      "hook": "Other",
+      "verdict": {
+        "kind": "Note",
+        "msg": "Heads up."
+      },
+      "expect": {
+        "kind": "Note",
+        "logged_level": "INFO"
+      }
+    },
+    {
+      "id": "C3",
+      "description": "Hold from a guard keeps its scopes.",
+      "hook": "GuardA",
+      "verdict": {
+        "kind": "Hold",
+        "scope": [
+          "export:png",
+          "capture.direct"
+        ],
+        "reason": "Export waits.",
+        "fix": "Run it again.",
+        "until": null
+      },
+      "expect": {
+        "kind": "Hold",
+        "scope": [
+          "export:png",
+          "capture.direct"
+        ],
+        "text": "Export waits. Run it again.",
+        "logged_level": "HOLD"
+      }
+    },
+    {
+      "id": "C4",
+      "description": "Hold without fix has only the reason as text.",
+      "hook": "GuardA",
+      "verdict": {
+        "kind": "Hold",
+        "scope": [
+          "sync:cloud"
+        ],
+        "reason": "The server is busy.",
+        "fix": null
+      },
+      "expect": {
+        "kind": "Hold",
+        "text": "The server is busy.",
+        "logged_level": "HOLD"
+      }
+    },
+    {
+      "id": "C5",
+      "description": "Hold from a non-guard becomes a Note.",
+      "hook": "Other",
+      "verdict": {
+        "kind": "Hold",
+        "scope": [
+          "export:png"
+        ],
+        "reason": "Export waits.",
+        "fix": null
+      },
+      "expect": {
+        "kind": "Note",
+        "logged_level": "INFO"
+      }
+    },
+    {
+      "id": "C6",
+      "description": "Veto from a non-guard becomes a Note.",
+      "hook": "Other",
+      "verdict": {
+        "kind": "Veto",
+        "scope": "thumbnails",
+        "msg": "Stop."
+      },
+      "expect": {
+        "kind": "Note",
+        "logged_level": "INFO"
+      }
+    },
+    {
+      "id": "C7",
+      "description": "Veto from a guard stays a Veto.",
+      "hook": "GuardB",
+      "verdict": {
+        "kind": "Veto",
+        "scope": "thumbnails",
+        "msg": "Stop."
+      },
+      "expect": {
+        "kind": "Veto",
+        "logged_level": "VETO"
+      }
+    }
+  ],
+  "scope_cases": [
+    {
+      "id": "S1",
+      "description": "Only the exact held scope is held.",
+      "held": [
+        "export:png"
+      ],
+      "query": "export:png",
+      "is_held": true
+    },
+    {
+      "id": "S2",
+      "description": "Another scope of the same kind is not held.",
+      "held": [
+        "export:png"
+      ],
+      "query": "export:jpeg",
+      "is_held": false
+    },
+    {
+      "id": "S3",
+      "description": "A different scope kind is not held.",
+      "held": [
+        "export:png"
+      ],
+      "query": "capture.direct",
+      "is_held": false
+    },
+    {
+      "id": "S4",
+      "description": "Aggregation sorts and de-duplicates.",
+      "holds": [
+        [
+          "export:png",
+          "capture.direct"
+        ],
+        [
+          "capture.direct",
+          "thumbnails"
+        ]
+      ],
+      "held_scopes": [
+        "capture.direct",
+        "export:png",
+        "thumbnails"
+      ]
+    },
+    {
+      "id": "S5",
+      "description": "A veto of one scope does not stop another scope.",
+      "vetoed": [
+        "thumbnails"
+      ],
+      "query": "sync:local",
+      "is_stopped": false
+    },
+    {
+      "id": "S6",
+      "description": "Instance scope (group:id, G2): exactly the held instance is held.",
+      "held": [
+        "kernel:7.3.3-300.fc45.x86_64"
+      ],
+      "query": "kernel:7.3.3-300.fc45.x86_64",
+      "is_held": true
+    },
+    {
+      "id": "S7",
+      "description": "Another instance of the same group is not held.",
+      "held": [
+        "kernel:7.3.3-300.fc45.x86_64"
+      ],
+      "query": "kernel:7.2.15-300.fc45.x86_64",
+      "is_held": false
+    },
+    {
+      "id": "S8",
+      "description": "A held instance does not hold its group name.",
+      "held": [
+        "kernel:7.3.3-300.fc45.x86_64"
+      ],
+      "query": "kernel",
+      "is_held": false
+    },
+    {
+      "id": "S9",
+      "description": "Aggregation sorts and de-duplicates instance scopes like any other scope.",
+      "holds": [
+        [
+          "kernel:7.3.3-300.fc45.x86_64",
+          "kernel:7.2.15-300.fc45.x86_64"
+        ],
+        [
+          "kernel:7.3.3-300.fc45.x86_64"
+        ]
+      ],
+      "held_scopes": [
+        "kernel:7.2.15-300.fc45.x86_64",
+        "kernel:7.3.3-300.fc45.x86_64"
+      ]
+    },
+    {
+      "id": "S10",
+      "description": "A group scope matches the group itself, group.x and every instance group:id.",
+      "scope": {
+        "group": "kernel"
+      },
+      "matches": [
+        "kernel",
+        "kernel:7.3.3-300.fc45.x86_64",
+        "kernel.modules"
+      ],
+      "does_not_match": [
+        "kernels",
+        "kernel-devel",
+        "kernelx:7.3.3-300.fc45.x86_64"
+      ]
+    },
+    {
+      "id": "S11",
+      "description": "An instance scope matches only its own name.",
+      "scope": {
+        "instance": [
+          "kernel",
+          "7.3.3-300.fc45.x86_64"
+        ]
+      },
+      "matches": [
+        "kernel:7.3.3-300.fc45.x86_64"
+      ],
+      "does_not_match": [
+        "kernel",
+        "kernel:7.2.15-300.fc45.x86_64",
+        "kernel:7.3.3-300.fc45.x86_64.x"
+      ]
+    },
+    {
+      "id": "S12",
+      "description": "Instance names: the group uses a-z 0-9 _ . - (at most 64 bytes), the id A-Z a-z 0-9 _ . + ~ ^ - (at most 128 bytes), both non-empty. A reader refuses anything else; nothing is replaced.",
+      "parse_valid": [
+        "kernel:7.3.3-300.fc45.x86_64",
+        "kernel:6.19.8-300.fc44.x86_64+debug",
+        "node:A~b^c_d.e-f",
+        "g:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "parse_invalid": [
+        "kernel",
+        "kernel:",
+        "kernel:../../etc",
+        "kernel:a b",
+        "Kernel:7.3.3-300.fc45.x86_64",
+        ":x",
+        "g:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "k:x:y"
+      ]
+    },
+    {
+      "id": "S13",
+      "description": "A writer replaces characters that are not allowed with _, so the name is always safe in a record, a file or a command argument.",
+      "instance": [
+        "kernel",
+        "a b/c"
+      ],
+      "as_str": "kernel:a_b_c"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+Package: debian-update
+Version: 26.12.1-1
+Section: admin
+Priority: optional
+Architecture: amd64
+Maintainer: Tux of Valhalla <tuxofvalhalla@proton.me>
+Homepage: https://github.com/TuxOfValhalla/debian-update
+Depends: ${shlibs:Depends}, apt, ca-certificates, curl, desktop-file-utils, hicolor-icon-theme, libgl1 | libegl1 | libvulkan1, libwayland-client0 | libx11-6, libxkbcommon0, pkexec, polkitd | policykit-1
+Recommends: apt-listbugs, apt-listchanges, efibootmgr, flatpak, needrestart, sbsigntool, xz-utils, zstd
+Suggests: avahi-daemon, cups, cups-browsed, extrepo, fwupd, snapd, snapper, ufw
+Description: Interactive updater, tray indicator, and desktop manager for Debian
+ Debian Update 2.0 is a native Rust suite for maintaining Debian 13, testing,
+ and sid systems safely. It provides an interactive terminal updater with
+ dpkg interrupt protection, a StatusNotifierItem system tray indicator, a
+ hardened systemd background checker, a read-only MCP diagnostic server, and
+ a desktop GUI backed by a strict Polkit privileged helper.

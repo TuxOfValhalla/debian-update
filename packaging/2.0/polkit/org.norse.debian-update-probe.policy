@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>debian-update</vendor>
+  <vendor_url>https://github.com/TuxOfValhalla/debian-update</vendor_url>
+  <action id="org.norse.debian-update.probe.bootloader-esp">
+    <description>Read-only diagnostic probe: Bootloader, ESP &amp; BLAKE2b integrity</description>
+    <message>Authentication is required to inspect Bootloader, ESP &amp; BLAKE2b integrity</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-probe</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">bootloader-esp</annotate>
+  </action>
+  <action id="org.norse.debian-update.probe.snapshots">
+    <description>Read-only diagnostic probe: Snapper snapshots &amp; update log</description>
+    <message>Authentication is required to inspect Snapper snapshots &amp; update log</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-probe</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">snapshots</annotate>
+  </action>
+  <action id="org.norse.debian-update.probe.kernel-logs">
+    <description>Read-only diagnostic probe: Missing hardware firmware (kernel log)</description>
+    <message>Authentication is required to inspect Missing hardware firmware (kernel log)</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-probe</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">kernel-logs</annotate>
+  </action>
+  <action id="org.norse.debian-update.probe.firewall">
+    <description>Read-only diagnostic probe: Firewall status (UFW / nftables)</description>
+    <message>Authentication is required to inspect Firewall status (UFW / nftables)</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-probe</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">firewall</annotate>
+  </action>
+  <action id="org.norse.debian-update.probe.secureboot-eac">
+    <description>Read-only diagnostic probe: Secure Boot, BitLocker &amp; EAC readiness</description>
+    <message>Authentication is required to inspect Secure Boot, BitLocker &amp; EAC readiness</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-probe</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">secureboot-eac</annotate>
+  </action>
+  <action id="org.norse.debian-update.probe.needrestart">
+    <description>Read-only diagnostic probe: Services &amp; CPU microcode (needrestart)</description>
+    <message>Authentication is required to inspect Services &amp; CPU microcode (needrestart)</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-probe</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">needrestart</annotate>
+  </action>
+</policyconfig>

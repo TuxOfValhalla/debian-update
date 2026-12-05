@@ -1,0 +1,35 @@
+# Build & release artifacts (upload .deb + SHA256SUMS as GitHub Release assets)
+*.deb
+releases/
+target/
+target-swarm-*/
+status.json
+*.tmp
+__pycache__/
+*.pyc
+
+# Internal research, plans, agent notes, fixtures & dev tools (local only)
+/.claude/
+.showcase_tmp/
+.readme_tmp/
+docs/
+tests/
+tools/
+AGENTS.md
+CLAUDE.md
+ROADMAP.md
+claude_log.md
+claude_workdoc.md
+handoff_*.md
+
+# Legacy 1.0 Python/Bash reference files (kept on main 1.0 LTS branch only)
+/bin/
+/lib/
+/debian/
+/desktop/
+/polkit/
+/systemd/
+assets/screenshots/01_debian_update_status_applet.png
+assets/screenshots/02_debian_update_applet_menu.png
+assets/screenshots/03_debian_update_CLI.png
+assets/screenshots/04_debian_update_CLI.png

@@ -1,0 +1,158 @@
+.TH DEBIAN-UPDATE 1 "2026-11-22" "debian-update 26.12.1" "User Commands"
+.SH NAME
+debian-update \- interactive Debian system updater and read-only diagnostic CLI
+.SH SYNOPSIS
+.B debian-update
+.RB [ \-\-pause\-at\-exit ]
+.br
+.B debian-update
+.I subcommand
+.RB [ \-\-json ]
+.br
+.B debian-update
+.B mcp
+.br
+.B debian-update
+.RB [ \-\-version | \-h | \-\-help | \-\-rustguard\-* ]
+.SH DESCRIPTION
+.B debian-update
+is the command-line interface for the Debian Update 2.0 suite on Debian 13,
+testing, and sid.
+When invoked without a subcommand, it runs an interactive terminal update
+workflow that checks APT packages, inspects held packages, checks
+.BR apt-listbugs (1)
+and
+.BR apt-listchanges (1)
+when available, protects
+.BR dpkg (1)
+against accidental terminal interrupts, and offers controlled service restarts
+via
+.BR needrestart (1).
+.PP
+All diagnostic subcommands and the
+.B mcp
+subcommand are strictly read-only: they never invoke
+.BR sudo (8),
+never modify
+.IR /etc ,
+and never install or remove packages.
+.SH SUBCOMMANDS
+.TP
+.B mcp
+Start the read-only JSON-RPC 2.0 Model Context Protocol server
+.RB ( norse-rustguard )
+on standard input and standard output.
+Refuses to run as root (exit code 2) and automatically redacts user paths,
+hostnames, machine IDs, UUIDs, and email addresses.
+.TP
+.BR doctor " [" \-\-json ]
+Run read-only system and desktop health checks covering dpkg state,
+PipeWire/WirePlumber, desktop session and display manager, NVIDIA modesetting,
+sudo group membership, boot configuration, and printing.
+.TP
+.BR sources " [" \-\-json ]
+Inspect APT
+.I .list
+and deb822
+.I .sources
+files under
+.I /etc/apt/
+and report diagnostics (for example mixed-suite repositories, PPAs, backports,
+or missing non-free-firmware components).
+.TP
+.BR held " [" \-\-json ]
+Explain held-back APT packages by combining
+.BR apt-mark (8),
+.BR apt-cache (8)
+policy, simulated upgrades, Debian transition metadata, and RC bug reports.
+.TP
+.BR conffiles " [" \-\-json ]
+Scan
+.I /etc
+for leftover
+.I .dpkg-*
+and
+.I .ucf-*
+configuration files and report metadata and recommendations without reading
+sensitive credential files.
+.TP
+.BR status " [" \-\-json ]
+Display the cached update status written by
+.BR debian-update-check .
+.TP
+.BR repair-check " [" \-\-json ]
+Assess whether dpkg or APT repair is needed and safe to perform without
+modifying system state.
+.SH OPTIONS
+.TP
+.B \-\-pause\-at\-exit
+Wait for Enter before exiting when standard input is attached to a terminal.
+Used when launched from
+.B debian-update-tray
+in a terminal emulator window.
+.TP
+.B \-\-json
+Emit structured JSON output instead of plain text.
+Supported by
+.BR doctor ,
+.BR sources ,
+.BR held ,
+.BR conffiles ,
+.BR status ,
+and
+.BR repair-check .
+Not accepted by
+.BR mcp .
+.TP
+.B \-\-version
+Print the program version and exit 0.
+.TP
+.BR \-h ", " \-\-help
+Print usage information and exit 0.
+.TP
+.B \-\-rustguard\-*
+NorseRustGuard diagnostic options (such as
+.B \-\-rustguard\-doctor
+or
+.BR \-\-rustguard\-log ).
+.SH EXIT STATUS
+.TP
+.B 0
+Completed cleanly (or no error-level findings for
+.BR doctor ,
+.BR sources ,
+.BR held ,
+.BR conffiles ,
+.BR status ,
+and
+.BR repair-check ).
+.TP
+.B 1
+An error occurred, an unknown option was supplied, or a diagnostic subcommand
+detected a problem or required repair.
+.TP
+.B 2
+.B debian-update mcp
+refused to run as root.
+.TP
+.B 130
+Interactive update run cancelled before any package changes were made.
+.SH FILES
+.TP
+.I /var/cache/debian-update/status.json
+Cached update status (mode 0644, directory mode 0755) written by
+.IR /usr/libexec/debian-update-check .
+.TP
+.I ~/.config/debian-update/config.json
+Per-user configuration storing
+.B language_override
+and
+.B tray_launch_mode
+settings.
+.SH SEE ALSO
+.BR debian-update-gui (1),
+.BR apt-get (8),
+.BR dpkg (1),
+.BR pkexec (1)
+.SH AUTHOR
+Tux of Valhalla <tuxofvalhalla@proton.me>

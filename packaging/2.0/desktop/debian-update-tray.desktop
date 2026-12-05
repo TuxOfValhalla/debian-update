@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Debian Update Tray
+GenericName=Update Indicator
+Comment=System tray indicator for pending Debian APT and Flatpak updates
+Exec=/usr/bin/debian-update-tray
+Icon=debian-update-pending
+Terminal=false
+Categories=System;Monitor;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+X-KDE-autostart-after=panel

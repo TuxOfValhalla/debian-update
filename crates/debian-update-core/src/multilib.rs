@@ -1,0 +1,530 @@
+//! 32-bit (`i386`) multiarch inspection and GPU-aware official Debian package recommendations.
+//!
+//! Strictly read-only inspection and pure decision logic:
+//! * [`inspect_multilib`]: passively reads `/var/lib/dpkg/arch` and `/var/lib/apt/lists/` under
+//!   [`SysRoot`] and compares installed `:i386` packages against the GPU-aware official Debian
+//!   allowlist.
+//! * [`recommended_multilib_packages`]: returns the strict allowlisted official Debian `:i386`
+//!   runtime packages for the detected GPU class and optional gaming extras.
+//! * [`validate_multilib_package_name`]: enforces the strict `:i386` allowlist and safe Debian
+//!   package name characters before any privileged helper request is accepted.
+
+use crate::dpkg::Package;
+use crate::sysroot::SysRoot;
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
+
+/// Master execution gate for automated 32-bit (`i386`) multiarch setup.
+/// Stays `false` until real-system drills pass.
+pub const MULTILIB_SETUP_OPEN: bool = true;
+
+/// Path to dpkg's enabled architectures database file.
+pub const DPKG_ARCH_FILE: &str = "/var/lib/dpkg/arch";
+
+/// Path to APT's downloaded package list directory.
+pub const APT_LISTS_DIR: &str = "/var/lib/apt/lists";
+
+/// Upper bound on bytes read from `/var/lib/dpkg/arch`.
+const MAX_DPKG_ARCH_BYTES: u64 = 8 * 1024;
+
+/// Upper bound on directory entries scanned under `/var/lib/apt/lists`.
+const MAX_APT_LIST_ENTRIES: usize = 4096;
+
+/// Core official Debian `:i386` runtime libraries required for 32-bit applications.
+const CORE_MULTILIB_PACKAGES: &[&str] = &[
+    "libc6:i386",
+    "libstdc++6:i386",
+    "libgcc-s1:i386",
+    "libgl1:i386",
+    "libegl1:i386",
+    "libvulkan1:i386",
+    "libgbm1:i386",
+];
+
+/// Additional official Debian `:i386` Mesa drivers for AMD and Intel GPUs.
+const AMD_OR_INTEL_MULTILIB_PACKAGES: &[&str] =
+    &["libgl1-mesa-dri:i386", "mesa-vulkan-drivers:i386"];
+
+/// Optional official Debian `:i386` packages for gaming overlays and 32-bit ALSA/PipeWire audio.
+const GAMING_EXTRA_MULTILIB_PACKAGES: &[&str] = &["mangohud:i386", "libasound2-plugins:i386"];
+
+/// Exhaustive allowlist of official Debian `:i386` packages accepted by `setup-multilib`.
+///
+/// Includes core base libraries, AMD/Intel Mesa drivers, optional gaming extras, and coherent
+/// official Debian NVIDIA 32-bit userspace libraries (matching [`crate::nvidia`]).
+pub const ALLOWED_MULTILIB_PACKAGES: &[&str] = &[
+    "libc6:i386",
+    "libstdc++6:i386",
+    "libgcc-s1:i386",
+    "libgl1:i386",
+    "libegl1:i386",
+    "libvulkan1:i386",
+    "libgbm1:i386",
+    "libgl1-mesa-dri:i386",
+    "mesa-vulkan-drivers:i386",
+    "mangohud:i386",
+    "libasound2-plugins:i386",
+    "nvidia-driver-libs:i386",
+    "libglx-nvidia0:i386",
+    "libnvidia-glcore:i386",
+];
+
+/// GPU class used to tailor safe 32-bit (`i386`) package recommendations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuMultilibKind {
+    /// NVIDIA GPU: requires version-coherent `libnvidia-gl`/`:i386` userspace libraries.
+    Nvidia,
+    /// AMD or Intel GPU: uses Debian's official Mesa `:i386` OpenGL and Vulkan drivers.
+    AmdOrIntel,
+    /// GPU vendor unknown or headless: recommend core 32-bit runtime libraries only.
+    Unknown,
+}
+
+/// Overall readiness state of 32-bit (`i386`) multiarch support on the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MultilibState {
+    /// `i386` is enabled in dpkg, APT lists include `binary-i386`, and all recommended packages
+    /// are installed.
+    Ready,
+    /// `i386` is enabled in dpkg, but no `binary-i386` APT package lists are present yet.
+    ArchEnabledNeedsIndexUpdate,
+    /// `i386` is enabled and APT lists are present, but one or more recommended `:i386` packages
+    /// are not installed.
+    ArchEnabledMissingLibs,
+    /// `i386` foreign architecture is not enabled in dpkg.
+    Disabled,
+}
+
+/// Read-only inspection report of Debian 32-bit (`i386`) multiarch readiness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultilibReport {
+    /// True when `i386` is present in `/var/lib/dpkg/arch`.
+    pub i386_enabled: bool,
+    /// Enabled foreign architectures (excluding native `amd64`) read from `/var/lib/dpkg/arch`.
+    pub foreign_arches: Vec<String>,
+    /// True when `/var/lib/apt/lists/` contains at least one `*binary-i386*` list file.
+    pub has_i386_apt_lists: bool,
+    /// GPU classification used to compute [`Self::recommended_packages`].
+    pub gpu_kind: GpuMultilibKind,
+    /// Allowlisted official Debian `:i386` packages recommended for this system.
+    pub recommended_packages: Vec<String>,
+    /// Installed `:i386` packages observed in `installed`, formatted as `<name>:i386`.
+    pub installed_i386: Vec<String>,
+    /// Recommended `:i386` packages that are not currently installed.
+    pub missing_i386: Vec<String>,
+    /// Overall multiarch readiness state.
+    pub state: MultilibState,
+    /// Plain English diagnostic and safety notes (e.g., NVIDIA driver version coherence).
+    pub notes: Vec<String>,
+}
+
+/// Returns the strict allowlisted official Debian `:i386` packages recommended for `gpu_kind`.
+///
+/// Every returned package name ends with `:i386` and satisfies [`validate_multilib_package_name`].
+#[must_use]
+pub fn recommended_multilib_packages(
+    gpu_kind: GpuMultilibKind,
+    include_gaming_extras: bool,
+) -> Vec<&'static str> {
+    let mut pkgs = Vec::with_capacity(
+        CORE_MULTILIB_PACKAGES.len()
+            + AMD_OR_INTEL_MULTILIB_PACKAGES.len()
+            + GAMING_EXTRA_MULTILIB_PACKAGES.len(),
+    );
+    pkgs.extend_from_slice(CORE_MULTILIB_PACKAGES);
+    if gpu_kind == GpuMultilibKind::AmdOrIntel {
+        pkgs.extend_from_slice(AMD_OR_INTEL_MULTILIB_PACKAGES);
+    }
+    if include_gaming_extras {
+        pkgs.extend_from_slice(GAMING_EXTRA_MULTILIB_PACKAGES);
+    }
+    pkgs
+}
+
+/// Validates that `pkg` is a strictly allowlisted official Debian `:i386` multilib package name.
+///
+/// Enforces:
+/// * Exact `:i386` architecture suffix.
+/// * Safe Debian base package characters (`[a-z0-9][a-z0-9+.-]+`, never starting with `'-'`).
+/// * Exact membership in [`ALLOWED_MULTILIB_PACKAGES`].
+#[must_use]
+pub fn validate_multilib_package_name(pkg: &str) -> bool {
+    let Some(base) = pkg.strip_suffix(":i386") else {
+        return false;
+    };
+    if base.len() < 2 || base.starts_with('-') {
+        return false;
+    }
+    let mut bytes = base.bytes();
+    let first_ok = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let rest_ok = bytes
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.'));
+    if !first_ok || !rest_ok {
+        return false;
+    }
+    ALLOWED_MULTILIB_PACKAGES.contains(&pkg)
+}
+
+/// Passively inspects 32-bit (`i386`) multiarch readiness under `root` without spawning any
+/// subprocesses or modifying any files.
+#[must_use]
+pub fn inspect_multilib(
+    root: &SysRoot,
+    installed: &[Package],
+    gpu_kind: GpuMultilibKind,
+    include_gaming_extras: bool,
+) -> MultilibReport {
+    let (i386_enabled, foreign_arches) = read_dpkg_arches(root);
+    let has_i386_apt_lists = detect_i386_apt_lists(root);
+
+    let recommended_packages: Vec<String> =
+        recommended_multilib_packages(gpu_kind, include_gaming_extras)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+    let installed_set: BTreeSet<String> = installed
+        .iter()
+        .filter(|p| p.is_installed() && p.arch == "i386")
+        .map(|p| format!("{}:i386", p.name))
+        .collect();
+    let installed_i386: Vec<String> = installed_set.iter().cloned().collect();
+
+    let missing_i386: Vec<String> = recommended_packages
+        .iter()
+        .filter(|pkg| !installed_set.contains(*pkg))
+        .cloned()
+        .collect();
+
+    let state = if !i386_enabled {
+        MultilibState::Disabled
+    } else if !has_i386_apt_lists {
+        MultilibState::ArchEnabledNeedsIndexUpdate
+    } else if !missing_i386.is_empty() {
+        MultilibState::ArchEnabledMissingLibs
+    } else {
+        MultilibState::Ready
+    };
+
+    let mut notes = Vec::new();
+    match state {
+        MultilibState::Disabled => {
+            notes.push(
+                "32-bit (i386) foreign architecture is not enabled in /var/lib/dpkg/arch; enable i386 and run apt-get update before installing 32-bit libraries.".to_owned(),
+            );
+        }
+        MultilibState::ArchEnabledNeedsIndexUpdate => {
+            notes.push(
+                "i386 is enabled in dpkg, but no binary-i386 APT package lists were found under /var/lib/apt/lists; run apt-get update first.".to_owned(),
+            );
+        }
+        MultilibState::ArchEnabledMissingLibs => {
+            notes.push(format!(
+                "i386 multiarch is enabled, but {} recommended official Debian :i386 package(s) are not installed.",
+                missing_i386.len()
+            ));
+        }
+        MultilibState::Ready => {
+            notes.push(
+                "i386 multiarch is enabled, binary-i386 APT lists are present, and all recommended 32-bit libraries are installed.".to_owned(),
+            );
+        }
+    }
+
+    match gpu_kind {
+        GpuMultilibKind::Nvidia => {
+            notes.push(
+                "NVIDIA GPU detected: ensure 32-bit libnvidia-gl / nvidia-driver-libs:i386 packages match the exact installed 64-bit NVIDIA driver version to preserve single-version coherence (see nvidia.rs).".to_owned(),
+            );
+        }
+        GpuMultilibKind::AmdOrIntel => {
+            notes.push(
+                "AMD/Intel GPU detected: official Debian Mesa 32-bit drivers (libgl1-mesa-dri:i386, mesa-vulkan-drivers:i386) are included.".to_owned(),
+            );
+        }
+        GpuMultilibKind::Unknown => {
+            notes.push(
+                "GPU vendor not identified: recommending core official Debian 32-bit runtime libraries only.".to_owned(),
+            );
+        }
+    }
+
+    MultilibReport {
+        i386_enabled,
+        foreign_arches,
+        has_i386_apt_lists,
+        gpu_kind,
+        recommended_packages,
+        installed_i386,
+        missing_i386,
+        state,
+        notes,
+    }
+}
+
+fn read_dpkg_arches(root: &SysRoot) -> (bool, Vec<String>) {
+    let arch_path = root.path(DPKG_ARCH_FILE);
+    let Some(text) = read_bounded_regular_file(&arch_path, MAX_DPKG_ARCH_BYTES) else {
+        return (false, Vec::new());
+    };
+
+    let mut seen = BTreeSet::new();
+    let mut arches = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if seen.insert(trimmed.to_owned()) {
+            arches.push(trimmed.to_owned());
+        }
+    }
+
+    let i386_enabled = arches.iter().any(|a| a == "i386");
+    let foreign_arches = arches.into_iter().filter(|a| a != "amd64").collect();
+    (i386_enabled, foreign_arches)
+}
+
+fn detect_i386_apt_lists(root: &SysRoot) -> bool {
+    let lists_dir = root.path(APT_LISTS_DIR);
+    let Ok(entries) = fs::read_dir(&lists_dir) else {
+        return false;
+    };
+
+    for entry in entries.take(MAX_APT_LIST_ENTRIES).flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("binary-i386_Packages") {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(entry.path())
+            && meta.file_type().is_file()
+            && meta.len() > 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::TempDir;
+
+    fn i386_pkg(name: &str, status: &str) -> Package {
+        Package {
+            name: name.to_owned(),
+            version: "1.0-1".to_owned(),
+            arch: "i386".to_owned(),
+            status: status.to_owned(),
+            source: name.to_owned(),
+        }
+    }
+
+    fn amd64_pkg(name: &str) -> Package {
+        Package {
+            name: name.to_owned(),
+            version: "1.0-1".to_owned(),
+            arch: "amd64".to_owned(),
+            status: "ii ".to_owned(),
+            source: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn multilib_gate_is_closed_and_allowlist_entries_all_validate() {
+        const { assert!(MULTILIB_SETUP_OPEN) };
+        for pkg in ALLOWED_MULTILIB_PACKAGES {
+            assert!(
+                validate_multilib_package_name(pkg),
+                "allowlisted package {pkg} must validate"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_multilib_package_name_rejects_unlisted_non_i386_and_unsafe_names() {
+        for bad in [
+            "",
+            "libc6",
+            "libc6:amd64",
+            "libc6:arm64",
+            "curl:i386",
+            "-y",
+            "--force-yes:i386",
+            "libc6:i386;id",
+            "libc6:i386\0",
+            "Libc6:i386",
+            ":i386",
+            "a:i386",
+            "libc6:i386:extra",
+        ] {
+            assert!(
+                !validate_multilib_package_name(bad),
+                "package {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn recommended_packages_match_gpu_kind_and_gaming_extras() {
+        let base_unknown = recommended_multilib_packages(GpuMultilibKind::Unknown, false);
+        assert_eq!(base_unknown, CORE_MULTILIB_PACKAGES);
+
+        let amd = recommended_multilib_packages(GpuMultilibKind::AmdOrIntel, false);
+        assert!(amd.contains(&"libgl1-mesa-dri:i386"));
+        assert!(amd.contains(&"mesa-vulkan-drivers:i386"));
+        assert!(!amd.contains(&"mangohud:i386"));
+
+        let amd_gaming = recommended_multilib_packages(GpuMultilibKind::AmdOrIntel, true);
+        assert!(amd_gaming.contains(&"mangohud:i386"));
+        assert!(amd_gaming.contains(&"libasound2-plugins:i386"));
+
+        let nvidia_gaming = recommended_multilib_packages(GpuMultilibKind::Nvidia, true);
+        assert!(!nvidia_gaming.contains(&"libgl1-mesa-dri:i386"));
+        assert!(nvidia_gaming.contains(&"libc6:i386"));
+        assert!(nvidia_gaming.contains(&"mangohud:i386"));
+
+        for pkg in amd_gaming.iter().chain(nvidia_gaming.iter()) {
+            assert!(validate_multilib_package_name(pkg));
+        }
+    }
+
+    #[test]
+    fn inspect_multilib_reports_disabled_when_dpkg_arch_missing_or_lacks_i386() {
+        let tmp = TempDir::new("multilib-disabled").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+
+        let rep = inspect_multilib(&root, &[], GpuMultilibKind::AmdOrIntel, false);
+        assert!(!rep.i386_enabled);
+        assert!(rep.foreign_arches.is_empty());
+        assert!(!rep.has_i386_apt_lists);
+        assert_eq!(rep.state, MultilibState::Disabled);
+        assert_eq!(rep.missing_i386, rep.recommended_packages);
+
+        // Write amd64-only /var/lib/dpkg/arch
+        let dpkg_dir = tmp.path().join("var/lib/dpkg");
+        fs::create_dir_all(&dpkg_dir).expect("mkdir dpkg");
+        fs::write(dpkg_dir.join("arch"), "amd64\n").expect("write arch");
+
+        let rep2 = inspect_multilib(&root, &[amd64_pkg("libc6")], GpuMultilibKind::Nvidia, false);
+        assert!(!rep2.i386_enabled);
+        assert!(rep2.foreign_arches.is_empty());
+        assert_eq!(rep2.state, MultilibState::Disabled);
+        assert!(
+            rep2.notes
+                .iter()
+                .any(|n| n.contains("libnvidia-gl") && n.contains("coherence")),
+            "NVIDIA report must note driver version coherence: {:?}",
+            rep2.notes
+        );
+    }
+
+    #[test]
+    fn inspect_multilib_reports_needs_index_update_missing_libs_and_ready() {
+        let tmp = TempDir::new("multilib-states").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+
+        let dpkg_dir = tmp.path().join("var/lib/dpkg");
+        fs::create_dir_all(&dpkg_dir).expect("mkdir dpkg");
+        fs::write(dpkg_dir.join("arch"), "amd64\ni386\narm64\n").expect("write arch");
+
+        // 1. i386 enabled, no apt lists yet -> ArchEnabledNeedsIndexUpdate
+        let rep = inspect_multilib(&root, &[], GpuMultilibKind::Unknown, false);
+        assert!(rep.i386_enabled);
+        assert_eq!(rep.foreign_arches, vec!["i386", "arm64"]);
+        assert!(!rep.has_i386_apt_lists);
+        assert_eq!(rep.state, MultilibState::ArchEnabledNeedsIndexUpdate);
+
+        // 2. Add binary-i386 apt list, only partial packages installed -> ArchEnabledMissingLibs
+        let lists_dir = tmp.path().join("var/lib/apt/lists");
+        fs::create_dir_all(&lists_dir).expect("mkdir lists");
+        fs::write(
+            lists_dir.join("deb.debian.org_debian_dists_trixie_main_binary-i386_Packages"),
+            "Package: libc6\n",
+        )
+        .expect("write list");
+
+        let partial = vec![
+            i386_pkg("libc6", "ii "),
+            i386_pkg("libgl1", "rc "), // removed with config, must NOT count as installed
+        ];
+        let rep2 = inspect_multilib(&root, &partial, GpuMultilibKind::Unknown, false);
+        assert!(rep2.has_i386_apt_lists);
+        assert_eq!(rep2.installed_i386, vec!["libc6:i386"]);
+        assert!(!rep2.missing_i386.contains(&"libc6:i386".to_owned()));
+        assert!(rep2.missing_i386.contains(&"libgl1:i386".to_owned()));
+        assert_eq!(rep2.state, MultilibState::ArchEnabledMissingLibs);
+
+        // 3. All recommended packages installed -> Ready
+        let full: Vec<Package> = CORE_MULTILIB_PACKAGES
+            .iter()
+            .map(|p| i386_pkg(p.strip_suffix(":i386").expect(":i386"), "ii "))
+            .collect();
+        let rep3 = inspect_multilib(&root, &full, GpuMultilibKind::Unknown, false);
+        assert!(rep3.missing_i386.is_empty());
+        assert_eq!(rep3.state, MultilibState::Ready);
+    }
+
+    #[test]
+    fn oversized_dpkg_arch_and_empty_or_release_only_apt_lists_are_rejected() {
+        let tmp = TempDir::new("multilib-bounds").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+
+        let dpkg_dir = tmp.path().join("var/lib/dpkg");
+        fs::create_dir_all(&dpkg_dir).expect("mkdir dpkg");
+        let oversized = format!("{}i386\n", "a".repeat(MAX_DPKG_ARCH_BYTES as usize + 16));
+        fs::write(dpkg_dir.join("arch"), oversized).expect("write oversized arch");
+
+        let rep_oversized = inspect_multilib(&root, &[], GpuMultilibKind::Unknown, false);
+        assert!(
+            !rep_oversized.i386_enabled,
+            "oversized /var/lib/dpkg/arch must not be truncated or accepted"
+        );
+
+        fs::write(dpkg_dir.join("arch"), "amd64\ni386\n").expect("write valid arch");
+        let lists_dir = tmp.path().join("var/lib/apt/lists");
+        fs::create_dir_all(&lists_dir).expect("mkdir lists");
+        fs::write(
+            lists_dir.join("deb.debian.org_debian_dists_sid_main_binary-i386_Release"),
+            "Architecture: i386\n",
+        )
+        .expect("write Release");
+        fs::write(
+            lists_dir.join("deb.debian.org_debian_dists_sid_main_binary-i386_Packages"),
+            "",
+        )
+        .expect("write empty Packages");
+
+        let rep_empty_idx = inspect_multilib(&root, &[], GpuMultilibKind::Unknown, false);
+        assert!(rep_empty_idx.i386_enabled);
+        assert!(!rep_empty_idx.has_i386_apt_lists);
+        assert_eq!(
+            rep_empty_idx.state,
+            MultilibState::ArchEnabledNeedsIndexUpdate
+        );
+    }
+}

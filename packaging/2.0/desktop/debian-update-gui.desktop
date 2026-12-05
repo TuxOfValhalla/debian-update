@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Debian Update
+GenericName=System Updater
+Comment=Review and manage Debian APT, Flatpak, and system updates
+Exec=/usr/bin/debian-update-gui
+Icon=debian-update-ok
+Terminal=false
+Categories=Settings;PackageManager;
+Keywords=debian;apt;update;upgrade;packages;flatpak;
+StartupNotify=true
+StartupWMClass=debian-update-gui

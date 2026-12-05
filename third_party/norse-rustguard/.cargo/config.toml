@@ -1,0 +1,6 @@
+# Only for work in this repository (not part of the published package): compiles the large unit tests
+# in `crates/norse-rustguard/src/*_tests.rs`, which the package leaves out. `RUSTFLAGS` in the
+# environment replaces this setting; `tests/repo_tests_are_compiled.rs` then fails, so the unit tests
+# are never skipped without notice.
+[build]
+rustflags = ["--cfg", "rustguard_repo_tests"]

@@ -1,0 +1,38 @@
+.TH NORSE-EAC-RUN 1 "2026-11-22" "debian-update 26.12.1" "User Commands"
+.SH NAME
+norse-eac-run \- Easy Anti-Cheat Linux launch wrapper for Debian Update
+.SH SYNOPSIS
+.B norse-eac-run
+.RB [ \-\-dry\-run ]
+.I command
+.RI [ args ... ]
+.SH DESCRIPTION
+.B norse-eac-run
+is a thin launch wrapper around
+.B debian-update eac-run
+designed for Steam, Heroic, and Lutris launch options
+.RB ( "norse-eac-run %command%" ).
+.PP
+When the system is already running the CachyOS EAC kernel, the target command is
+launched immediately with zero overhead.
+When running a standard daily kernel,
+.B norse-eac-run
+queues the launch with a 15-minute TTL and reboots via UEFI BootNext into the
+EAC kernel, where
+.I /etc/xdg/autostart/norse-eac-resume.desktop
+automatically resumes the queued command on login.
+.SH OPTIONS
+.TP
+.B \-\-dry\-run
+Preview the EAC launch or BootNext reboot plan without executing or rebooting.
+.SH FILES
+.TP
+.I /etc/xdg/autostart/norse-eac-resume.desktop
+XDG autostart entry invoking
+.B debian-update eac-resume
+after rebooting into the EAC kernel.
+.SH SEE ALSO
+.BR debian-update (1),
+.BR efibootmgr (8)
+.SH AUTHOR
+Tux of Valhalla <tuxofvalhalla@proton.me>

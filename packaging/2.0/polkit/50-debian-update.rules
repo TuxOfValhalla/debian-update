@@ -1,0 +1,15 @@
+// Managed by debian-update.
+// Installed to /etc/polkit-1/rules.d/50-debian-update.rules (declared in debian/conffiles).
+//
+// Scope all privileged helper verbs (org.norse.debian-update.*) to active local
+// members of the sudo group with explicit administrator authentication (AUTH_ADMIN_KEEP).
+// Zero passwordless rules exist: background update checks run unprivileged as the
+// logged-in user (systemd --user + persistent $XDG_CACHE_HOME/debian-update/).
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf("org.norse.debian-update.") === 0) {
+        if (subject.active && subject.local && subject.isInGroup("sudo")) {
+            return polkit.Result.AUTH_ADMIN_KEEP;
+        }
+        return polkit.Result.NO;
+    }
+});

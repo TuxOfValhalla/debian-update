@@ -1,0 +1,62 @@
+[package]
+name = "norse-rustguard"
+description = "A caretaker that lives inside your Rust program: it switches off features that fail and keeps resource use under control."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["watchdog", "resilience", "circuit-breaker", "diagnostics", "logging"]
+categories = ["development-tools::debugging", "concurrency"]
+# What goes into the published package. The tests stay out: the integration tests in `tests/` read the
+# shared fixture in the repository's `conformance/` folder, and the large unit tests in `src/*_tests.rs`
+# are only compiled with `--cfg rustguard_repo_tests`, which the repository's `.cargo/config.toml` sets
+# (so `cargo test` in the unpacked package runs the doctests and the small unit tests, with any
+# features). The README is the repository's (`readme` above; Cargo copies it in). The licence files are
+# copies of the ones in the repository root (CI checks that they are identical).
+include = ["src/**/*.rs", "!src/*_tests.rs", "examples/*.rs", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[package.metadata.docs.rs]
+# Document every optional integration and the test kit, each marked with the Cargo feature it needs
+# (`--cfg docsrs` turns on `doc_cfg` in src/lib.rs on the nightly compiler docs.rs uses).
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Test kit for `[dev-dependencies]`: fake system, manual clock, records in memory. Adds no dependencies
+# and changes no behaviour of ordinary guards.
+testkit = []
+# `norse_rustguard::tracing::layer()`: warnings and errors of every crate that uses `tracing` go into
+# the log (category LIB), and RustGuard's own state changes become `tracing` events.
+tracing = ["dep:tracing-core", "dep:tracing-subscriber"]
+# `norse_rustguard::log::tee()`: the same for crates that use `log`.
+log = ["dep:log"]
+# `norse_rustguard::cli::Args` for `#[command(flatten)]` in a program that uses clap.
+clap = ["dep:clap"]
+
+[dependencies]
+# Every dependency is optional: without features the normal graph holds only this crate.
+tracing-core = { version = "0.1.33", optional = true, default-features = false }
+tracing-subscriber = { version = "0.3.18", optional = true, default-features = false }
+log = { version = "0.4.21", optional = true }
+clap = { version = "4.5.20", optional = true, default-features = false, features = ["std", "derive"] }
+
+[dev-dependencies]
+serde_json = "1"
+# For the tests of the `tracing` and `log` features (events from "other crates", a subscriber).
+tracing = { version = "0.1.40", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.18", default-features = false, features = ["registry"] }
+log = { version = "0.4.21", features = ["std"] }
+# Enables the test kit for this crate's own tests and examples. Path only, so `cargo package` leaves it
+# out of the published manifest.
+norse-rustguard = { path = ".", features = ["testkit"] }
+
+[[example]]
+name = "testing"
+required-features = ["testkit"]

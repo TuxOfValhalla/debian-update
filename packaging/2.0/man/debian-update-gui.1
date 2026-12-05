@@ -1,0 +1,62 @@
+.TH DEBIAN-UPDATE-GUI 1 "2026-11-22" "debian-update 26.12.1" "User Commands"
+.SH NAME
+debian-update-gui \- graphical desktop interface for Debian Update
+.SH SYNOPSIS
+.B debian-update-gui
+.SH DESCRIPTION
+.B debian-update-gui
+is the native graphical desktop interface for the Debian Update 2.0 suite.
+It runs strictly as the unprivileged desktop user and renders with
+.B wgpu
+by default.
+.PP
+The window presents an overview of pending APT and Flatpak updates, held
+packages, transaction history, kernel and NVIDIA driver status, system health
+diagnostics, APT software sources, leftover configuration files, curated
+applications, managed system tweaks, AppImage integrations, and user settings.
+.PP
+Privileged operations are never performed inside the GUI process itself.
+Instead, approved actions are delegated across a bounded Polkit boundary to
+.I /usr/libexec/debian-update-helper
+with explicit administrator authentication
+.RB ( auth_admin_keep )
+for active local members of the
+.B sudo
+group.
+.SH ENVIRONMENT
+.TP
+.B DEBIAN_UPDATE_GUI_RENDERER
+Set to
+.B glow
+to request the OpenGL fallback renderer when built with both
+.B wgpu
+and
+.B glow
+support.
+.SH FILES
+.TP
+.I ~/.config/debian-update/config.json
+Per-user configuration shared with
+.B debian-update
+and
+.B debian-update-tray
+(language override, theme preference, and tray launch mode).
+.TP
+.I /var/cache/debian-update/status.json
+Cached background update status produced by
+.IR /usr/libexec/debian-update-check .
+.TP
+.I /usr/share/polkit-1/actions/org.norse.debian-update.policy
+Polkit action definitions for all privileged helper verbs.
+.TP
+.I /etc/polkit-1/rules.d/50-debian-update.rules
+Polkit authorization rules restricting helper verbs and background checker
+triggers to active local members of the
+.B sudo
+group.
+.SH SEE ALSO
+.BR debian-update (1),
+.BR pkexec (1),
+.BR polkit (8)
+.SH AUTHOR
+Tux of Valhalla <tuxofvalhalla@proton.me>

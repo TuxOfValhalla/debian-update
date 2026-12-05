@@ -1,0 +1,18 @@
+{"rows": [
+  {"class": "red", "when": ["desktop.compositor == weston"],
+   "text": "This desktop (Weston) offers programs no way to capture the screen."},
+  {"class": "red", "when": ["desktop.compositor == gamescope"],
+   "text": "This desktop (Gamescope) offers programs no way to capture the screen."},
+  {"class": "unknown", "when": ["desktop.identity_confidence == low"],
+   "text": "The desktop could not be identified, so screen capture is not tried."},
+  {"class": "green", "when": ["desktop.compositor == hyprland"],
+   "needs": ["wayland.zwlr_layer_shell_v1", "wayland.zwlr_screencopy_manager_v1"]},
+  {"class": "yellow", "when": ["desktop.compositor == sway"], "needs": ["wayland.zwlr_layer_shell_v1"]},
+  {"class": "yellow", "when": ["desktop.compositor == kwin"], "needs": ["wayland.zwlr_layer_shell_v1"]},
+  {"class": "yellow", "when": ["desktop.compositor == gnome-shell"], "needs": ["wayland.zwlr_layer_shell_v1"]},
+  {"class": "yellow", "when": ["desktop.compositor == labwc"], "needs": ["wayland.zwlr_layer_shell_v1"]},
+  {"class": "yellow", "when": ["desktop.compositor == river"], "needs": ["wayland.zwlr_layer_shell_v1"]},
+  {"class": "yellow", "when": ["desktop.compositor == niri"], "needs": ["wayland.zwlr_layer_shell_v1"]},
+  {"class": "yellow", "when": ["desktop.compositor == wayfire"], "needs": ["wayland.zwlr_layer_shell_v1"]},
+  {"class": "yellow", "when": ["desktop.compositor == cosmic"], "needs": ["wayland.zwlr_layer_shell_v1"]}
+]}

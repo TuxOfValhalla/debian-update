@@ -1,0 +1,313 @@
+{
+  "version": 1,
+  "description": "Expected reading of conformance/records.jsonl. Keys are 1-based line numbers.",
+  "reader_rules": [
+    "Ignore unknown fields.",
+    "Required: ts (or timestamp), cat (or category), lvl (or level), msg (or message). A line missing one, or with an unparseable timestamp, is skipped (valid=false).",
+    "Contract categories: SYSTEM, APP, FEATURE, PANIC, MEMORY, CPU, THREAD, ENV, LIB, CONFIG. Any other category is read as SYSTEM (a reader may keep the original text for display). There are no category aliases.",
+    "Unknown level is read as WARN.",
+    "Matching of category and level is trimmed and case-insensitive; level aliases: WARNING = WARN, HELD = HOLD, HEALED = RESCUE, BLOCKED = VETO, ERR/FAIL/FAILED = ERROR."
+  ],
+  "redaction_context": {
+    "home": "/home/exampleuser",
+    "user": "exampleuser",
+    "host": "examplehost",
+    "order": "home prefix first, then /home/<name>/ and /Users/<name>/, then user, then host",
+    "rules": [
+      "$HOME prefix -> ~",
+      "/home/<name>/ and /Users/<name>/ -> ~/",
+      "user name -> <user>",
+      "host name -> <host>"
+    ],
+    "word_rule": "The user and host names are replaced only as whole words. A word is a run of letters, digits and '_'; every other character is a boundary, including '-', '.', '/', ':', '=' and a space. So '-home-exampleuser-x' and 'exampleuser-photos' are redacted, 'exampleusers' and 'exampleuser_2' are not. User and host names shorter than 3 characters, and the host name localhost, are never replaced."
+  },
+  "records": {
+    "1": {
+      "valid": true,
+      "cat": "APP",
+      "lvl": "INFO",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": "Full record with every optional field."
+    },
+    "2": {
+      "valid": true,
+      "cat": "THREAD",
+      "lvl": "WARN",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": ""
+    },
+    "3": {
+      "valid": true,
+      "cat": "ENV",
+      "lvl": "HOLD",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": ""
+    },
+    "4": {
+      "valid": true,
+      "cat": "CONFIG",
+      "lvl": "RESCUE",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": ""
+    },
+    "5": {
+      "valid": true,
+      "cat": "MEMORY",
+      "lvl": "VETO",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": ""
+    },
+    "6": {
+      "valid": true,
+      "cat": "PANIC",
+      "lvl": "ERROR",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": ""
+    },
+    "7": {
+      "valid": true,
+      "cat": "LIB",
+      "lvl": "INFO",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": false,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": "Optional fields app, txid, ev, scope, d are all missing."
+    },
+    "8": {
+      "valid": true,
+      "cat": "FEATURE",
+      "lvl": "VETO",
+      "has_feat": true,
+      "has_v": true,
+      "has_app": true,
+      "has_pid": true,
+      "redact_required": false,
+      "redact": null,
+      "note": "Contract category FEATURE with the fields feat, v and pid."
+    },
+    "9": {
+      "valid": true,
+      "cat": "SYSTEM",
+      "lvl": "INFO",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": "Unknown lower-case category: read as SYSTEM for the contract; a reader with open categories may keep the original text (CAPTURE) for display."
+    },
+    "10": {
+      "valid": true,
+      "cat": "CPU",
+      "lvl": "WARN",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": "Unknown level NOTICE is read as WARN."
+    },
+    "11": {
+      "valid": true,
+      "cat": "CPU",
+      "lvl": "WARN",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": "Matching is trimmed and case-insensitive (' cpu ' is CPU); warning is a level alias of WARN. Categories have no aliases."
+    },
+    "12": {
+      "valid": true,
+      "cat": "CONFIG",
+      "lvl": "VETO",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": "Long names are aliases for ts, cat, lvl, msg, d. Config is CONFIG (case-insensitive); BLOCKED is a level alias of VETO."
+    },
+    "13": {
+      "valid": true,
+      "cat": "SYSTEM",
+      "lvl": "INFO",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": ""
+    },
+    "14": {
+      "valid": true,
+      "cat": "CPU",
+      "lvl": "WARN",
+      "has_feat": true,
+      "has_v": true,
+      "has_app": true,
+      "has_pid": true,
+      "redact_required": false,
+      "redact": null,
+      "note": "New fields v, pid and feat on a known category."
+    },
+    "15": {
+      "valid": true,
+      "cat": "SYSTEM",
+      "lvl": "INFO",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": "Non-ASCII text must round-trip unchanged."
+    },
+    "16": {
+      "valid": true,
+      "cat": "SYSTEM",
+      "lvl": "INFO",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": "About 3000 bytes of message; the whole line stays under 4000 bytes. Readers must not truncate."
+    },
+    "17": {
+      "valid": true,
+      "cat": "SYSTEM",
+      "lvl": "INFO",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": true,
+      "redact": {
+        "msg": "Saved the screenshot to ~/Pictures/shot.png and copied it.",
+        "d.cwd": "~",
+        "d.path": "~/.config/app/app.toml"
+      },
+      "note": "Home path: must be redacted when written."
+    },
+    "18": {
+      "valid": true,
+      "cat": "SYSTEM",
+      "lvl": "WARN",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": true,
+      "redact": {
+        "msg": "Config at ~/.config/app.toml could not be read by <user> on <host>."
+      },
+      "note": "Another user's home path, the user name and the host name."
+    },
+    "19": {
+      "valid": false,
+      "cat": null,
+      "lvl": null,
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": "Required field msg is missing: a reader skips the line."
+    },
+    "20": {
+      "valid": false,
+      "cat": null,
+      "lvl": null,
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": ""
+    },
+    "21": {
+      "valid": true,
+      "cat": "SYSTEM",
+      "lvl": "INFO",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": false,
+      "redact": null,
+      "note": "Accepted form: YYYY-MM-DD HH:MM:SS (UTC). CAPTURE is not a contract category, so it is read as SYSTEM."
+    },
+    "22": {
+      "valid": true,
+      "cat": "SYSTEM",
+      "lvl": "INFO",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": true,
+      "redact": {
+        "msg": "Cache in /var/tmp/-home-<user>-project/cache, backup in <user>-photos and a-<user>-b; exampleusers and exampleuser_2 stay.",
+        "d.dir": "/srv/data/-<user>-/x"
+      },
+      "note": "Word rule: a hyphen ends a word, so the user name between hyphens is redacted, also outside a home path; letters, digits and '_' do not end a word."
+    },
+    "23": {
+      "valid": true,
+      "cat": "SYSTEM",
+      "lvl": "WARN",
+      "has_feat": false,
+      "has_v": false,
+      "has_app": true,
+      "has_pid": false,
+      "redact_required": true,
+      "redact": {
+        "msg": "Copied from <host>-old to <host>.local as user=<user>, not from myexamplehost."
+      },
+      "note": "Word rule for the host name, and '=' as a boundary."
+    }
+  }
+}

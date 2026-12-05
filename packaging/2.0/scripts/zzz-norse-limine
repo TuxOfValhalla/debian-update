@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Debian kernel postinst/postrm hook for Norse Limine + CachyOS EAC ESP synchronization.
+# Named zzz-norse-limine so LC_ALL=C run-parts ALWAYS executes it after
+# dkms, dracut, initramfs-tools, and zz-update-grub.
+# Never invokes sudo and never modifies /boot/grub or foreign ESP directories.
+set -euo pipefail
+
+DEFAULTS_FILE="/etc/default/norse-limine"
+LIMINE_CONF="/boot/efi/EFI/limine/limine.conf"
+HELPER_BIN="/usr/libexec/debian-update-helper"
+STATE_DIR="/var/lib/debian-update/limine"
+RESEAL_MARKER="${STATE_DIR}/reseal-pending"
+
+# Respect Debian maintainer-script trigger filtering when DEB_MAINT_PARAMS is set.
+if [[ -n "${DEB_MAINT_PARAMS:-}" ]]; then
+    maint_action="$(printf '%s' "${DEB_MAINT_PARAMS}" | tr -d "'" | awk '{print $1}')"
+    case "${maint_action}" in
+        configure|remove|purge)
+            ;;
+        *)
+            exit 0
+            ;;
+    esac
+fi
+
+KERNEL_VERSION="${1:-}"
+KERNEL_IMAGE="${2:-}"
+
+# dracut skips /etc/initramfs/post-update.d/, so sync isolated EAC ESP artifacts here too.
+# Never re-sign vmlinuz-*-cachyos-eac; copy untouched upstream-signed kernel + initrd only.
+if [[ "${KERNEL_VERSION}" == *cachyos-eac* ]] && [[ -r /etc/machine-id ]]; then
+    MACHINE_ID="$(tr -d '[:space:]' < /etc/machine-id)"
+    EAC_DIR="/boot/efi/${MACHINE_ID}/linux-cachyos-eac"
+    if [[ -n "${MACHINE_ID}" && -d "${EAC_DIR}" ]]; then
+        SRC_KERNEL="${KERNEL_IMAGE:-/boot/vmlinuz-${KERNEL_VERSION}}"
+        if [[ -f "${SRC_KERNEL}" ]]; then
+            tmp_k="${EAC_DIR}/vmlinuz.tmp.$$"
+            cp -f "${SRC_KERNEL}" "${tmp_k}"
+            sync "${tmp_k}" || true
+            mv -f "${tmp_k}" "${EAC_DIR}/vmlinuz"
+        fi
+        SRC_INITRD="/boot/initrd.img-${KERNEL_VERSION}"
+        if [[ -f "${SRC_INITRD}" ]]; then
+            tmp_i="${EAC_DIR}/initramfs.tmp.$$"
+            cp -f "${SRC_INITRD}" "${tmp_i}"
+            sync "${tmp_i}" || true
+            mv -f "${tmp_i}" "${EAC_DIR}/initramfs"
+        fi
+    fi
+fi
+
+LIMINE_ENABLED="no"
+if [[ -r "${DEFAULTS_FILE}" ]]; then
+    # shellcheck disable=SC1090
+    . "${DEFAULTS_FILE}"
+fi
+
+# Exit cleanly when Limine integration is not explicitly enabled.
+if [[ "${LIMINE_ENABLED:-no}" != "yes" ]]; then
+    exit 0
+fi
+
+# Anti-recursion batching: when debian-update-helper applies multiple kernel
+# packages in one transaction, record an atomic reseal marker and defer commit.
+if [[ "${NORSE_LIMINE_DEFER:-0}" == "1" ]]; then
+    mkdir -p "${STATE_DIR}"
+    tmp_marker="${RESEAL_MARKER}.tmp.$$"
+    {
+        printf 'deferred=1\n'
+        [[ -n "${KERNEL_VERSION}" ]] && printf 'version=%s\n' "${KERNEL_VERSION}"
+        [[ -n "${KERNEL_IMAGE}" ]] && printf 'image=%s\n' "${KERNEL_IMAGE}"
+    } > "${tmp_marker}"
+    mv -f "${tmp_marker}" "${RESEAL_MARKER}"
+    exit 0
+fi
+
+# Only synchronize when Limine is deployed and the bounded helper is installed.
+if [[ ! -f "${LIMINE_CONF}" ]] || [[ ! -x "${HELPER_BIN}" ]]; then
+    exit 0
+fi
+
+if [[ -n "${KERNEL_VERSION}" ]]; then
+    exec "${HELPER_BIN}" limine-commit --kernel "${KERNEL_VERSION}"
+else
+    exec "${HELPER_BIN}" limine-commit
+fi

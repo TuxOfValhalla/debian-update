@@ -1,0 +1,28 @@
+[package]
+name = "norse-rustguard-desktop"
+description = "Finds out which desktop (Wayland compositor) a program runs on and what it offers, as facts for Norse RustGuard."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["wayland", "desktop", "compositor", "diagnostics"]
+categories = ["gui", "os::linux-apis"]
+# Not published yet: it depends on the unpublished core, and its API may still change.
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Finds the compositor process with SO_PEERCRED (through rustix). Without it the probe searches /proc.
+peercred = ["dep:rustix"]
+
+[dependencies]
+norse-rustguard = { path = "../norse-rustguard" }
+rustix = { version = "1.1", optional = true, default-features = false, features = ["std", "net"] }
+
+[dev-dependencies]
+norse-rustguard = { path = "../norse-rustguard", features = ["testkit"] }

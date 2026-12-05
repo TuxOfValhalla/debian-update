@@ -1,0 +1,38 @@
+.TH DEBIAN-UPDATE-TRAY 1 "2026-11-22" "debian-update 26.12.1" "User Commands"
+.SH NAME
+debian-update-tray \- StatusNotifierItem system tray indicator for Debian Update
+.SH SYNOPSIS
+.B debian-update-tray
+.SH DESCRIPTION
+.B debian-update-tray
+is the native StatusNotifierItem (SNI) system tray indicator for the Debian
+Update 2.0 suite.
+It runs as the unprivileged desktop user, watches
+.I /var/cache/debian-update/status.json
+for update summaries produced by
+.IR /usr/libexec/debian-update-check ,
+and reflects pending APT and Flatpak updates in the desktop panel.
+.PP
+Clicking the tray icon opens
+.BR debian-update-gui (1)
+or launches an interactive terminal session running
+.BR debian-update (1),
+depending on the user's configuration.
+.SH FILES
+.TP
+.I /etc/xdg/autostart/debian-update-tray.desktop
+XDG autostart entry that starts the tray indicator on desktop login.
+.TP
+.I ~/.config/debian-update/config.json
+Per-user configuration shared with
+.BR debian-update (1)
+and
+.BR debian-update-gui (1).
+.TP
+.I /var/cache/debian-update/status.json
+Cached background update status read by the tray indicator.
+.SH SEE ALSO
+.BR debian-update (1),
+.BR debian-update-gui (1)
+.SH AUTHOR
+Tux of Valhalla <tuxofvalhalla@proton.me>

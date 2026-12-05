@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# One-click Easy Anti-Cheat Linux v2 Steam / Heroic / Lutris launch wrapper.
+# Set Steam Launch Options to: norse-eac-run %command%
+# - Already running CachyOS EAC kernel -> launches the game immediately with zero overhead.
+# - Running daily Debian/CachyOS kernel -> saves pending launch (15m TTL) and reboots via UEFI
+#   BootNext straight into CachyOS EAC (spotless TPM2 PCR 7); auto-launches game on login.
+
+if [[ $# -eq 0 ]]; then
+    echo "Usage: norse-eac-run [--dry-run] <command> [args...]" >&2
+    exit 2
+fi
+
+if [[ "$1" == "--dry-run" ]]; then
+    shift
+    exec /usr/bin/debian-update eac-run --dry-run -- "$@"
+fi
+
+exec /usr/bin/debian-update eac-run -- "$@"

@@ -1,0 +1,23 @@
+#!/bin/bash
+set -euo pipefail
+
+case "${1:-}" in
+    remove|deconfigure)
+        if [ -d /run/systemd/system ] && command -v deb-systemd-invoke >/dev/null 2>&1; then
+            deb-systemd-invoke stop debian-update-check.timer debian-update-check.service >/dev/null 2>&1 || true
+        fi
+        if command -v pkill >/dev/null 2>&1; then
+            pkill -x debian-update-tray >/dev/null 2>&1 || true
+        fi
+        ;;
+    upgrade|failed-upgrade)
+        ;;
+    *)
+        echo "prerm called with unknown argument '${1:-}'" >&2
+        exit 1
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

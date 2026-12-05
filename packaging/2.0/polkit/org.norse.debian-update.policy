@@ -1,0 +1,525 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>debian-update</vendor>
+  <vendor_url>https://github.com/TuxOfValhalla/debian-update</vendor_url>
+  <action id="org.norse.debian-update.apply-plan">
+    <description>Apply an approved Debian package update plan</description>
+    <message>Authentication is required: Apply an approved Debian package update plan.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">apply-plan</annotate>
+  </action>
+  <action id="org.norse.debian-update.repair">
+    <description>Repair an interrupted dpkg or APT transaction</description>
+    <message>Authentication is required: Repair an interrupted dpkg or APT transaction.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">repair</annotate>
+  </action>
+  <action id="org.norse.debian-update.install">
+    <description>Install selected Debian packages</description>
+    <message>Authentication is required: Install selected Debian packages.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">install</annotate>
+  </action>
+  <action id="org.norse.debian-update.remove">
+    <description>Remove selected Debian packages</description>
+    <message>Authentication is required: Remove selected Debian packages.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">remove</annotate>
+  </action>
+  <action id="org.norse.debian-update.restart-services">
+    <description>Restart system services after library upgrades</description>
+    <message>Authentication is required: Restart system services after library upgrades.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">restart-services</annotate>
+  </action>
+  <action id="org.norse.debian-update.apply-conffile">
+    <description>Resolve a configuration file change under /etc</description>
+    <message>Authentication is required: Resolve a configuration file change under /etc.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">apply-conffile</annotate>
+  </action>
+  <action id="org.norse.debian-update.apply-tweak">
+    <description>Apply a managed system tweak drop-in</description>
+    <message>Authentication is required: Apply a managed system tweak drop-in.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">apply-tweak</annotate>
+  </action>
+  <action id="org.norse.debian-update.revert-tweak">
+    <description>Revert a managed system tweak drop-in</description>
+    <message>Authentication is required: Revert a managed system tweak drop-in.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">revert-tweak</annotate>
+  </action>
+  <action id="org.norse.debian-update.enable-extrepo">
+    <description>Enable a signed external APT repository via extrepo</description>
+    <message>Authentication is required: Enable a signed external APT repository via extrepo.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">enable-extrepo</annotate>
+  </action>
+  <action id="org.norse.debian-update.kernel-install">
+    <description>Install a verified Linux kernel package</description>
+    <message>Authentication is required: Install a verified Linux kernel package.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">kernel-install</annotate>
+  </action>
+  <action id="org.norse.debian-update.kernel-remove">
+    <description>Remove an older Linux kernel package</description>
+    <message>Authentication is required: Remove an older Linux kernel package.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">kernel-remove</annotate>
+  </action>
+  <action id="org.norse.debian-update.sign-mok">
+    <description>Sign out-of-tree kernel modules with the enrolled MOK</description>
+    <message>Authentication is required: Sign out-of-tree kernel modules with the enrolled MOK.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">sign-mok</annotate>
+  </action>
+  <action id="org.norse.debian-update.nvidia-apply">
+    <description>Apply a coherent NVIDIA driver update</description>
+    <message>Authentication is required: Apply a coherent NVIDIA driver update.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">nvidia-apply</annotate>
+  </action>
+  <action id="org.norse.debian-update.apply-cachyos-bundle">
+    <description>Apply a verified CachyOS kernel and NVIDIA bundle</description>
+    <message>Authentication is required: Apply a verified CachyOS kernel and NVIDIA bundle.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">apply-cachyos-bundle</annotate>
+  </action>
+  <action id="org.norse.debian-update.mok-enroll">
+    <description>Enroll a local MOK certificate for UEFI Secure Boot</description>
+    <message>Authentication is required: Enroll a local MOK certificate for UEFI Secure Boot.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">mok-enroll</annotate>
+  </action>
+  <action id="org.norse.debian-update.apply-firewall">
+    <description>Apply a safe desktop firewall profile while preserving SSH</description>
+    <message>Authentication is required: Apply a safe desktop firewall profile while preserving SSH.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">apply-firewall</annotate>
+  </action>
+  <action id="org.norse.debian-update.manage-group">
+    <description>Manage user membership in an allowlisted hardware or admin group</description>
+    <message>Authentication is required: Manage user membership in an allowlisted hardware or admin group.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">manage-group</annotate>
+  </action>
+  <action id="org.norse.debian-update.modernize-sources">
+    <description>Modernize legacy APT .list sources to deb822 .sources format</description>
+    <message>Authentication is required: Modernize legacy APT .list sources to deb822 .sources format.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">modernize-sources</annotate>
+  </action>
+  <action id="org.norse.debian-update.install-local-deb">
+    <description>Install a SHA-256 verified local Debian .deb package</description>
+    <message>Authentication is required: Install a SHA-256 verified local Debian .deb package.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">install-local-deb</annotate>
+  </action>
+  <action id="org.norse.debian-update.setup-multilib">
+    <description>Enable 32-bit (i386) multiarch support and install allowlisted runtime libraries</description>
+    <message>Authentication is required: Enable 32-bit (i386) multiarch support and install allowlisted runtime libraries.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">setup-multilib</annotate>
+  </action>
+  <action id="org.norse.debian-update.limine-deploy">
+    <description>Deploy Limine UEFI bootloader into isolated EFI/limine namespace</description>
+    <message>Authentication is required: Deploy Limine UEFI bootloader into isolated EFI/limine namespace.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">limine-deploy</annotate>
+  </action>
+  <action id="org.norse.debian-update.limine-commit">
+    <description>Atomically seal and commit Limine configuration and UEFI binary</description>
+    <message>Authentication is required: Atomically seal and commit Limine configuration and UEFI binary.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">limine-commit</annotate>
+  </action>
+  <action id="org.norse.debian-update.limine-rollback-grub">
+    <description>Roll back UEFI boot order to Debian GRUB and disable Limine hook</description>
+    <message>Authentication is required: Roll back UEFI boot order to Debian GRUB and disable Limine hook.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">limine-rollback-grub</annotate>
+  </action>
+  <action id="org.norse.debian-update.limine-snapper-sync">
+    <description>Synchronize Btrfs Snapper snapshot entries into Limine menu</description>
+    <message>Authentication is required: Synchronize Btrfs Snapper snapshot entries into Limine menu.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">limine-snapper-sync</annotate>
+  </action>
+  <action id="org.norse.debian-update.limine-sbctl-setup">
+    <description>Create and enroll custom sbctl Secure Boot keys with Microsoft CA</description>
+    <message>Authentication is required: Create and enroll custom sbctl Secure Boot keys with Microsoft CA.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">limine-sbctl-setup</annotate>
+  </action>
+  <action id="org.norse.debian-update.limine-check-hash">
+    <description>Verify Limine FAT32 ESP mount and BLAKE2b hashes</description>
+    <message>Authentication is required: Verify Limine FAT32 ESP mount and BLAKE2b hashes.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">limine-check-hash</annotate>
+  </action>
+  <action id="org.norse.debian-update.limine-apply-config">
+    <description>Apply Limine appearance, parameters, and entry order</description>
+    <message>Authentication is required: Apply Limine appearance, parameters, and entry order.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">limine-apply-config</annotate>
+  </action>
+  <action id="org.norse.debian-update.grub-update-cmdline">
+    <description>Update GRUB default kernel command line and regenerate boot menu</description>
+    <message>Authentication is required: Update GRUB default kernel command line and regenerate boot menu.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">grub-update-cmdline</annotate>
+  </action>
+  <action id="org.norse.debian-update.eac-setup-grub">
+    <description>Set up CachyOS EAC Linux v2 alongside GRUB without modifying default boot</description>
+    <message>Authentication is required: Set up CachyOS EAC Linux v2 alongside GRUB without modifying default boot.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">eac-setup-grub</annotate>
+  </action>
+  <action id="org.norse.debian-update.eac-boot-next">
+    <description>Arm a one-time UEFI BootNext entry for CachyOS EAC Linux v2</description>
+    <message>Authentication is required: Arm a one-time UEFI BootNext entry for CachyOS EAC Linux v2.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">eac-boot-next</annotate>
+  </action>
+  <action id="org.norse.debian-update.eac-rollback">
+    <description>Remove CachyOS EAC Linux v2 ESP files, hooks, and UEFI boot entry</description>
+    <message>Authentication is required: Remove CachyOS EAC Linux v2 ESP files, hooks, and UEFI boot entry.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">eac-rollback</annotate>
+  </action>
+  <action id="org.norse.debian-update.disk-mount-add">
+    <description>Add a managed persistent disk mount entry to /etc/fstab and mount it</description>
+    <message>Authentication is required: Add a managed persistent disk mount entry to /etc/fstab and mount it.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">disk-mount-add</annotate>
+  </action>
+  <action id="org.norse.debian-update.disk-mount-remove">
+    <description>Unmount and remove a managed disk mount entry from /etc/fstab</description>
+    <message>Authentication is required: Unmount and remove a managed disk mount entry from /etc/fstab.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">disk-mount-remove</annotate>
+  </action>
+  <action id="org.norse.debian-update.disk-mount-unmount">
+    <description>Unmount a data filesystem under /mnt or /media</description>
+    <message>Authentication is required: Unmount a data filesystem under /mnt or /media.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">disk-mount-unmount</annotate>
+  </action>
+  <action id="org.norse.debian-update.configure-readonly-probes">
+    <description>Configure opt-in read-only diagnostic probe permissions</description>
+    <message>Authentication is required: Configure opt-in read-only diagnostic probe permissions.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">configure-readonly-probes</annotate>
+  </action>
+  <action id="org.norse.debian-update.sdboot-deploy">
+    <description>Deploy unified systemd-boot into isolated EFI/norse-sdboot namespace</description>
+    <message>Authentication is required: Deploy unified systemd-boot into isolated EFI/norse-sdboot namespace.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">sdboot-deploy</annotate>
+  </action>
+  <action id="org.norse.debian-update.sdboot-apply-config">
+    <description>Apply systemd-boot loader.conf, kernel cmdline, and entry order</description>
+    <message>Authentication is required: Apply systemd-boot loader.conf, kernel cmdline, and entry order.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">sdboot-apply-config</annotate>
+  </action>
+  <action id="org.norse.debian-update.sdboot-sync-snapper">
+    <description>Synchronize Btrfs Snapper snapshot entries into systemd-boot</description>
+    <message>Authentication is required: Synchronize Btrfs Snapper snapshot entries into systemd-boot.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">sdboot-sync-snapper</annotate>
+  </action>
+  <action id="org.norse.debian-update.sdboot-check">
+    <description>Verify systemd-boot FAT32 ESP, loader.conf, assets, and signatures</description>
+    <message>Authentication is required: Verify systemd-boot FAT32 ESP, loader.conf, assets, and signatures.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">sdboot-check</annotate>
+  </action>
+  <action id="org.norse.debian-update.sdboot-rollback-grub">
+    <description>Roll back UEFI boot order to Debian GRUB and disable systemd-boot hooks</description>
+    <message>Authentication is required: Roll back UEFI boot order to Debian GRUB and disable systemd-boot hooks.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">sdboot-rollback-grub</annotate>
+  </action>
+  <action id="org.norse.debian-update.refind-deploy">
+    <description>Deploy rEFInd boot manager into isolated EFI/refind namespace</description>
+    <message>Authentication is required: Deploy rEFInd boot manager into isolated EFI/refind namespace.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">refind-deploy</annotate>
+  </action>
+  <action id="org.norse.debian-update.refind-apply-config">
+    <description>Apply rEFInd drop-in configuration, theme, and manual stanzas</description>
+    <message>Authentication is required: Apply rEFInd drop-in configuration, theme, and manual stanzas.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">refind-apply-config</annotate>
+  </action>
+  <action id="org.norse.debian-update.refind-check">
+    <description>Verify rEFInd FAT32 ESP, binary, Btrfs driver, and EAC hygiene</description>
+    <message>Authentication is required: Verify rEFInd FAT32 ESP, binary, Btrfs driver, and EAC hygiene.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">refind-check</annotate>
+  </action>
+  <action id="org.norse.debian-update.refind-rollback-grub">
+    <description>Roll back UEFI boot order to Debian GRUB from rEFInd</description>
+    <message>Authentication is required: Roll back UEFI boot order to Debian GRUB from rEFInd.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">refind-rollback-grub</annotate>
+  </action>
+  <action id="org.norse.debian-update.printer-setup">
+    <description>Install CUPS printing stack and enable automatic printer discovery services</description>
+    <message>Authentication is required: Install CUPS printing stack and enable automatic printer discovery services.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">printer-setup</annotate>
+  </action>
+  <action id="org.norse.debian-update.printer-add">
+    <description>Add a driverless printer queue via CUPS</description>
+    <message>Authentication is required: Add a driverless printer queue via CUPS.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">printer-add</annotate>
+  </action>
+  <action id="org.norse.debian-update.printer-manage">
+    <description>Manage an existing CUPS printer queue</description>
+    <message>Authentication is required: Manage an existing CUPS printer queue.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/debian-update-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">printer-manage</annotate>
+  </action>
+</policyconfig>

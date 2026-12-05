@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+# fedora-update: vendored copy (see VENDORED.md, change V-1). Only the two library crates are vendored;
+# the repository's tools `alloc-check` and `doc-check` are left out.
+members = ["crates/norse-rustguard", "crates/norse-rustguard-desktop"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/TuxOfValhalla/norse-rustguard"
+authors = ["Norse Software"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+# Set by `.cargo/config.toml` in this repository only: compiles the unit tests in `src/*_tests.rs`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(rustguard_repo_tests)"] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

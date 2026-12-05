@@ -1,0 +1,18 @@
+debian-update (26.12.1-1) unstable; urgency=medium
+
+  * Initial 2.0 native Rust release replacing the 1.0 Python/bash suite.
+  * Install binaries under /usr/bin (debian-update, debian-update-gui,
+    debian-update-tray, norse-eac-run) and /usr/libexec (debian-update-check,
+    debian-update-helper, debian-update-probe).
+  * Harden debian-update-check.service with ProtectSystem=strict,
+    CacheDirectory=debian-update (0755), LogsDirectory=debian-update (0700),
+    UMask=0022, TimeoutStartSec=10min, and scoped ReadWritePaths.
+  * Add Polkit XML policy (org.norse.debian-update.policy) for all 13 fixed
+    helper verbs and scope 50-debian-update.rules to active local sudo users.
+  * Resolve all 1.0 lintian issues: valid Maintainer address, explicit
+    debian/conffiles for /etc files, Debian changelog, standard desktop
+    categories without TrayIcon, guarded deb-systemd-invoke/helper usage,
+    and manual pages for debian-update(1) and debian-update-gui(1).
+  * Safe 1.0 -> 2.0 upgrade migration in postinst preserving user config.json.
+
+ -- Tux of Valhalla <tuxofvalhalla@proton.me>  Sun, 22 Nov 2026 15:00:00 +0000

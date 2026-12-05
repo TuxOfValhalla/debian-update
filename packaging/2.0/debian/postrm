@@ -1,0 +1,28 @@
+#!/bin/bash
+set -euo pipefail
+
+case "${1:-}" in
+    remove)
+        if command -v deb-systemd-helper >/dev/null 2>&1; then
+            deb-systemd-helper mask debian-update-check.timer >/dev/null 2>&1 || true
+        fi
+        ;;
+    purge)
+        if command -v deb-systemd-helper >/dev/null 2>&1; then
+            deb-systemd-helper purge debian-update-check.timer >/dev/null 2>&1 || true
+            deb-systemd-helper unmask debian-update-check.timer >/dev/null 2>&1 || true
+        fi
+        # Remove system cache and log directories; user ~/.config/debian-update is preserved.
+        rm -rf /var/cache/debian-update /var/log/debian-update
+        ;;
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        ;;
+    *)
+        echo "postrm called with unknown argument '${1:-}'" >&2
+        exit 1
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

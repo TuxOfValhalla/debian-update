@@ -1,0 +1,13 @@
+[Unit]
+Description=Run Debian Update unprivileged background check after login and hourly
+Documentation=man:debian-update(1)
+
+[Timer]
+OnStartupSec=15s
+OnUnitActiveSec=1h
+RandomizedDelaySec=20s
+Persistent=true
+Unit=debian-update-check.service
+
+[Install]
+WantedBy=timers.target

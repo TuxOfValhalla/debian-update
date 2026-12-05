@@ -1,0 +1,17 @@
+# Configuration defaults for Norse Limine integration on Debian testing/sid.
+# Installed as /etc/default/norse-limine (0644).
+
+# Enable automatic Limine menu sync from /etc/kernel/{postinst,postrm}.d/zzz-norse-limine.
+# Accepted values: no | yes
+LIMINE_ENABLED=no
+
+# Secure Boot signing mode for Limine EFI binaries.
+# Accepted values: shim-mok | sbctl | unsigned
+LIMINE_SIGNER_MODE=shim-mok
+
+# Btrfs Snapper snapshot selection policy for Limine boot entries.
+# Accepted values: important | daily | recent
+SNAPPER_BOOT_POLICY=recent
+
+# Maximum number of Snapper snapshots exposed in the Limine boot menu (1..10).
+SNAPPER_BOOT_DEPTH=5

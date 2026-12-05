@@ -1,0 +1,23 @@
+[package]
+name = "debian-update-i18n"
+description = "Translations of debian-update: the locales/*.json catalogs built in, typed keys, language choice and the user config."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
+
+[build-dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+debian-update-core = { workspace = true, features = ["testkit"] }

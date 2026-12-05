@@ -1,0 +1,72 @@
+[workspace]
+resolver = "3"
+# Crates are added one task at a time (docs/PROJECT_PLAN_2.0.md §3.1, §8): i18n (D12), check (D13),
+# tray (D14), cli (D16).
+members = [
+    "crates/debian-update-core",
+    "crates/debian-update-i18n",
+    "crates/debian-update-check",
+    "crates/debian-update-tray",
+    "crates/debian-update-cli",
+    "crates/debian-update-helper",
+    "crates/debian-update-probe",
+    # The window (D84, phase P7). Its own rust-version (1.95, eframe 0.37); see its Cargo.toml.
+    "crates/debian-update-gui",
+]
+# The vendored NorseRustGuard keeps its own small workspace (third_party/norse-rustguard/Cargo.toml),
+# so its manifests stay as close to the original as possible. It is reached through path dependencies.
+exclude = ["third_party"]
+
+[workspace.package]
+# The one place the version is written. Versions are YY.M.N (docs/PROJECT_PLAN_2.0.md §1, §9.1 answer 4);
+# 26.12.1 is the first Rust release. dpkg sorts it above 1.0.x, so no epoch is needed.
+version = "26.12.1"
+edition = "2024"
+# NorseRustGuard needs 1.89. Debian sid has rustc 1.98.1 (2026-11-21, tools/container/sid.sh).
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
+authors = ["Tux of Valhalla <tuxofvalhalla@proton.me>"]
+repository = "https://github.com/TuxOfValhalla/debian-update"
+publish = false
+
+[workspace.dependencies]
+# Keep this list short. A new crate needs a reason in the commit.
+# serde_json (D12, D13): the locales/*.json catalogs, the user's config.json and status.json, as in
+# the Fedora port. Without derive: no proc macros in the root checker.
+serde_json = "1"
+norse-rustguard = { path = "third_party/norse-rustguard/crates/norse-rustguard" }
+norse-rustguard-desktop = { path = "third_party/norse-rustguard/crates/norse-rustguard-desktop" }
+# nix (D15): termios (the dpkg Ctrl-C lock), signalfd and the signal mask (RG-26), through nix's
+# safe wrappers, because `unsafe_code = "forbid"`. The same version and no-default style as the
+# Fedora port; each crate turns on only the parts it uses.
+nix = { version = "0.29", default-features = false }
+# Tray (D14): matching the Fedora port's pinned versions.
+ksni = "=0.3.6"
+png = "=0.18.1"
+zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
+tokio = { version = "1", default-features = false }
+futures-core = { version = "0.3", default-features = false }
+debian-update-core = { path = "crates/debian-update-core" }
+debian-update-i18n = { path = "crates/debian-update-i18n" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+mem_forget = "warn"
+
+# NorseRustGuard catches panics in `Feature::run`/`try_run` only with unwinding.
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+lto = true
+codegen-units = 1

@@ -1,0 +1,49 @@
+[package]
+name = "debian-update-gui"
+description = "The window of debian-update (phase P7, D84): Overview, Updates and Settings over the same core, as the normal user."
+version.workspace = true
+edition.workspace = true
+# eframe/egui 0.37 (and 0.36) declare rust-version 1.95, so this crate cannot keep the workspace's
+# 1.89. Debian sid has rustc 1.98.1; the other crates stay at 1.89.
+rust-version = "1.95"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "debian-update-gui"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["wgpu", "accesskit"]
+# The renderer. wgpu is the owner's choice (docs/research/gui/README.md §14.1, answer 3); glow is
+# only built for the comparison in spike S1 (`--no-default-features --features glow`).
+wgpu = ["eframe/wgpu"]
+glow = ["eframe/glow"]
+# The screen reader bridge (AccessKit over AT-SPI). On by default and in every release; it can be
+# left out only to measure its own cost at rest (spike S1).
+accesskit = ["eframe/accesskit"]
+
+[dependencies]
+debian-update-core.workspace = true
+debian-update-i18n.workspace = true
+serde_json.workspace = true
+# The family's toolkit and feature set (Norse HyprSettings HS/Cargo.toml:57-62, plus x11 as in
+# Norse VecPixel). No persistence, no system fonts, no clipboard: nothing the three pages need.
+eframe = { version = "=0.37.0", default-features = false, features = [
+    "wayland",
+    "x11",
+    "default_fonts",
+] }
+# The wordmark and the icons, drawn crisp at the pixel size (as HyprSettings' `crisp`).
+resvg = { version = "=0.45.1", default-features = false }
+# The Debian logo (a PNG). The `image` crate would bring the same decoder and much more.
+png = "=0.18.1"
+
+[dev-dependencies]
+debian-update-core = { workspace = true, features = ["testkit"] }
+egui_kittest = { version = "=0.37.0", features = ["wgpu", "snapshot", "eframe"] }

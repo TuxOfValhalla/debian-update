@@ -1,0 +1,96 @@
+#!/bin/bash
+set -euo pipefail
+
+CACHE_DIR="/var/cache/debian-update"
+STATUS_FILE="${CACHE_DIR}/status.json"
+LOG_DIR="/var/log/debian-update"
+
+cleanup_legacy_1_0() {
+    local legacy_files=(
+        "/usr/bin/debian-update-cli"
+        "/usr/lib/debian-update/debian-update-tray"
+        "/usr/share/debian-update/lib/check_backend.sh"
+        "/usr/share/debian-update/lib/debian-update-sign"
+        "/usr/share/debian-update/lib/debian_update_i18n.py"
+        "/usr/share/applications/debian-update-tray.desktop"
+    )
+    local f
+    for f in "${legacy_files[@]}"; do
+        if [ -f "$f" ] || [ -L "$f" ]; then
+            rm -f "$f"
+        fi
+    done
+
+    # Remove empty legacy directories left over from 1.0.x
+    rmdir /usr/share/debian-update/lib 2>/dev/null || true
+    rmdir /usr/lib/debian-update 2>/dev/null || true
+
+    # Stop any running 1.0 Python tray process so the 2.0 binary can take over cleanly
+    if command -v pkill >/dev/null 2>&1; then
+        pkill -f '/usr/lib/debian-update/debian-update-tray' >/dev/null 2>&1 || true
+    fi
+}
+
+tighten_runtime_paths() {
+    # Tighten 1.0's 1777 cache directory and 0666 status.json to 0755 / 0644.
+    # User config (~/.config/debian-update/config.json) is intentionally untouched.
+    install -d -m 0755 -o root -g root "$CACHE_DIR"
+    chmod 0755 "$CACHE_DIR"
+    chown root:root "$CACHE_DIR"
+
+    if [ -f "$STATUS_FILE" ] && [ ! -L "$STATUS_FILE" ]; then
+        chmod 0644 "$STATUS_FILE"
+        chown root:root "$STATUS_FILE"
+    fi
+
+    install -d -m 0700 -o root -g root "$LOG_DIR"
+    chmod 0700 "$LOG_DIR"
+    chown root:root "$LOG_DIR"
+}
+
+enable_and_start_units() {
+    if command -v deb-systemd-helper >/dev/null 2>&1; then
+        deb-systemd-helper unmask debian-update-check.timer >/dev/null 2>&1 || true
+        if deb-systemd-helper --quiet was-enabled debian-update-check.timer; then
+            deb-systemd-helper enable debian-update-check.timer >/dev/null 2>&1 || true
+        else
+            deb-systemd-helper update-state debian-update-check.timer >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # Only invoke systemd when PID 1 is actually systemd (safe inside containers/chroots)
+    if [ -d /run/systemd/system ] && command -v deb-systemd-invoke >/dev/null 2>&1; then
+        deb-systemd-invoke start debian-update-check.timer >/dev/null 2>&1 || true
+        deb-systemd-invoke start --no-block debian-update-check.service >/dev/null 2>&1 || true
+    fi
+}
+
+update_desktop_caches() {
+    if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d /usr/share/icons/hicolor ]; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1 && [ -d /usr/share/applications ]; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+}
+
+case "${1:-}" in
+    configure)
+        if [ -n "${2:-}" ] && dpkg --compare-versions "$2" lt "26.0.0" 2>/dev/null; then
+            cleanup_legacy_1_0
+        fi
+        tighten_runtime_paths
+        enable_and_start_units
+        update_desktop_caches
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        echo "postinst called with unknown argument '${1:-}'" >&2
+        exit 1
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

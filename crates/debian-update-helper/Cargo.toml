@@ -1,0 +1,20 @@
+[package]
+name = "debian-update-helper"
+description = "Privileged Polkit helper (/usr/libexec/debian-update-helper) for debian-update 2.0."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "debian-update-helper"
+path = "src/main.rs"
+
+[dependencies]
+debian-update-core = { path = "../debian-update-core" }

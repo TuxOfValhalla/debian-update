@@ -1,0 +1,32 @@
+[package]
+name = "debian-update-core"
+description = "Shared core of debian-update: the NorseRustGuard wrapper, the apt/dpkg back end, the background check and status.json."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# NorseRustGuard's test kit for this and other crates' tests. Never enabled in a release build.
+testkit = ["norse-rustguard/testkit"]
+# The desktop probe of NorseRustGuard. Only the tray turns it on, so the root checker does not link it.
+desktop = ["dep:norse-rustguard-desktop"]
+
+[dependencies]
+norse-rustguard.workspace = true
+norse-rustguard-desktop = { workspace = true, optional = true }
+serde_json.workspace = true
+# D15: `signal` for the blocked signals and the signalfd (RG-26), `term` for termios (the dpkg Ctrl-C
+# lock: ISIG off while apt/dpkg run) and openpty in the tests, `process` for the foreground check
+# (tcgetpgrp, getpgrp).
+nix = { workspace = true, features = ["signal", "term", "process"] }
+
+[dev-dependencies]
+debian-update-core = { path = ".", features = ["testkit"] }

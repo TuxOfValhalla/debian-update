@@ -1,0 +1,23 @@
+[Unit]
+Description=Debian Update Unprivileged Background Checker
+Documentation=man:debian-update(1)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/debian-update-check
+TimeoutStartSec=10min
+UMask=0022
+
+# Persistent per-user cache ($XDG_CACHE_HOME/debian-update) and log directories.
+# Runs completely unprivileged as the logged-in user (zero root, zero Polkit):
+# refreshes binary APT lists into $XDG_CACHE_HOME/debian-update/apt/lists and compares
+# them against the host's live /var/lib/dpkg/status alongside user Flatpak updates.
+CacheDirectory=debian-update
+CacheDirectoryMode=0755
+LogsDirectory=debian-update
+LogsDirectoryMode=0700
+
+# User-unit hardening (no root capabilities required)
+NoNewPrivileges=yes
+Nice=10
+IOSchedulingClass=idle

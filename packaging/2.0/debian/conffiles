@@ -1,0 +1,3 @@
+/etc/polkit-1/rules.d/50-debian-update.rules
+/etc/xdg/autostart/debian-update-tray.desktop
+/etc/xdg/autostart/norse-eac-resume.desktop
