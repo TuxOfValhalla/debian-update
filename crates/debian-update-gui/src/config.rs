@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use debian_update_core::cachyos_mirror::{
     filter_allowed_arch_multilib_mirrors, filter_allowed_cachyos_mirrors,
 };
+use debian_update_core::distro::DistroKind;
 use serde_json::{Map, Value};
 
 use crate::app::{Conffiles, Every, Settings, ThemeChoice, TrayLeftClick};
@@ -56,6 +57,8 @@ const KEY_TECHNICAL: &str = "gui_technical";
 const KEY_TERMINAL: &str = "gui_terminal";
 const KEY_MIDDLE_CLICK_HELP: &str = "gui_middle_click_help";
 const KEY_READONLY_PROBES_DISMISSED: &str = "gui_readonly_probes_prompt_dismissed";
+const KEY_AUTO_SAFE_HELD: &str = "gui_auto_include_safe_held";
+const KEY_ALLOW_MIXED_ARCHIVES: &str = "allow_mixed_archives";
 
 /// Persisted ranked CachyOS HTTPS mirror base URLs (strictly allowlist-filtered on load/save).
 pub const KEY_CACHYOS_MIRRORS: &str = "cachyos_mirrors";
@@ -87,6 +90,16 @@ pub struct GuiConfig {
     pub mirrors_ranked_at: Option<u64>,
     /// Measured RTT (ms) of the top ranked CachyOS mirror, if known.
     pub cachyos_mirror_rtt_ms: Option<u64>,
+}
+
+impl GuiConfig {
+    /// Default configuration tailored for `distro` when `config.json` does not yet exist.
+    #[must_use]
+    pub fn default_for_distro(distro: DistroKind) -> Self {
+        let mut cfg = Self::default();
+        cfg.settings.look = Look::for_distro(distro);
+        cfg
+    }
 }
 
 /// Loads the user's allowlist-filtered ranked CachyOS mirror list from the default `config.json`.
@@ -135,13 +148,19 @@ fn config_path_from_env(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -
 /// values, clamps `battery` to `0..=100`, and falls back to [`GuiConfig::default`] when `path` is
 /// missing, unreadable, oversized, or malformed.
 pub fn load_config(path: &Path) -> GuiConfig {
+    load_config_for_distro(path, DistroKind::Debian)
+}
+
+/// Loads GUI settings from `path`, auto-selecting [`Look::for_distro`] when `gui_look` is not yet
+/// explicitly set (or invalid) in `config.json`.
+pub fn load_config_for_distro(path: &Path, distro: DistroKind) -> GuiConfig {
     let Ok(bytes) = read_regular_capped(path) else {
-        return GuiConfig::default();
+        return GuiConfig::default_for_distro(distro);
     };
     let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
-        return GuiConfig::default();
+        return GuiConfig::default_for_distro(distro);
     };
-    parse_gui_config(&map)
+    parse_gui_config(&map, Look::for_distro(distro))
 }
 
 /// Saves `cfg` atomically to `path`, preserving any unknown keys already present in `path`.
@@ -302,7 +321,7 @@ fn ensure_dir_no_symlink(dir: &Path) -> io::Result<()> {
     }
 }
 
-fn parse_gui_config(map: &Map<String, Value>) -> GuiConfig {
+fn parse_gui_config(map: &Map<String, Value>, default_look: Look) -> GuiConfig {
     let defaults = Settings::default();
 
     let theme = map
@@ -315,7 +334,7 @@ fn parse_gui_config(map: &Map<String, Value>) -> GuiConfig {
         .get(KEY_LOOK)
         .and_then(Value::as_str)
         .and_then(parse_look)
-        .unwrap_or(defaults.look);
+        .unwrap_or(default_look);
 
     let density = map
         .get(KEY_DENSITY)
@@ -401,6 +420,11 @@ fn parse_gui_config(map: &Map<String, Value>) -> GuiConfig {
                 KEY_READONLY_PROBES_DISMISSED,
                 defaults.readonly_probes_prompt_dismissed,
             ),
+            auto_include_safe_held: get_bool(KEY_AUTO_SAFE_HELD, defaults.auto_include_safe_held),
+            allow_mixed_archives: get_bool(
+                KEY_ALLOW_MIXED_ARCHIVES,
+                defaults.allow_mixed_archives,
+            ),
         },
         language_override,
         cachyos_mirrors,
@@ -460,6 +484,14 @@ fn apply_gui_config(map: &mut Map<String, Value>, cfg: &GuiConfig) {
     map.insert(
         KEY_READONLY_PROBES_DISMISSED.to_owned(),
         Value::Bool(s.readonly_probes_prompt_dismissed),
+    );
+    map.insert(
+        KEY_AUTO_SAFE_HELD.to_owned(),
+        Value::Bool(s.auto_include_safe_held),
+    );
+    map.insert(
+        KEY_ALLOW_MIXED_ARCHIVES.to_owned(),
+        Value::Bool(s.allow_mixed_archives),
     );
 
     match cfg
@@ -548,6 +580,20 @@ fn theme_str(v: ThemeChoice) -> &'static str {
 fn parse_look(s: &str) -> Option<Look> {
     match s.trim().to_ascii_lowercase().as_str() {
         "frost" => Some(Look::Frost),
+        "frost_mint" | "frost-mint" => Some(Look::FrostMint),
+        "frost_pop" | "frost-pop" => Some(Look::FrostPop),
+        "frost_ubuntu" | "frost-ubuntu" => Some(Look::FrostUbuntu),
+        "frost_kubuntu" | "frost-kubuntu" => Some(Look::FrostKubuntu),
+        "frost_mx" | "frost-mx" => Some(Look::FrostMx),
+        "frost_xubuntu" | "frost-xubuntu" => Some(Look::FrostXubuntu),
+        "frost_lubuntu" | "frost-lubuntu" => Some(Look::FrostLubuntu),
+        "frost_mate" | "frost-mate" => Some(Look::FrostMate),
+        "frost_budgie" | "frost-budgie" => Some(Look::FrostBudgie),
+        "frost_studio" | "frost-studio" => Some(Look::FrostStudio),
+        "frost_cinnamon" | "frost-cinnamon" => Some(Look::FrostCinnamon),
+        "frost_unity" | "frost-unity" => Some(Look::FrostUnity),
+        "frost_kylin" | "frost-kylin" => Some(Look::FrostKylin),
+        "frost_edubuntu" | "frost-edubuntu" => Some(Look::FrostEdubuntu),
         "skifer" => Some(Look::Skifer),
         "sno" | "snø" => Some(Look::Sno),
         "navy" => Some(Look::Navy),
@@ -560,6 +606,20 @@ fn parse_look(s: &str) -> Option<Look> {
 fn look_str(v: Look) -> &'static str {
     match v {
         Look::Frost => "frost",
+        Look::FrostMint => "frost_mint",
+        Look::FrostPop => "frost_pop",
+        Look::FrostUbuntu => "frost_ubuntu",
+        Look::FrostKubuntu => "frost_kubuntu",
+        Look::FrostMx => "frost_mx",
+        Look::FrostXubuntu => "frost_xubuntu",
+        Look::FrostLubuntu => "frost_lubuntu",
+        Look::FrostMate => "frost_mate",
+        Look::FrostBudgie => "frost_budgie",
+        Look::FrostStudio => "frost_studio",
+        Look::FrostCinnamon => "frost_cinnamon",
+        Look::FrostUnity => "frost_unity",
+        Look::FrostKylin => "frost_kylin",
+        Look::FrostEdubuntu => "frost_edubuntu",
         Look::Skifer => "skifer",
         Look::Sno => "sno",
         Look::Navy => "navy",
@@ -734,6 +794,8 @@ mod tests {
                 tray_left_click: TrayLeftClick::Gui,
                 middle_click_help: false,
                 readonly_probes_prompt_dismissed: true,
+                auto_include_safe_held: false,
+                allow_mixed_archives: true,
             },
             language_override: Some("nb".to_owned()),
             ..GuiConfig::default()
@@ -896,6 +958,62 @@ mod tests {
         }
         assert_eq!(parse_look("Navy"), Some(Look::Navy));
         assert_eq!(parse_look("ROSE"), Some(Look::Rose));
+        assert_eq!(parse_look("frost-mint"), Some(Look::FrostMint));
+        assert_eq!(parse_look("frost_kubuntu"), Some(Look::FrostKubuntu));
+    }
+
+    #[test]
+    fn first_launch_auto_selects_frost_distro_theme_unless_explicitly_set() {
+        let d = tmp();
+        let missing = d.path().join("first-launch.json");
+        assert_eq!(
+            load_config_for_distro(&missing, DistroKind::LinuxMint).settings.look,
+            Look::FrostMint
+        );
+        assert_eq!(
+            load_config_for_distro(&missing, DistroKind::Lmde).settings.look,
+            Look::FrostMint
+        );
+        assert_eq!(
+            load_config_for_distro(&missing, DistroKind::PopOs).settings.look,
+            Look::FrostPop
+        );
+        assert_eq!(
+            load_config_for_distro(&missing, DistroKind::Ubuntu).settings.look,
+            Look::FrostUbuntu
+        );
+        assert_eq!(
+            load_config_for_distro(&missing, DistroKind::Kubuntu).settings.look,
+            Look::FrostKubuntu
+        );
+        assert_eq!(
+            load_config_for_distro(&missing, DistroKind::MxLinux).settings.look,
+            Look::FrostMx
+        );
+        assert_eq!(
+            load_config_for_distro(&missing, DistroKind::UbuntuMate).settings.look,
+            Look::FrostMate
+        );
+        assert_eq!(
+            load_config_for_distro(&missing, DistroKind::Debian).settings.look,
+            Look::Frost
+        );
+
+        // Config file without `gui_look` (e.g. created by tray) still picks distro theme.
+        let tray_only = d.path().join("tray-only.json");
+        fs::write(&tray_only, r#"{"tray_launch_mode":"gui"}"#).expect("write");
+        assert_eq!(
+            load_config_for_distro(&tray_only, DistroKind::Kubuntu).settings.look,
+            Look::FrostKubuntu
+        );
+
+        // Explicit `gui_look` always wins over distro auto-selection.
+        let explicit = d.path().join("explicit.json");
+        fs::write(&explicit, r#"{"gui_look":"navy"}"#).expect("write");
+        assert_eq!(
+            load_config_for_distro(&explicit, DistroKind::Kubuntu).settings.look,
+            Look::Navy
+        );
     }
 
     #[test]

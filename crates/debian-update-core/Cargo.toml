@@ -18,10 +18,15 @@ default = []
 testkit = ["norse-rustguard/testkit"]
 # The desktop probe of NorseRustGuard. Only the tray turns it on, so the root checker does not link it.
 desktop = ["dep:norse-rustguard-desktop"]
+# Pure-Rust PNG/JPEG/PDF image codecs for document scanning; enabled by the GUI only so the root
+# checker and privileged helper stay free of image crates.
+scanner-export = ["dep:png", "dep:jpeg-encoder"]
 
 [dependencies]
 norse-rustguard.workspace = true
 norse-rustguard-desktop = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
+jpeg-encoder = { workspace = true, optional = true }
 serde_json.workspace = true
 # D15: `signal` for the blocked signals and the signalfd (RG-26), `term` for termios (the dpkg Ctrl-C
 # lock: ISIG off while apt/dpkg run) and openpty in the tests, `process` for the foreground check

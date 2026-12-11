@@ -1206,12 +1206,16 @@ fn unsafe_symlink_reason_with_policy(
 /// `.deb` may replace when its own `Replaces:` header explicitly lists `base`.
 ///
 /// Strictly refuses base OS, Mesa, GLVND, Xorg core, `firmware-nvidia-graphics`, `libxnvctrl0`,
-/// `nvidia-modprobe`, and standalone external EGL platform libraries (`libnvidia-egl-gbm*`,
-/// `libnvidia-egl-xcb*`, `libnvidia-egl-xlib*`).
+/// `nvidia-modprobe`, `nvidia-vaapi-driver`, `libnvidia-egl-wayland1`, and standalone external
+/// EGL platform libraries (`libnvidia-egl-gbm*`, `libnvidia-egl-xcb*`, `libnvidia-egl-xlib*`).
 pub fn is_allowed_replaced_nvidia_pkg(base: &str) -> bool {
     if matches!(
         base,
-        "firmware-nvidia-graphics" | "libxnvctrl0" | "nvidia-modprobe"
+        "firmware-nvidia-graphics"
+            | "libxnvctrl0"
+            | "nvidia-modprobe"
+            | "nvidia-vaapi-driver"
+            | "libnvidia-egl-wayland1"
     ) || base.starts_with("libnvidia-egl-gbm")
         || base.starts_with("libnvidia-egl-xcb")
         || base.starts_with("libnvidia-egl-xlib")
@@ -1224,6 +1228,14 @@ pub fn is_allowed_replaced_nvidia_pkg(base: &str) -> bool {
         || base.starts_with("nvidia-headless-")
         || base.starts_with("nvidia-utils-")
         || base.starts_with("nvidia-compute-utils-")
+        || base.starts_with("xserver-xorg-video-nvidia-")
+        || base.starts_with("nvidia-kernel-common-")
+        || base.starts_with("nvidia-kernel-source-")
+        || base.starts_with("nvidia-dkms-")
+        || base.starts_with("nvidia-firmware-")
+        || base.starts_with("linux-modules-nvidia-")
+        || base.starts_with("linux-objects-nvidia-")
+        || base.starts_with("linux-signatures-nvidia-")
         || base.starts_with("libnvidia-")
         || base.starts_with("cuda-drivers")
 }
@@ -2276,10 +2288,20 @@ lrwxrwxrwx root/root         0 2026-11-22 12:00 ./opt/norse-apps/eac/current.crt
         assert!(is_allowed_replaced_nvidia_pkg("cuda-drivers-620"));
         assert!(is_allowed_replaced_nvidia_pkg("libnvidia-decode-620"));
         assert!(is_allowed_replaced_nvidia_pkg("nvidia-utils-620"));
+        assert!(is_allowed_replaced_nvidia_pkg("xserver-xorg-video-nvidia-550"));
+        assert!(is_allowed_replaced_nvidia_pkg("nvidia-kernel-common-550"));
+        assert!(is_allowed_replaced_nvidia_pkg("nvidia-kernel-source-550"));
+        assert!(is_allowed_replaced_nvidia_pkg("nvidia-dkms-550"));
+        assert!(is_allowed_replaced_nvidia_pkg("nvidia-firmware-550-550.120"));
+        assert!(is_allowed_replaced_nvidia_pkg("linux-modules-nvidia-550-generic"));
+        assert!(is_allowed_replaced_nvidia_pkg("linux-objects-nvidia-550-generic"));
+        assert!(is_allowed_replaced_nvidia_pkg("linux-signatures-nvidia-550-generic"));
 
         assert!(!is_allowed_replaced_nvidia_pkg("firmware-nvidia-graphics"));
         assert!(!is_allowed_replaced_nvidia_pkg("nvidia-modprobe"));
+        assert!(!is_allowed_replaced_nvidia_pkg("nvidia-vaapi-driver"));
         assert!(!is_allowed_replaced_nvidia_pkg("libxnvctrl0"));
+        assert!(!is_allowed_replaced_nvidia_pkg("libnvidia-egl-wayland1"));
         assert!(!is_allowed_replaced_nvidia_pkg("libnvidia-egl-gbm1"));
         assert!(!is_allowed_replaced_nvidia_pkg("libnvidia-egl-xcb1"));
         assert!(!is_allowed_replaced_nvidia_pkg("libnvidia-egl-xlib1"));

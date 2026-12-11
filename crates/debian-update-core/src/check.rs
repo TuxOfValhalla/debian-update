@@ -210,9 +210,10 @@ pub fn run(guard: &Guard, ctx: &Context<'_>) -> Status {
     })
     .unwrap_or((Vec::new(), true));
 
-    // 6. Snap (optional, output format not verified: see `snap`).
+    // 6. Snap (optional).
     let (snap_updates, snap_installed) = probe(&f_snap, &mut checks, "snap", || {
         Ok(match snap::updates(runner) {
+            snap::SnapCheck::Ok(v) => ((v, true), Check::ok()),
             snap::SnapCheck::Unverified(v) => (
                 (v, true),
                 Check::new(
@@ -272,6 +273,10 @@ pub fn run(guard: &Guard, ctx: &Context<'_>) -> Status {
     let nvidia_driver_version =
         probe(&f_nv, &mut checks, "nvidia", || Ok(nvidia(root))).unwrap_or_default();
 
+    let boot_id = std::fs::read_to_string(root.path("/proc/sys/kernel/random/boot_id"))
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+
     Status {
         schema_version: SCHEMA_VERSION,
         generator: format!("debian-update-check {}", crate::VERSION),
@@ -288,6 +293,7 @@ pub fn run(guard: &Guard, ctx: &Context<'_>) -> Status {
         dpkg: dpkg_status,
         flatpak_installed,
         reboot_packages,
+        boot_id,
     }
 }
 
@@ -648,5 +654,46 @@ mod tests {
         let s = run_with(&r, &root, true);
         assert!(!refreshed(&r));
         assert_eq!(s.checks["apt_refresh"].state, CheckState::Skipped);
+    }
+
+    #[test]
+    fn check_captures_boot_id_when_readable() {
+        let (_d, root) = empty_root();
+        let expected = "abcdef01-2345-6789-abcd-ef0123456789";
+        write(
+            &root,
+            "/proc/sys/kernel/random/boot_id",
+            format!("{expected}\n").as_bytes(),
+        );
+        let s = run_with(&Recorder::default(), &root, false);
+        assert_eq!(s.boot_id, expected);
+        assert_eq!(s.to_value()["boot_id"], expected);
+    }
+
+    #[test]
+    fn snap_refresh_list_success_marks_snap_check_ok() {
+        struct SnapOkRunner;
+        impl CommandRunner for SnapOkRunner {
+            fn run(&self, cmd: &Cmd) -> io::Result<Output> {
+                if cmd.program == snap::SNAP {
+                    return Ok(Output {
+                        code: Some(0),
+                        stdout: b"Name     Version    Rev   Size    Publisher   Notes\ncore22   20261106   3177  77.6MB  canonical\xe2\x9c\x93  base\nfirefox  161.0.1-1  9303  312MB   mozilla\xe2\x9c\x93    -\n".to_vec(),
+                        stderr: Vec::new(),
+                        timed_out: false,
+                    });
+                }
+                Ok(Output {
+                    code: Some(0),
+                    ..Output::default()
+                })
+            }
+        }
+
+        let (_d, root) = empty_root();
+        let s = run_with(&SnapOkRunner, &root, false);
+        assert_eq!(s.checks["snap"].state, CheckState::Ok);
+        assert!(s.snap_installed);
+        assert_eq!(s.snap_updates, ["core22", "firefox"]);
     }
 }

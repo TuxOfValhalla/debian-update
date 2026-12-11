@@ -84,12 +84,15 @@ pub enum KernelSigStatus {
     /// Kernel image is signed and verified against the supplied enrolled MOK certificate.
     SignedByEnrolledMok,
     /// Kernel image is signed by the official distribution Secure Boot CA (e.g. Debian Secure Boot
-    /// CA / Debian Secure Boot Signer), trusted natively by `shimx64.efi`.
+    /// CA / Debian Secure Boot Signer / Canonical Ltd. Secure Boot / Ubuntu Secure Boot), trusted
+    /// natively by `shimx64.efi`.
     SignedByDistro,
     /// Kernel image carries a signature, but it does not verify against the supplied MOK cert.
     SignedUnknownCert,
     /// Kernel image carries no PE/Authenticode signature.
     Unsigned,
+    /// Kernel image or MOK certificate could not be read due to file permissions (`EACCES`).
+    PermissionDenied,
     /// `sbverify` is not installed (`NotFound`).
     ToolUnavailable,
     /// Kernel release, kernel image path, certificate path, or `sbverify` execution failed.
@@ -149,6 +152,16 @@ pub fn verify_kernel_signature(
     if let Err(err) = inspect_non_empty_regular(root, mok_cert, "MOK certificate") {
         return KernelSigStatus::Unreadable(err);
     }
+    if let Err(err) = File::open(root.path(&vmlinuz_logical))
+        && err.kind() == io::ErrorKind::PermissionDenied
+    {
+        return KernelSigStatus::PermissionDenied;
+    }
+    if let Err(err) = File::open(root.path(mok_cert))
+        && err.kind() == io::ErrorKind::PermissionDenied
+    {
+        return KernelSigStatus::PermissionDenied;
+    }
 
     let cert_arg = mok_cert.to_string_lossy().into_owned();
     let vmlinuz_arg = vmlinuz_logical.to_string_lossy().into_owned();
@@ -172,6 +185,13 @@ pub fn verify_kernel_signature(
     }
     if cert_out.success() {
         return KernelSigStatus::SignedByEnrolledMok;
+    }
+    if cert_out
+        .stderr_text()
+        .to_ascii_lowercase()
+        .contains("permission denied")
+    {
+        return KernelSigStatus::PermissionDenied;
     }
 
     // Fallback: inspect whether the image carries any signature table at all.
@@ -197,6 +217,9 @@ pub fn verify_kernel_signature(
     let list_stderr = list_out.stderr_text();
     let combined_lower = format!("{list_stdout}\n{list_stderr}").to_ascii_lowercase();
 
+    if combined_lower.contains("permission denied") {
+        return KernelSigStatus::PermissionDenied;
+    }
     if combined_lower.contains("no signature table present") {
         return KernelSigStatus::Unsigned;
     }
@@ -204,6 +227,8 @@ pub fn verify_kernel_signature(
     if list_out.success() {
         if combined_lower.contains("debian secure boot ca")
             || combined_lower.contains("debian secure boot signer")
+            || combined_lower.contains("canonical ltd. secure boot")
+            || combined_lower.contains("ubuntu secure boot")
         {
             return KernelSigStatus::SignedByDistro;
         }
@@ -547,6 +572,26 @@ fn execute_kernel_signing_inner(
     let real_key = root.path(&plan.keypair.key);
     let real_cert = root.path(&plan.keypair.cert);
 
+    // 0. Idempotent pre-check: if the target kernel already verifies against the enrolled MOK
+    //    certificate, return without double-signing it.
+    let precheck_cmd = Cmd::parsed(SBVERIFY)
+        .args([
+            "--cert",
+            real_cert.to_string_lossy().as_ref(),
+            real_vmlinuz.to_string_lossy().as_ref(),
+        ])
+        .timeout(SBVERIFY_TIMEOUT);
+    if let Ok(out) = runner.run(&precheck_cmd)
+        && !out.timed_out
+        && out.success()
+    {
+        return KernelSignOutcome::Signed {
+            release: plan.release,
+            vmlinuz_path: plan.vmlinuz_path,
+            cert_pem: plan.keypair.cert,
+        };
+    }
+
     // 1. Create private 0600 staging file in /boot without following symlinks.
     let staging_file = match OpenOptions::new()
         .write(true)
@@ -783,7 +828,9 @@ pub fn verify_kernel_triad(
 
     if let Some(sig) = sb_sig {
         match sig {
-            KernelSigStatus::SignedByEnrolledMok | KernelSigStatus::SignedByDistro => {}
+            KernelSigStatus::SignedByEnrolledMok
+            | KernelSigStatus::SignedByDistro
+            | KernelSigStatus::PermissionDenied => {}
             KernelSigStatus::SignedUnknownCert => defects.push(TriadDefect {
                 item: TriadCheckItem::SecureBootSignature,
                 message: format!(
@@ -1851,7 +1898,9 @@ mod tests {
         use std::sync::Mutex;
 
         struct MockSbsignRunner {
+            already_signed: bool,
             fail_verify: bool,
+            sbsign_calls: Mutex<usize>,
             observed_staging_mode: Mutex<Option<u32>>,
         }
 
@@ -1863,6 +1912,7 @@ mod tests {
                     .unwrap_or(&cmd.program);
                 match prog {
                     "sbsign" => {
+                        *self.sbsign_calls.lock().expect("lock") += 1;
                         let out_idx = cmd
                             .args
                             .iter()
@@ -1879,16 +1929,23 @@ mod tests {
                         })
                     }
                     "sbverify" => {
-                        if self.fail_verify {
+                        let target = cmd.args.last().map(String::as_str).unwrap_or("");
+                        let is_staging = target.contains(".sign.tmp");
+                        let should_pass = if is_staging {
+                            !self.fail_verify
+                        } else {
+                            self.already_signed
+                        };
+                        if should_pass {
                             Ok(Output {
-                                code: Some(1),
-                                stderr: b"Signature verification failed\n".to_vec(),
+                                code: Some(0),
+                                stdout: b"Signature verification OK\n".to_vec(),
                                 ..Output::default()
                             })
                         } else {
                             Ok(Output {
-                                code: Some(0),
-                                stdout: b"Signature verification OK\n".to_vec(),
+                                code: Some(1),
+                                stderr: b"Signature verification failed\n".to_vec(),
                                 ..Output::default()
                             })
                         }
@@ -1904,7 +1961,7 @@ mod tests {
             cert: PathBuf::from("/var/lib/dkms/mok.pub"),
         };
 
-        // 1. Success path: 0600 staging -> sbsign -> sbverify -> 0644 -> atomic rename.
+        // 1. Success path: precheck miss -> 0600 staging -> sbsign -> sbverify -> 0644 -> atomic rename.
         let tmp_ok = TempDir::new("bv-sign-ok").expect("tmp_ok");
         let root_ok = SysRoot::at(tmp_ok.path());
         write_file(&root_ok, "/boot/vmlinuz-7.3.5-2-cachyos", b"UNSIGNED");
@@ -1917,7 +1974,9 @@ mod tests {
         );
 
         let ok_runner = MockSbsignRunner {
+            already_signed: false,
             fail_verify: false,
+            sbsign_calls: Mutex::new(0),
             observed_staging_mode: Mutex::new(None),
         };
         let res = execute_kernel_signing_inner(
@@ -1936,6 +1995,7 @@ mod tests {
                 cert_pem: PathBuf::from("/var/lib/dkms/mok.pem"),
             }
         );
+        assert_eq!(*ok_runner.sbsign_calls.lock().expect("lock"), 1);
         assert_eq!(
             *ok_runner.observed_staging_mode.lock().expect("lock"),
             Some(0o600)
@@ -1969,7 +2029,9 @@ mod tests {
         );
 
         let fail_runner = MockSbsignRunner {
+            already_signed: false,
             fail_verify: true,
+            sbsign_calls: Mutex::new(0),
             observed_staging_mode: Mutex::new(None),
         };
         let res_fail = execute_kernel_signing_inner(
@@ -1981,6 +2043,7 @@ mod tests {
             MokState::Enrolled,
         );
         assert!(matches!(res_fail, KernelSignOutcome::Failed(_)));
+        assert_eq!(*fail_runner.sbsign_calls.lock().expect("lock"), 1);
         assert_eq!(
             fs::read(root_fail.path("/boot/vmlinuz-7.3.5-2-cachyos")).expect("read"),
             b"ORIGINAL"
@@ -1989,6 +2052,46 @@ mod tests {
             !root_fail
                 .path("/boot/.vmlinuz-7.3.5-2-cachyos.sign.tmp")
                 .exists()
+        );
+
+        // 3. Idempotent path: already signed by MOK -> no duplicate sbsign, original untouched.
+        let tmp_idem = TempDir::new("bv-sign-idem").expect("tmp_idem");
+        let root_idem = SysRoot::at(tmp_idem.path());
+        write_file(&root_idem, "/boot/vmlinuz-7.3.5-2-cachyos", b"ALREADY-MOK-SIGNED");
+        write_file(&root_idem, "/var/lib/dkms/mok.key", b"KEY");
+        write_file(&root_idem, "/var/lib/dkms/mok.pub", b"\x30\x82");
+        write_file(
+            &root_idem,
+            "/var/lib/dkms/mok.pem",
+            b"-----BEGIN CERTIFICATE-----\nOK\n-----END CERTIFICATE-----\n",
+        );
+
+        let idem_runner = MockSbsignRunner {
+            already_signed: true,
+            fail_verify: false,
+            sbsign_calls: Mutex::new(0),
+            observed_staging_mode: Mutex::new(None),
+        };
+        let res_idem = execute_kernel_signing_inner(
+            &root_idem,
+            &idem_runner,
+            rel,
+            &kp,
+            SecureBoot::Enabled,
+            MokState::Enrolled,
+        );
+        assert_eq!(
+            res_idem,
+            KernelSignOutcome::Signed {
+                release: rel.to_owned(),
+                vmlinuz_path: PathBuf::from("/boot/vmlinuz-7.3.5-2-cachyos"),
+                cert_pem: PathBuf::from("/var/lib/dkms/mok.pem"),
+            }
+        );
+        assert_eq!(*idem_runner.sbsign_calls.lock().expect("lock"), 0);
+        assert_eq!(
+            fs::read(root_idem.path("/boot/vmlinuz-7.3.5-2-cachyos")).expect("read"),
+            b"ALREADY-MOK-SIGNED"
         );
     }
 
@@ -2321,5 +2424,86 @@ mod tests {
 
         let triad = verify_kernel_triad(&root, "7.3.3+deb14-amd64", None, None, Some(&status));
         assert_eq!(triad.verdict, TriadVerdict::BootReady);
+    }
+
+    #[test]
+    fn verify_kernel_signature_permission_denied_is_boot_ready_and_canonical_is_signed_by_distro() {
+        let tmp = TempDir::new("sbverify-ubuntu-perms").expect("tempdir");
+        let root = SysRoot::at(tmp.path());
+        let rel = "6.14.0-15-generic";
+        write_file(&root, "/boot/vmlinuz-6.14.0-15-generic", b"ubuntu-kernel");
+        write_file(&root, "/boot/initrd.img-6.14.0-15-generic", b"ubuntu-initrd");
+        write_file(&root, "/var/lib/dkms/mok.pem", b"PEM");
+
+        // 1. Canonical / Ubuntu Secure Boot CA recognized as SignedByDistro -> BootReady.
+        let canonical_runner = FakeRunner::new()
+            .on(
+                &[
+                    "sbverify",
+                    "--cert",
+                    "/var/lib/dkms/mok.pem",
+                    "/boot/vmlinuz-6.14.0-15-generic",
+                ],
+                fixture("", "Signature verification failed\n", 1),
+            )
+            .on(
+                &["sbverify", "--list", "/boot/vmlinuz-6.14.0-15-generic"],
+                fixture(
+                    "signature 1\nimage signature issuers:\n - /C=GB/ST=Isle of Man/O=Canonical Ltd./CN=Canonical Ltd. Secure Boot Signing (2021 v3)\n",
+                    "",
+                    0,
+                ),
+            );
+        let canonical_status = verify_kernel_signature(
+            &root,
+            &canonical_runner,
+            rel,
+            Path::new("/var/lib/dkms/mok.pem"),
+        );
+        assert_eq!(canonical_status, KernelSigStatus::SignedByDistro);
+        assert_eq!(
+            verify_kernel_triad(&root, rel, None, None, Some(&canonical_status)).verdict,
+            TriadVerdict::BootReady
+        );
+
+        // 2. sbverify Permission denied -> PermissionDenied -> BootReady.
+        let eacces_runner = FakeRunner::new().on(
+            &[
+                "sbverify",
+                "--cert",
+                "/var/lib/dkms/mok.pem",
+                "/boot/vmlinuz-6.14.0-15-generic",
+            ],
+            fixture("", "Can't open /boot/vmlinuz-6.14.0-15-generic: Permission denied\n", 1),
+        );
+        let perm_status = verify_kernel_signature(
+            &root,
+            &eacces_runner,
+            rel,
+            Path::new("/var/lib/dkms/mok.pem"),
+        );
+        assert_eq!(perm_status, KernelSigStatus::PermissionDenied);
+        assert_eq!(
+            verify_kernel_triad(&root, rel, None, None, Some(&perm_status)).verdict,
+            TriadVerdict::BootReady
+        );
+
+        // 3. Unreadable 0600 root-owned kernel (when running unprivileged) -> PermissionDenied without running sbverify.
+        let vmlinuz_real = root.path("/boot/vmlinuz-6.14.0-15-generic");
+        fs::set_permissions(&vmlinuz_real, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        let is_unreadable = File::open(&vmlinuz_real)
+            .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+        if is_unreadable {
+            let empty_runner = FakeRunner::new();
+            let fs_perm_status = verify_kernel_signature(
+                &root,
+                &empty_runner,
+                rel,
+                Path::new("/var/lib/dkms/mok.pem"),
+            );
+            assert_eq!(fs_perm_status, KernelSigStatus::PermissionDenied);
+            assert!(empty_runner.calls().is_empty());
+        }
+        fs::set_permissions(&vmlinuz_real, fs::Permissions::from_mode(0o644)).expect("chmod 644");
     }
 }

@@ -847,6 +847,14 @@ pub enum Event {
         /// What dpkg does with it.
         action: PkgAction,
     },
+    /// Download throughput readout (`bytes_per_sec`) during package downloads (and final average
+    /// once downloads complete when `final_rate == true`).
+    DownloadSpeed {
+        /// Current or final average download speed in bytes per second.
+        bytes_per_sec: u64,
+        /// `true` once downloads finish and report their final average rate.
+        final_rate: bool,
+    },
     /// The run ended.
     RunFinished(Summary),
 }

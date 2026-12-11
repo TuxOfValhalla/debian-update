@@ -29,16 +29,46 @@ pub mod fonts;
 mod packs;
 pub mod paint;
 
+use debian_update_core::distro::DistroKind;
 use eframe::egui::{self, Color32};
 
 pub use packs::{icon_mask_svg, mix};
 
-/// The colour packs (`design-language_for_agents.md` §12 and Norse Navy / Rose).
+/// The colour packs (`design-language_for_agents.md` §12, Norse Navy / Rose, and Frost distro
+/// accent variants keeping Frost's neutral glass surfaces).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Look {
-    /// Slate surfaces with the Arch-blue accent: the default.
+    /// Slate surfaces with the Arch-blue accent: the default (Debian).
     #[default]
     Frost,
+    /// Frost neutral glass with restrained Linux Mint / LMDE green accent.
+    FrostMint,
+    /// Frost neutral glass with restrained Pop!_OS teal accent.
+    FrostPop,
+    /// Frost neutral glass with restrained Ubuntu terracotta-orange accent.
+    FrostUbuntu,
+    /// Frost neutral glass with restrained Kubuntu KDE blue accent.
+    FrostKubuntu,
+    /// Frost neutral glass with restrained MX Linux steel-slate accent.
+    FrostMx,
+    /// Frost neutral glass with restrained Xubuntu cobalt-blue accent.
+    FrostXubuntu,
+    /// Frost neutral glass with restrained Lubuntu sky-blue accent.
+    FrostLubuntu,
+    /// Frost neutral glass with restrained Ubuntu MATE sage-green accent.
+    FrostMate,
+    /// Frost neutral glass with restrained Ubuntu Budgie slate-blue accent.
+    FrostBudgie,
+    /// Frost neutral glass with restrained Ubuntu Studio cyan-blue accent.
+    FrostStudio,
+    /// Frost neutral glass with restrained Ubuntu Cinnamon warm-spice accent.
+    FrostCinnamon,
+    /// Frost neutral glass with restrained Ubuntu Unity aubergine accent.
+    FrostUnity,
+    /// Frost neutral glass with restrained Ubuntu Kylin deep-blue accent.
+    FrostKylin,
+    /// Frost neutral glass with restrained Edubuntu crimson accent.
+    FrostEdubuntu,
     /// Solid matte slate, flatter edges, small corners.
     Skifer,
     /// Snow: airy surfaces, large corners, a deeper blue.
@@ -52,14 +82,57 @@ pub enum Look {
 }
 
 impl Look {
-    pub const ALL: [Look; 6] = [
+    pub const ALL: [Look; 20] = [
         Look::Frost,
+        Look::FrostMint,
+        Look::FrostPop,
+        Look::FrostUbuntu,
+        Look::FrostKubuntu,
+        Look::FrostMx,
+        Look::FrostXubuntu,
+        Look::FrostLubuntu,
+        Look::FrostMate,
+        Look::FrostBudgie,
+        Look::FrostStudio,
+        Look::FrostCinnamon,
+        Look::FrostUnity,
+        Look::FrostKylin,
+        Look::FrostEdubuntu,
         Look::Skifer,
         Look::Sno,
         Look::Navy,
         Look::Rose,
         Look::Kontrast,
     ];
+
+    /// Maps a detected host [`DistroKind`] to its matching Norse Calm Glass Frost theme for
+    /// first-launch defaults when `gui_look` has not been explicitly chosen by the user.
+    #[must_use]
+    pub const fn for_distro(kind: DistroKind) -> Look {
+        match kind {
+            DistroKind::Debian => Look::Frost,
+            DistroKind::LinuxMint | DistroKind::Lmde => Look::FrostMint,
+            DistroKind::PopOs => Look::FrostPop,
+            DistroKind::Ubuntu => Look::FrostUbuntu,
+            DistroKind::Kubuntu => Look::FrostKubuntu,
+            DistroKind::MxLinux => Look::FrostMx,
+            DistroKind::Xubuntu => Look::FrostXubuntu,
+            DistroKind::Lubuntu => Look::FrostLubuntu,
+            DistroKind::UbuntuMate => Look::FrostMate,
+            DistroKind::UbuntuBudgie => Look::FrostBudgie,
+            DistroKind::UbuntuStudio => Look::FrostStudio,
+            DistroKind::UbuntuCinnamon => Look::FrostCinnamon,
+            DistroKind::UbuntuUnity => Look::FrostUnity,
+            DistroKind::UbuntuKylin => Look::FrostKylin,
+            DistroKind::Edubuntu => Look::FrostEdubuntu,
+            DistroKind::Devuan
+            | DistroKind::AntiX
+            | DistroKind::Sparky
+            | DistroKind::Kali
+            | DistroKind::Zorin
+            | DistroKind::UnknownDebianLike => Look::Frost,
+        }
+    }
 }
 
 /// Dark or light.

@@ -4,11 +4,11 @@ use debian_update_core::guard::{self, Role};
 use debian_update_i18n::I18n;
 use debian_update_i18n::config::Config;
 use debian_update_tray::config;
-use debian_update_tray::icons::{self, IconSet};
+use debian_update_tray::icons::IconSet;
 use debian_update_tray::run::{self, Options};
 use debian_update_tray::selftest::{self, Facts, Owner};
 use debian_update_tray::{lock, status, systemd, terminal};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -61,6 +61,7 @@ fn options(dev: &DevOptions) -> Options {
     if let Some(f) = &dev.status_file {
         o.status_path = f.clone();
         o.trust = status::Trust::Any;
+        o.fallback_status_path = None;
     }
     if dev.session_bus {
         o.bus = systemd::Bus::Session;
@@ -85,6 +86,16 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| format!("runtime: {e}"))
 }
 
+fn icon_facts(
+    assets: Option<&Path>,
+    icon_set: Option<&IconSet>,
+) -> (Option<(PathBuf, usize)>, bool) {
+    let icons_ready = icon_set.is_some();
+    let strobe_frames = icon_set.as_ref().map_or(0, |s| s.strobe.len());
+    let icons_found = assets.map(|dir| (dir.to_path_buf(), strobe_frames));
+    (icons_found, icons_ready)
+}
+
 fn run_self_test(opts: &Options) -> ExitCode {
     let cfg = opts.config_path.clone().map(Config::load_or_default);
     let i18n = I18n::detect(cfg.as_ref().and_then(Config::language_override));
@@ -98,11 +109,8 @@ fn run_self_test(opts: &Options) -> ExitCode {
         let session = zbus::Connection::session().await.ok();
         let sys = systemd::connect(opts.bus).await.ok();
         let assets = opts.assets();
-        let icons_ready = IconSet::load_or_embedded(assets.as_deref()).is_some();
-        let icons_found = assets.map(|dir| {
-            let n = icons::strobe_dir(&dir).map_or(0, |s| icons::png_files(&s).len());
-            (dir, n)
-        });
+        let icon_set = IconSet::load_or_embedded(assets.as_deref());
+        let (icons_found, icons_ready) = icon_facts(assets.as_deref(), icon_set.as_ref());
         let desktop = terminal::detect_desktop(
             &opts.desktop,
             &std::env::var("DESKTOP_SESSION").unwrap_or_default(),
@@ -114,7 +122,13 @@ fn run_self_test(opts: &Options) -> ExitCode {
         Facts {
             icons: icons_found,
             icons_ready,
-            status: status::read(&opts.status_path, opts.trust),
+            status: status::read_best(
+                &opts.status_path,
+                opts.trust,
+                opts.fallback_status_path
+                    .as_ref()
+                    .map(|(p, t)| (p.as_path(), *t)),
+            ),
             launch_mode,
             gui_bin,
             terminal: terminal_name,
@@ -122,10 +136,7 @@ fn run_self_test(opts: &Options) -> ExitCode {
                 Some(c) => selftest::owner_of(c, "org.kde.StatusNotifierWatcher").await,
                 None => Owner::Unknown,
             },
-            next_check: match &sys {
-                Some(c) => systemd::next_check_in(c).await,
-                None => None,
-            },
+            next_check: systemd::next_check_in_with_fallback(sys.as_ref(), opts.bus).await,
             notify: match &session {
                 Some(c) => selftest::owner_of(c, "org.freedesktop.Notifications").await,
                 None => Owner::Unknown,
@@ -230,5 +241,19 @@ fn main() -> ExitCode {
             drop(_lock);
             guard::exit(guard, 1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_test_reports_synthesized_strobe_count_without_disk_strobe_dir() {
+        let dir = Path::new("/usr/share/icons/hicolor/128x128/apps");
+        let set = IconSet::embedded().expect("embedded icon set");
+        let (icons_found, icons_ready) = icon_facts(Some(dir), Some(&set));
+        assert!(icons_ready);
+        assert_eq!(icons_found, Some((dir.to_path_buf(), 32)));
     }
 }

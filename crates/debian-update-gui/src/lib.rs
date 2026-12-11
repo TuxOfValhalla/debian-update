@@ -38,3 +38,39 @@ pub mod theme;
 pub mod widgets;
 
 pub use app::App;
+
+fn i18n_context_id() -> eframe::egui::Id {
+    eframe::egui::Id::unique("debian-update-gui-i18n")
+}
+
+/// Installs the active [`debian_update_i18n::I18n`] catalog into `ctx` so shared widgets,
+/// overlays, and decoupled pages translate text without threading `App` everywhere.
+pub fn install_i18n(ctx: &eframe::egui::Context, i18n: debian_update_i18n::I18n) {
+    ctx.data_mut(|d| d.insert_temp(i18n_context_id(), i18n));
+}
+
+/// Returns the active [`debian_update_i18n::I18n`] catalog for `ctx`, falling back to English in
+/// isolated widget/page unit tests.
+pub fn i18n(ctx: &eframe::egui::Context) -> debian_update_i18n::I18n {
+    ctx.data(|d| d.get_temp::<debian_update_i18n::I18n>(i18n_context_id()))
+        .unwrap_or_else(|| debian_update_i18n::I18n::new(debian_update_i18n::FALLBACK))
+}
+
+/// Returns the active [`debian_update_i18n::I18n`] catalog for `ui`.
+pub fn i18n_of(ui: &eframe::egui::Ui) -> debian_update_i18n::I18n {
+    i18n(ui.ctx())
+}
+
+/// Looks up `key` in the active language for `ui`.
+pub fn tr(ui: &eframe::egui::Ui, key: debian_update_i18n::Key) -> &'static str {
+    i18n_of(ui).get(key)
+}
+
+/// Formats `key` with `{name}` placeholders in the active language for `ui`.
+pub fn tr_fmt(
+    ui: &eframe::egui::Ui,
+    key: debian_update_i18n::Key,
+    args: &[(&str, &dyn std::fmt::Display)],
+) -> String {
+    i18n_of(ui).fmt(key, args)
+}

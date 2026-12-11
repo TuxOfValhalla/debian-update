@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Generic Linux">
+  <title>Generic Linux</title>
+  <path fill="#1D2838" stroke="#1793D1" stroke-width="2" stroke-linejoin="round" d="M24 5L8 11.8V24c0 10.2 6.8 18.8 16 21.4 9.2-2.6 16-11.2 16-21.4V11.8L24 5z"/>
+  <path fill="#FFFFFF" d="M15.2 18.2l2.4-2.4 6.8 6.8-6.8 6.8-2.4-2.4 4.4-4.4-4.4-4.4zM24.8 27.6h8.4v3.2h-8.4v-3.2z"/>
+</svg>

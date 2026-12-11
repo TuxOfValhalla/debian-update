@@ -300,6 +300,48 @@ fn safety(ui: &mut Ui, app: &mut App, t: &Tokens) {
                 );
             },
         );
+        let safe_held_name = i18n.get(Key::GUI_SET_AUTO_SAFE_HELD);
+        setting(
+            ui,
+            false,
+            safe_held_name,
+            Some(i18n.get(Key::GUI_SET_AUTO_SAFE_HELD_SUB)),
+            t,
+            |ui| {
+                let r = paint::switch(ui, &mut s.auto_include_safe_held, safe_held_name);
+                help_card::attach(
+                    &r,
+                    &help_spec(
+                        safe_held_name,
+                        "Runs one joint RustGuard zero-removal APT simulation combining your standard upgrade with CanInstallNow held-back packages and displays a 2.5 s cancel window.",
+                        &["Safety", "RustGuard", "Held back"],
+                        Some("Saved in config.json under gui_auto_include_safe_held."),
+                        Some("apt-get -s -o Debug::NoLocking=1 upgrade --with-new-pkgs -- <safe-held...>"),
+                    ),
+                );
+            },
+        );
+        let allow_mixed_name = i18n.get(Key::GUI_SET_ALLOW_MIXED_ARCHIVES);
+        setting(
+            ui,
+            false,
+            allow_mixed_name,
+            Some(i18n.get(Key::GUI_SET_ALLOW_MIXED_ARCHIVES_SUB)),
+            t,
+            |ui| {
+                let r = paint::switch(ui, &mut s.allow_mixed_archives, allow_mixed_name);
+                help_card::attach(
+                    &r,
+                    &help_spec(
+                        allow_mixed_name,
+                        "Permits standard safe upgrades and targeted package install/remove actions when APT sources intentionally pin packages from another release suite. Full distribution upgrades remain strictly blocked.",
+                        &["Safety", "RustGuard", "Mixed archives"],
+                        Some("Saved in config.json under allow_mixed_archives (default false)."),
+                        None,
+                    ),
+                );
+            },
+        );
         setting(
             ui,
             false,
@@ -311,16 +353,17 @@ fn safety(ui: &mut Ui, app: &mut App, t: &Tokens) {
             },
         );
         let probes_sub = if enabled_probes == 0 {
-            "Disabled - protected diagnostics stay restricted until opted in.".to_owned()
+            i18n.get(Key::GUI_SET_PROBES_DISABLED).to_owned()
         } else {
-            format!(
-                "{enabled_probes} of {total_probes} read-only categories active (changes always require password)."
+            i18n.fmt(
+                Key::GUI_SET_PROBES_ACTIVE,
+                &[("enabled", &enabled_probes), ("total", &total_probes)],
             )
         };
         setting(
             ui,
             false,
-            "Read-only diagnostics",
+            i18n.get(Key::GUI_SET_PROBES_TITLE),
             Some(&probes_sub),
             t,
             |ui| {
@@ -328,7 +371,7 @@ fn safety(ui: &mut Ui, app: &mut App, t: &Tokens) {
                     ui.spacing_mut().item_spacing.x = space::SM;
                     if widgets::button(
                         ui,
-                        "Configure...",
+                        i18n.get(Key::GUI_SET_PROBES_CONFIGURE),
                         Some(Icon::Shield),
                         Kind::Ghost,
                         Size::Small,
@@ -338,7 +381,14 @@ fn safety(ui: &mut Ui, app: &mut App, t: &Tokens) {
                         open_probes_dialog = true;
                     }
                     if enabled_probes > 0
-                        && widgets::button(ui, "Revoke", None, Kind::Ghost, Size::Small).clicked()
+                        && widgets::button(
+                            ui,
+                            i18n.get(Key::GUI_SET_PROBES_REVOKE),
+                            None,
+                            Kind::Ghost,
+                            Size::Small,
+                        )
+                        .clicked()
                     {
                         revoke_probes = true;
                     }
@@ -389,6 +439,20 @@ fn safety(ui: &mut Ui, app: &mut App, t: &Tokens) {
 fn look_name(i18n: &debian_update_i18n::I18n, l: Look) -> &'static str {
     i18n.get(match l {
         Look::Frost => Key::GUI_LOOK_FROST,
+        Look::FrostMint => Key::GUI_LOOK_FROST_MINT,
+        Look::FrostPop => Key::GUI_LOOK_FROST_POP,
+        Look::FrostUbuntu => Key::GUI_LOOK_FROST_UBUNTU,
+        Look::FrostKubuntu => Key::GUI_LOOK_FROST_KUBUNTU,
+        Look::FrostMx => Key::GUI_LOOK_FROST_MX,
+        Look::FrostXubuntu => Key::GUI_LOOK_FROST_XUBUNTU,
+        Look::FrostLubuntu => Key::GUI_LOOK_FROST_LUBUNTU,
+        Look::FrostMate => Key::GUI_LOOK_FROST_MATE,
+        Look::FrostBudgie => Key::GUI_LOOK_FROST_BUDGIE,
+        Look::FrostStudio => Key::GUI_LOOK_FROST_STUDIO,
+        Look::FrostCinnamon => Key::GUI_LOOK_FROST_CINNAMON,
+        Look::FrostUnity => Key::GUI_LOOK_FROST_UNITY,
+        Look::FrostKylin => Key::GUI_LOOK_FROST_KYLIN,
+        Look::FrostEdubuntu => Key::GUI_LOOK_FROST_EDUBUNTU,
         Look::Skifer => Key::GUI_LOOK_SKIFER,
         Look::Sno => Key::GUI_LOOK_SNO,
         Look::Navy => Key::GUI_LOOK_NAVY,
@@ -606,34 +670,33 @@ fn about_modal_open_id() -> Id {
     Id::unique("debian-update-gui-settings-about-open")
 }
 
-fn about(ui: &mut Ui, _app: &mut App, t: &Tokens) {
-    widgets::section_cap(ui, "About", false);
+fn about(ui: &mut Ui, app: &mut App, t: &Tokens) {
+    let i18n = app.i18n;
+    widgets::section_cap(ui, i18n.get(Key::GUI_SET_ABOUT_CAP), false);
     let mut open_about = false;
-    let version_title = format!("DebianUpdate v{} (Public Beta)", debian_update_core::VERSION);
+    let version_title = i18n.fmt(
+        Key::GUI_SET_ABOUT_TITLE,
+        &[("version", &debian_update_core::VERSION)],
+    );
     widgets::list(ui, false, |ui| {
         setting(
             ui,
             true,
             &version_title,
-            Some("Published by Norse Software - GNU General Public License v3.0 or later (GPL-3.0+)."),
+            Some(i18n.get(Key::GUI_SET_ABOUT_SUB)),
             t,
             |ui| {
-                let r = widgets::button(
-                    ui,
-                    "About DebianUpdate",
-                    Some(Icon::Info),
-                    Kind::Ghost,
-                    Size::Small,
-                );
+                let about_btn = i18n.get(Key::GUI_SET_ABOUT_BTN);
+                let r = widgets::button(ui, about_btn, Some(Icon::Info), Kind::Ghost, Size::Small);
                 if r.clicked() {
                     open_about = true;
                 }
                 help_card::attach(
                     &r,
                     &help_spec(
-                        "About DebianUpdate",
+                        about_btn,
                         "Shows version, license, publisher, Debian trademark disclaimer, and Public Beta hardware verification notes.",
-                        &["About", "GPL-3.0+"],
+                        &[i18n.get(Key::GUI_SET_ABOUT_CAP), "GPL-3.0+"],
                         None,
                         None,
                     ),
@@ -656,7 +719,28 @@ fn show_about_modal(ctx: &eframe::egui::Context, app: &mut App, open: &mut bool)
     let mut check_self_update = false;
     let mut install_self_update = false;
 
-    let heading_title = format!("DebianUpdate v{} (Public Beta)", debian_update_core::VERSION);
+    let heading_title = app.i18n.fmt(
+        Key::GUI_SET_ABOUT_TITLE,
+        &[("version", &debian_update_core::VERSION)],
+    );
+    let detected_os_line = app.i18n.fmt(
+        Key::GUI_ABOUT_DETECTED_OS,
+        &[("os", &app.detected_os_label())],
+    );
+    let (trademark_title, trademark_body) = if app.distro_kind.is_pure_debian() {
+        (
+            app.tr(Key::GUI_ABOUT_TRADEMARK_DEBIAN_TITLE).to_owned(),
+            app.tr(Key::GUI_ABOUT_TRADEMARK_DEBIAN_BODY).to_owned(),
+        )
+    } else {
+        (
+            app.tr(Key::GUI_ABOUT_TRADEMARK_TITLE).to_owned(),
+            app.i18n.fmt(
+                Key::GUI_ABOUT_TRADEMARK_BODY,
+                &[("distro", &app.distro_kind.display_name())],
+            ),
+        )
+    };
     let current_ver_line = app.i18n.fmt(
         Key::GUI_SELF_UPDATE_CURRENT_VERSION,
         &[("version", &debian_update_core::VERSION)],
@@ -723,12 +807,19 @@ fn show_about_modal(ctx: &eframe::egui::Context, app: &mut App, open: &mut bool)
                     ui.set_width(card_w);
                     ui.spacing_mut().item_spacing.y = space::MD;
 
-                    widgets::label(
-                        ui,
-                        &heading_title,
-                        Txt::Heading,
-                        t.text_strong,
-                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = space::MD;
+                        let (emblem_rect, _) = ui.allocate_exact_size(
+                            vec2(theme::size::APP_ICON, theme::size::APP_ICON),
+                            Sense::hover(),
+                        );
+                        app.paint_distro_emblem(ui, emblem_rect, t.icon_mask);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = space::XS;
+                            widgets::label(ui, &heading_title, Txt::Heading, t.text_strong);
+                            widgets::label(ui, &detected_os_line, Txt::Small, t.text_muted);
+                        });
+                    });
 
                     Frame::new()
                         .fill(t.surface)
@@ -783,10 +874,15 @@ fn show_about_modal(ctx: &eframe::egui::Context, app: &mut App, open: &mut bool)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = space::XS;
-                            widgets::label(ui, "Published by: Norse Software", Txt::Label, t.text);
                             widgets::label(
                                 ui,
-                                "License: GNU General Public License v3.0 or later (GPL-3.0+)",
+                                app.tr(Key::GUI_SET_ABOUT_PUBLISHER),
+                                Txt::Label,
+                                t.text,
+                            );
+                            widgets::label(
+                                ui,
+                                app.tr(Key::GUI_SET_ABOUT_LICENSE),
                                 Txt::Small,
                                 t.text_muted,
                             );
@@ -800,13 +896,8 @@ fn show_about_modal(ctx: &eframe::egui::Context, app: &mut App, open: &mut bool)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = space::XS;
-                            widgets::label(ui, "Debian Disclaimer", Txt::Label, t.text_strong);
-                            widgets::label(
-                                ui,
-                                "Independent open-source project by Norse Software; not affiliated with or endorsed by Debian or SPI. The Debian name and swirl are used strictly for fair-use distribution identification.",
-                                Txt::Small,
-                                t.text_muted,
-                            );
+                            widgets::label(ui, &trademark_title, Txt::Label, t.text_strong);
+                            widgets::label(ui, &trademark_body, Txt::Small, t.text_muted);
                         });
 
                     Frame::new()
@@ -817,10 +908,15 @@ fn show_about_modal(ctx: &eframe::egui::Context, app: &mut App, open: &mut bool)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = space::XS;
-                            widgets::label(ui, "Beta & Hardware Notice", Txt::Label, t.text_strong);
                             widgets::label(
                                 ui,
-                                "GRUB (+ EAC one-shot BootNext) is confirmed on hardware; Limine and systemd-boot are code-reviewed experimental; rEFInd is experimental and untested on hardware. Verified on a single reference workstation; edge cases may exist on other hardware.",
+                                app.tr(Key::GUI_SET_ABOUT_BETA_TITLE),
+                                Txt::Label,
+                                t.text_strong,
+                            );
+                            widgets::label(
+                                ui,
+                                app.tr(Key::GUI_SET_ABOUT_BETA_BODY),
                                 Txt::Small,
                                 t.text_muted,
                             );
@@ -828,8 +924,14 @@ fn show_about_modal(ctx: &eframe::egui::Context, app: &mut App, open: &mut bool)
 
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::button(ui, "Close", None, Kind::Ghost, Size::Small)
-                                .clicked()
+                            if widgets::button(
+                                ui,
+                                app.tr(Key::GUI_COMMON_CLOSE),
+                                None,
+                                Kind::Ghost,
+                                Size::Small,
+                            )
+                            .clicked()
                             {
                                 close_requested = true;
                             }
@@ -864,7 +966,7 @@ mod tests {
     #[test]
     fn about_modal_opens_shows_disclaimer_and_closes_with_close_and_escape() {
         let mut h = Harness::builder()
-            .with_size([960.0, 900.0])
+            .with_size([960.0, 1080.0])
             .build_ui_state(
                 |ui, app: &mut App| {
                     show(ui, app);
@@ -1022,5 +1124,44 @@ mod tests {
             Some(ActionRequest::InstallSelfUpdate(got)) => assert_eq!(got, &rel),
             other => panic!("expected InstallSelfUpdate, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn about_modal_shows_dynamic_distro_emblem_and_calm_non_affiliation_notice_for_non_debian() {
+        use debian_update_core::distro::DistroKind;
+
+        let mut app = App::new(I18n::new("en"), Model::captured());
+        app.set_distro_kind(DistroKind::Kubuntu);
+        app.model.facts.system = Some("Kubuntu 26.04 LTS".to_owned());
+        let mut h = Harness::builder()
+            .with_size([960.0, 960.0])
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    show(ui, app);
+                },
+                app,
+            );
+        h.run();
+
+        h.query_by_role_and_label(Role::Button, "About DebianUpdate")
+            .expect("About DebianUpdate button")
+            .click();
+        h.run();
+
+        assert!(
+            h.query_by_label_contains("Detected OS: Kubuntu 26.04 LTS")
+                .is_some(),
+            "About modal must display detected OS label"
+        );
+        assert!(
+            h.query_by_label_contains("Distribution & Trademark Notice")
+                .is_some(),
+            "About modal must show non-Debian trademark heading"
+        );
+        assert!(
+            h.query_by_label_contains("not affiliated with or endorsed by Kubuntu, Debian, or SPI")
+                .is_some(),
+            "About modal must show calm non-affiliation notice naming the detected distro"
+        );
     }
 }

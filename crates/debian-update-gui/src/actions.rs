@@ -12,8 +12,8 @@
 //! `gates`) rather than duplicating subprocess or filesystem parsing. Strictly avoids shell
 //! interpolation (`sh -c`), never uses `.unwrap()`, and validates all external operands.
 
-use std::collections::BTreeSet;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use debian_update_core::appimage::{
     self, APPIMAGE_UPDATE_OPEN, AppImageUpdate, DiscoveredAppImage, ExternalManager, UpdateSource,
@@ -38,14 +38,18 @@ use debian_update_core::cachyos_mirror::{
     MirrorPackageRef, MirrorRankReport, MirrorRepoIndex, NvidiaStageConfig, StagedBundleResult,
 };
 use debian_update_core::curated::{
-    self, ChassisProfile, GpuProfile, HyprConfigStyle, HyprlandCursorOptions,
-    HyprlandHardwareOptions, HyprlandTemplateConfig, NORSE_CURSOR_THEME_ID, NoctaliaConfigOptions,
-    RenderedConfigFile, UserConfigAction,
+    self, ChassisProfile, GpuProfile, HYPRLAND_NOBLE_HOST_PLUMBING_PACKAGES, HyprConfigStyle,
+    HyprlandCursorOptions, HyprlandHardwareOptions, HyprlandRecipeTier, HyprlandTemplateConfig,
+    NORSE_CURSOR_THEME_ID, NoctaliaConfigOptions, RenderedConfigFile, UserConfigAction,
+};
+use debian_update_core::curated_apps::{
+    self, CuratedGitHubAssetKind, CuratedGitHubUpdateSpec, DeliveryMethod,
 };
 use debian_update_core::debbuild::{
     self, Architecture, BuiltDeb, BundleArtifactEntry, DebPackageSpec, PackageName, TarCompression,
 };
 use debian_update_core::debver;
+use debian_update_core::distro::{self, DebianBase, DistroKind, DistroProfile, GlibcVersion};
 use debian_update_core::dpkg;
 use debian_update_core::flatpak::{self, FlatpakSearchEntry};
 use debian_update_core::gates;
@@ -58,9 +62,17 @@ use debian_update_core::noctalia_sync::{self, NoctaliaReleaseInfo};
 use debian_update_core::nvidia::{
     self, NVIDIA_INSTALL_OPEN, NvidiaDriverBranch, PciNvidiaGpu, RustGuardDriverAdvice,
 };
-use debian_update_core::progress::Event;
+use debian_update_core::printer_maint::{
+    self, HeadCleanChannel, MaintenanceLogEntry, PrinterTelemetry, PurgeChannels,
+};
+use debian_update_core::private_bundle::{self, BundleFile, FootprintIndex};
+use debian_update_core::progress::{End, Event, Phase, Summary};
 use debian_update_core::runner::{Cmd, CommandRunner, SystemRunner};
+use debian_update_core::scanner::{
+    self, DiscoveredScanner, ScanColorMode, ScanFormat, ScanImage, ScanSource, ScannerCapabilities,
+};
 use debian_update_core::self_update::{self, SelfUpdateRelease};
+use debian_update_core::shield::CACHYOS_MIN_HOST_GLIBC;
 use debian_update_core::sysroot::SysRoot;
 use debian_update_core::tweaks::{self, TweakId};
 
@@ -79,8 +91,15 @@ pub const DPKG_DEB_BIN: &str = "/usr/bin/dpkg-deb";
 /// Default installed path of the Noctalia v5 sandboxed `.deb` builder script.
 pub const INSTALLED_NOCTALIA_BUILDER: &str =
     "/usr/share/debian-update/scripts/build-noctalia-deb.sh";
+/// Default installed path of the Ubuntu 24.04 (Noble) `/opt` Hyprland + Noctalia builder script.
+pub const INSTALLED_NOBLE_OPT_BUILDER: &str =
+    "/usr/share/debian-update/scripts/build-noble-hyprland-noctalia-opt.sh";
 /// Default installed path of the trusted CachyOS OpenPGP keyring on Debian.
 pub const DEFAULT_CACHYOS_KEYRING: &str = "/usr/share/keyrings/cachyos-keyring.gpg";
+/// Path to `tar` for safe unprivileged extraction of GitHub Release tarballs.
+const TAR_BIN: &str = "/usr/bin/tar";
+const CURATED_GITHUB_CACHE_TTL_SECS: u64 = 6 * 3600;
+const CURATED_GITHUB_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 const MAX_FLATPAK_HITS: usize = 50;
 const MAX_APT_HITS: usize = 60;
@@ -201,7 +220,9 @@ impl CachyOsTrack {
             CachyOsTrack::Bore => {
                 "Burst-Oriented Response Enhancer scheduler tuned for interactive responsiveness."
             }
-            CachyOsTrack::Eevdf => "Upstream Linux EEVDF scheduler with CachyOS performance patches.",
+            CachyOsTrack::Eevdf => {
+                "Upstream Linux EEVDF scheduler with CachyOS performance patches."
+            }
             CachyOsTrack::Bmq => "BitMap Queue scheduler tuned for low-overhead desktop workloads.",
             CachyOsTrack::RtBore => {
                 "Real-Time PREEMPT_RT + BORE for low-latency audio and pro workloads."
@@ -294,9 +315,22 @@ pub struct CachyOsMirrorStatus {
     pub selection_reason: String,
 }
 
+/// Available GitHub Release update discovered for an installed curated `.deb` or `/opt` bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CuratedAppUpdateInfo {
+    /// Curated app identifier matching [`CuratedGitHubUpdateSpec::id`].
+    pub id: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Installed Debian or `/opt/norse-apps/*` bundle version.
+    pub installed_version: String,
+    /// Newer upstream release version discovered on GitHub Releases.
+    pub available_version: String,
+}
+
 /// Additional non-APT updates discovered passively for already-installed CachyOS kernels,
-/// CachyOS NVIDIA Master, and curated apps (Noctalia) so "Update now" upgrades everything in
-/// one unified operation with no special treatment.
+/// CachyOS NVIDIA Master, and curated apps (Noctalia, GitHub-delivered apps) so "Update now"
+/// upgrades everything in one unified operation with no special treatment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnifiedUpdateExtras {
     /// Newer CachyOS kernel available for an already-installed CachyOS track.
@@ -310,6 +344,8 @@ pub struct UnifiedUpdateExtras {
     /// Newer `systemd-boot` signed EFI package available (`systemd-boot-efi-amd64-signed` /
     /// `systemd-boot-cachyos-signed`).
     pub sdboot_efi_update: Option<String>,
+    /// Newer GitHub Release versions available for installed curated `.deb`/bundle apps.
+    pub curated_app_updates: Vec<CuratedAppUpdateInfo>,
 }
 
 impl UnifiedUpdateExtras {
@@ -320,6 +356,7 @@ impl UnifiedUpdateExtras {
             + usize::from(self.noctalia_update.is_some())
             + usize::from(self.limine_binary_update.is_some())
             + usize::from(self.sdboot_efi_update.is_some())
+            + self.curated_app_updates.len()
     }
 
     /// True when no additional updates are pending.
@@ -376,18 +413,15 @@ pub fn probe_unified_update_extras(
                 level,
                 Path::new(DEFAULT_CACHYOS_KEYRING),
                 &staging,
-            )
-                && let Ok(catalog) = cachyos_mirror::extract_nvidia_suite_descriptors(
-                    level,
-                    offer.branch,
-                    &indexes,
-                )
+            ) && let Ok(catalog) =
+                cachyos_mirror::extract_nvidia_suite_descriptors(level, offer.branch, &indexes)
             {
                 let cur = installed_nv_ver
                     .split('-')
                     .next()
                     .unwrap_or(installed_nv_ver);
-                if debver::compare(&catalog.driver_version, cur) == Some(std::cmp::Ordering::Greater)
+                if debver::compare(&catalog.driver_version, cur)
+                    == Some(std::cmp::Ordering::Greater)
                 {
                     extras.cachyos_nvidia_update = Some(catalog.driver_version);
                 }
@@ -415,11 +449,7 @@ pub fn probe_unified_update_extras(
 
     // 4. Check isolated `norse-limine-bin` bootloader binary against pinned target version.
     if let Some(installed_limine) = installed_apt_versions.get(LIMINE_BIN_PACKAGE_NAME) {
-        let cur = installed_limine
-            .trim()
-            .split('-')
-            .next()
-            .unwrap_or("");
+        let cur = installed_limine.trim().split('-').next().unwrap_or("");
         if !cur.is_empty()
             && debver::compare(LIMINE_PINNED_VERSION, cur) == Some(std::cmp::Ordering::Greater)
         {
@@ -431,7 +461,235 @@ pub fn probe_unified_update_extras(
     //    `systemd-boot-cachyos-signed`) for newer APT candidates.
     extras.sdboot_efi_update = probe_sdboot_efi_update(runner, installed_apt_versions);
 
+    // 6. Check installed curated GitHub-delivered `.deb`/bundle apps against `/releases/latest`.
+    extras.curated_app_updates = probe_curated_github_updates(installed_apt_versions);
+
     extras
+}
+
+fn default_curated_github_cache_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if Path::new(trimmed).is_absolute() {
+            return Some(PathBuf::from(trimmed).join("debian-update/github-releases-cache.json"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if Path::new(trimmed).is_absolute() {
+            return Some(
+                PathBuf::from(trimmed).join(".cache/debian-update/github-releases-cache.json"),
+            );
+        }
+    }
+    None
+}
+
+fn normalize_curated_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_epoch = trimmed.split_once(':').map(|(_, r)| r).unwrap_or(trimmed);
+    let no_v = no_epoch
+        .strip_prefix('v')
+        .or_else(|| no_epoch.strip_prefix('V'))
+        .unwrap_or(no_epoch);
+    let upstream = no_v.split('-').next().unwrap_or(no_v).trim();
+    if upstream.is_empty()
+        || !upstream.as_bytes()[0].is_ascii_digit()
+        || upstream.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    Some(upstream.to_owned())
+}
+
+fn read_github_tag_cache(cache_path: &Path) -> BTreeMap<String, (u64, String)> {
+    let Ok(meta) = fs::symlink_metadata(cache_path) else {
+        return BTreeMap::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
+        return BTreeMap::new();
+    }
+    let Ok(raw) = fs::read_to_string(cache_path) else {
+        return BTreeMap::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return BTreeMap::new();
+    };
+    let Some(obj) = val.as_object() else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (repo, entry) in obj {
+        if let (Some(ts), Some(tag)) = (
+            entry.get("fetched_unix").and_then(|v| v.as_u64()),
+            entry.get("tag").and_then(|v| v.as_str()),
+        ) {
+            out.insert(repo.clone(), (ts, tag.to_owned()));
+        }
+    }
+    out
+}
+
+fn write_github_tag_cache(cache_path: &Path, map: &BTreeMap<String, (u64, String)>) {
+    let Some(parent) = cache_path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    if fs::symlink_metadata(cache_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    let mut root = serde_json::Map::new();
+    for (repo, (ts, tag)) in map {
+        let mut obj = serde_json::Map::new();
+        obj.insert("fetched_unix".to_owned(), serde_json::Value::from(*ts));
+        obj.insert("tag".to_owned(), serde_json::Value::from(tag.clone()));
+        root.insert(repo.clone(), serde_json::Value::Object(obj));
+    }
+    if let Ok(bytes) = serde_json::to_vec(&serde_json::Value::Object(root)) {
+        let tmp = cache_path.with_extension("tmp");
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, cache_path);
+        }
+    }
+}
+
+fn installed_curated_github_version(
+    spec: &CuratedGitHubUpdateSpec,
+    installed_apt_versions: &BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(ver) = installed_apt_versions.get(spec.installed_pkg_name) {
+        return Some(ver.clone());
+    }
+    // Upstream Faugus Launcher .deb uses package name `faugus-launcher`.
+    if spec.id == "faugus-launcher"
+        && let Some(native_name) = spec.native_apt_pkg_name
+        && let Some(ver) = installed_apt_versions.get(native_name)
+    {
+        return Some(ver.clone());
+    }
+    None
+}
+
+fn fetch_latest_github_tag(
+    runner: &dyn CommandRunner,
+    spec: &CuratedGitHubUpdateSpec,
+) -> Option<String> {
+    if validate_https_url_with_hosts(spec.releases_api_url, spec.allowed_hosts).is_err() {
+        return None;
+    }
+    let cmd = Cmd::parsed(CURL_BIN)
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "--max-filesize",
+            &LACT_MAX_JSON_BYTES.to_string(),
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            &CURATED_GITHUB_PROBE_TIMEOUT.as_secs().to_string(),
+            "--header",
+            "Accept: application/vnd.github+json",
+            "--header",
+            "User-Agent: debian-update",
+            "--",
+            spec.releases_api_url,
+        ])
+        .timeout(CURATED_GITHUB_PROBE_TIMEOUT.saturating_add(Duration::from_secs(4)));
+    let out = runner.run(&cmd).ok()?;
+    if out.timed_out || !out.success() {
+        return None;
+    }
+    let root: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let tag = root.get("tag_name").and_then(|v| v.as_str())?;
+    normalize_curated_version(tag)
+}
+
+/// Checks installed `.deb` / `/opt` bundle versions of curated GitHub-delivered apps
+/// (`norse-app-mangohud`, `lact`, `heroic`, `faugus-launcher`, `norse-app-lutris`,
+/// `norse-app-goverlay`) against their [`CuratedGitHubUpdateSpec`] `/releases/latest` tag,
+/// using a 6-hour local cache and failing silently when offline or timed out.
+pub fn probe_curated_github_updates(
+    installed_apt_versions: &BTreeMap<String, String>,
+) -> Vec<CuratedAppUpdateInfo> {
+    let cache_path = default_curated_github_cache_path();
+    probe_curated_github_updates_with_runner(
+        &SystemRunner,
+        installed_apt_versions,
+        cache_path.as_deref(),
+    )
+}
+
+/// Testable runner + cache-path variant of [`probe_curated_github_updates`].
+pub fn probe_curated_github_updates_with_runner(
+    runner: &dyn CommandRunner,
+    installed_apt_versions: &BTreeMap<String, String>,
+    cache_path: Option<&Path>,
+) -> Vec<CuratedAppUpdateInfo> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut cache = cache_path.map(read_github_tag_cache).unwrap_or_default();
+    let mut cache_dirty = false;
+    let mut updates = Vec::new();
+
+    for spec in curated_apps::curated_github_update_specs() {
+        if !matches!(
+            spec.id,
+            "mangohud" | "lact" | "heroic" | "faugus-launcher" | "lutris" | "goverlay"
+        ) {
+            continue;
+        }
+        let Some(installed_raw) = installed_curated_github_version(spec, installed_apt_versions)
+        else {
+            continue;
+        };
+        let Some(installed_clean) = normalize_curated_version(&installed_raw) else {
+            continue;
+        };
+
+        let cached_tag = cache.get(spec.github_repo).and_then(|(ts, tag)| {
+            (now_secs.saturating_sub(*ts) < CURATED_GITHUB_CACHE_TTL_SECS)
+                .then(|| normalize_curated_version(tag))
+                .flatten()
+        });
+        let latest_clean = if let Some(tag) = cached_tag {
+            tag
+        } else if let Some(tag) = fetch_latest_github_tag(runner, spec) {
+            cache.insert(spec.github_repo.to_owned(), (now_secs, tag.clone()));
+            cache_dirty = true;
+            tag
+        } else {
+            continue;
+        };
+
+        if debver::compare(&latest_clean, &installed_clean) == Some(std::cmp::Ordering::Greater) {
+            updates.push(CuratedAppUpdateInfo {
+                id: spec.id.to_owned(),
+                display_name: spec.display_name.to_owned(),
+                installed_version: installed_raw,
+                available_version: latest_clean,
+            });
+        }
+    }
+
+    if cache_dirty && let Some(path) = cache_path {
+        write_github_tag_cache(path, &cache);
+    }
+
+    updates
 }
 
 /// Passively checks whether an installed signed `systemd-boot` EFI package
@@ -1394,9 +1652,31 @@ pub fn render_hyprland_user_configs(
     gpu: &GpuProfile,
     discovered_desktop_ids: &[String],
 ) -> Result<Vec<RenderedConfigFile>, String> {
+    render_hyprland_user_configs_for_distro(
+        gpu,
+        discovered_desktop_ids,
+        DistroKind::Debian,
+        HyprConfigStyle::Lua,
+    )
+}
+
+/// Distro- and Hyprland-version-aware variant of [`render_hyprland_user_configs`].
+///
+/// * Uses `style` (`HyprConfigStyle::Conf` for Hyprland `< 0.55.0` such as Ubuntu 26.04 `0.53.3`,
+///   `HyprConfigStyle::Lua` for `>= 0.55.0`).
+/// * Emits `hypr/modules/debian-update-cursor.lua` only for `HyprConfigStyle::Lua`; for
+///   `HyprConfigStyle::Conf`, sources `hypr/debian-update-cursor.conf` and injects `hyprctl setcursor`
+///   into `hypr/hyprland.conf`.
+/// * Renders `fastfetch/config.jsonc` via [`curated::render_fastfetch_config_for_distro`].
+pub fn render_hyprland_user_configs_for_distro(
+    gpu: &GpuProfile,
+    discovered_desktop_ids: &[String],
+    distro: DistroKind,
+    style: HyprConfigStyle,
+) -> Result<Vec<RenderedConfigFile>, String> {
     let hw_options = HyprlandHardwareOptions {
         gpu: gpu.clone(),
-        style: HyprConfigStyle::Lua,
+        style,
         nvidia_vaapi_driver_installed: matches!(gpu, GpuProfile::SingleNvidia),
         glx_needs_nvidia_vendor_override: false,
         pre_turing_nvidia: false,
@@ -1416,12 +1696,43 @@ pub fn render_hyprland_user_configs(
         hyprcursor_size: 24,
     };
     let mut files = curated::render_hyprland_templates_with_cursor(&template_cfg, &cursor_opts)?;
-    files.push(RenderedConfigFile {
-        rel_path: "hypr/modules/debian-update-cursor.lua".to_owned(),
-        content: render_lua_cursor_dropin(NORSE_CURSOR_THEME_ID, 24),
-        managed: true,
-    });
+    match style {
+        HyprConfigStyle::Lua => {
+            files.push(RenderedConfigFile {
+                rel_path: "hypr/modules/debian-update-cursor.lua".to_owned(),
+                content: render_lua_cursor_dropin(NORSE_CURSOR_THEME_ID, 24),
+                managed: true,
+            });
+        }
+        HyprConfigStyle::Conf => {
+            if let Some(conf) = files
+                .iter_mut()
+                .find(|f| f.rel_path == "hypr/hyprland.conf")
+            {
+                let cursor_source = "source = ~/.config/hypr/debian-update-cursor.conf";
+                if !conf.content.contains(cursor_source) {
+                    conf.content = conf.content.replacen(
+                        "source = ~/.config/hypr/monitors.conf\n",
+                        &format!("source = ~/.config/hypr/monitors.conf\n{cursor_source}\n"),
+                        1,
+                    );
+                }
+                let cursor_exec = format!(
+                    "exec-once = sh -c 'command -v hyprctl >/dev/null 2>&1 && hyprctl setcursor {NORSE_CURSOR_THEME_ID} 24 || true'"
+                );
+                if !conf.content.contains("hyprctl setcursor") {
+                    conf.content = conf.content.replacen(
+                        "exec-once = debian-update-tray\n",
+                        &format!("{cursor_exec}\nexec-once = debian-update-tray\n"),
+                        1,
+                    );
+                }
+            }
+        }
+    }
     let noctalia_toml = curated::render_noctalia_config(&NoctaliaConfigOptions {
+        logo_path: curated::noctalia_logo_path_for_distro(distro, &SysRoot::real()),
+        prefer_kde_terminal: matches!(distro, DistroKind::Kubuntu),
         discovered_desktop_ids: discovered_desktop_ids.to_vec(),
         ..NoctaliaConfigOptions::default()
     });
@@ -1432,7 +1743,7 @@ pub fn render_hyprland_user_configs(
     });
     files.push(RenderedConfigFile {
         rel_path: "fastfetch/config.jsonc".to_owned(),
-        content: curated::render_fastfetch_config(),
+        content: curated::render_fastfetch_config_for_distro(distro),
         managed: true,
     });
     Ok(files)
@@ -1533,6 +1844,18 @@ pub fn build_noctalia_deb_cmd(
     output_dir: &Path,
     source_sha256: Option<&str>,
 ) -> Result<Cmd, String> {
+    build_noctalia_deb_cmd_for_suite(script, version, output_dir, source_sha256, None)
+}
+
+/// Builds the unprivileged `/usr/bin/bash build-noctalia-deb.sh` command for Noctalia v5,
+/// optionally pinning `--suite <suite>` (`sid`, `testing`, `forky`, `trixie`, `resolute`, or `stonking`).
+pub fn build_noctalia_deb_cmd_for_suite(
+    script: &Path,
+    version: &str,
+    output_dir: &Path,
+    source_sha256: Option<&str>,
+    suite: Option<&str>,
+) -> Result<Cmd, String> {
     let clean_ver = validate_noctalia_v5_version_arg(version)?;
     let script_str = script
         .to_str()
@@ -1550,6 +1873,17 @@ pub fn build_noctalia_deb_cmd(
         "--output-dir".to_owned(),
         out_str.to_owned(),
     ];
+    if let Some(raw_suite) = suite {
+        let s = raw_suite.trim();
+        if !matches!(
+            s,
+            "sid" | "testing" | "forky" | "trixie" | "resolute" | "stonking"
+        ) {
+            return Err(format!("Unsupported Noctalia chroot suite {raw_suite:?}."));
+        }
+        args.push("--suite".to_owned());
+        args.push(s.to_owned());
+    }
     if let Some(sha) = source_sha256 {
         let hex = sha.trim().to_ascii_lowercase();
         if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -1564,6 +1898,84 @@ pub fn build_noctalia_deb_cmd(
     Ok(Cmd::parsed(BASH_BIN)
         .args(args)
         .timeout(NOCTALIA_BUILD_TIMEOUT))
+}
+
+/// Discovers `build-noble-hyprland-noctalia-opt.sh` using trusted root-owned path in release
+/// builds and repository fallbacks in debug builds.
+pub fn find_noble_opt_builder_script() -> Option<PathBuf> {
+    let installed = PathBuf::from(INSTALLED_NOBLE_OPT_BUILDER);
+    if is_trusted_root_owned_script(&installed) {
+        return Some(installed);
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(cwd) = std::env::current_dir() {
+            let cand = cwd.join("packaging/2.0/scripts/build-noble-hyprland-noctalia-opt.sh");
+            if is_regular_file_not_symlink(&cand) {
+                return Some(cand);
+            }
+        }
+        let manifest_fallback = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/2.0/scripts/build-noble-hyprland-noctalia-opt.sh");
+        if is_regular_file_not_symlink(&manifest_fallback) {
+            return Some(manifest_fallback);
+        }
+    }
+
+    None
+}
+
+fn parse_noble_opt_build_output(
+    stdout: &str,
+    output_dir: &Path,
+) -> Result<(PathBuf, String), String> {
+    let mut reported_deb: Option<PathBuf> = None;
+    let mut reported_sha: Option<String> = None;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("DEBIAN_UPDATE_NOBLE_HYPRLAND_DEB=") {
+            if !val.trim().is_empty() {
+                reported_deb = Some(PathBuf::from(val.trim()));
+            }
+        } else if let Some(val) = trimmed.strip_prefix("DEBIAN_UPDATE_NOBLE_HYPRLAND_SHA256=") {
+            let hex = val.trim().to_ascii_lowercase();
+            if hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                reported_sha = Some(hex);
+            }
+        }
+    }
+
+    let deb_path = reported_deb.or_else(|| {
+        fs::read_dir(output_dir).ok().and_then(|rd| {
+            rd.flatten().map(|e| e.path()).find(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with("norse-hyprland-noctalia_") && n.ends_with(".deb")
+                })
+            })
+        })
+    });
+    let Some(deb_path) = deb_path else {
+        return Err("Noble isolated Hyprland + Noctalia .deb was not produced.".to_owned());
+    };
+    if !deb_path.is_absolute() || !is_regular_file_not_symlink(&deb_path) {
+        return Err(format!(
+            "Built Noble .deb is missing or invalid: {}",
+            deb_path.display()
+        ));
+    }
+    let (actual_sha, _) =
+        debian_update_core::debbuild::sha256_file(&deb_path, NOCTALIA_MAX_DEB_BYTES)
+            .map_err(|e| format!("Failed to hash built Noble .deb: {e}"))?;
+    if let Some(expected) = reported_sha
+        && expected != actual_sha
+    {
+        return Err(format!(
+            "Noble .deb SHA-256 mismatch (builder reported {expected}, disk has {actual_sha})."
+        ));
+    }
+    Ok((deb_path, actual_sha))
 }
 
 /// Parses the output of `build-noctalia-deb.sh` and independently verifies the built `.deb` file
@@ -1591,9 +2003,8 @@ pub fn parse_noctalia_build_output(
         }
     }
 
-    let deb_path = reported_deb.unwrap_or_else(|| {
-        output_dir.join(format!("noctalia_{clean_ver}-1~norse1_amd64.deb"))
-    });
+    let deb_path = reported_deb
+        .unwrap_or_else(|| output_dir.join(format!("noctalia_{clean_ver}-1~norse1_amd64.deb")));
     if !deb_path.is_absolute() {
         return Err(format!(
             "Noctalia builder returned a non-absolute .deb path: {}",
@@ -1625,11 +2036,611 @@ pub fn parse_noctalia_build_output(
     })
 }
 
-/// Runs the complete 1-flow Hyprland + Noctalia v5 installation sequence:
-/// 1. Verifies the helper gate before doing expensive unprivileged chroot builds.
-/// 2. Installs any missing Rank 1 Debian Hyprland session packages via `HelperRequest::Install`.
-/// 3. Builds the local Noctalia v5 `.deb` unprivileged in `staging_dir` via `build-noctalia-deb.sh`.
-/// 4. Installs the SHA-256 verified Noctalia `.deb` via `HelperRequest::InstallLocalDeb`.
+const PKG_NOCTALIA_INRELEASE_MAX_BYTES: u64 = 512 * 1024;
+const PKG_NOCTALIA_PACKAGES_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const PKG_NOCTALIA_META_TIMEOUT: Duration = Duration::from_secs(20);
+const PKG_NOCTALIA_DEB_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Parses a Ninja build progress prefix `[done/total]` (e.g. `[42/185] Compiling ...`) at the
+/// start of a trimmed output line.
+pub fn parse_ninja_compile_progress(line: &str) -> Option<(usize, usize)> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let inner = &rest[..end];
+    let (done_str, total_str) = inner.split_once('/')?;
+    let done_s = done_str.trim();
+    let total_s = total_str.trim();
+    if done_s.is_empty() || total_s.is_empty() {
+        return None;
+    }
+    let done: usize = done_s.parse().ok()?;
+    let total: usize = total_s.parse().ok()?;
+    if total == 0 || done > total {
+        return None;
+    }
+    Some((done, total))
+}
+
+fn validate_pkg_noctalia_suite(suite: &str) -> Result<&str, String> {
+    let trimmed = suite.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 32
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(format!("Invalid pkg.noctalia.dev suite {suite:?}."));
+    }
+    Ok(trimmed)
+}
+
+fn validate_pkg_noctalia_deb_filename(filename: &str) -> Result<&str, String> {
+    let trimmed = filename.trim().trim_start_matches("./");
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || !trimmed.ends_with(".deb")
+    {
+        return Err(format!(
+            "Unsafe pkg.noctalia.dev package Filename {filename:?}."
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    let s = raw.trim();
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
+}
+
+fn query_deb_control_field(
+    runner: &dyn CommandRunner,
+    deb_path: &Path,
+    field: &str,
+) -> Option<String> {
+    let deb_str = deb_path.to_str()?;
+    let cmd = Cmd::parsed(DPKG_DEB_BIN)
+        .args(["-f", "--", deb_str, field])
+        .timeout(DPKG_QUERY_TIMEOUT);
+    let out = runner.run(&cmd).ok()?;
+    if !out.success() || out.timed_out {
+        return None;
+    }
+    let val = out.stdout_text();
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn sanitize_single_line_control_value(raw: &str) -> Result<String, String> {
+    let cleaned = raw
+        .replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("Control metadata contains disallowed control characters.".to_owned());
+    }
+    Ok(cleaned)
+}
+
+/// Fast path: downloads, SHA-256 verifies, unpacks, and merges the official `pkg.noctalia.dev/deb`
+/// binary bundle (`noctalia`, `noctalia-data`, `fonts-noctalia-tabler`) into a single local
+/// `noctalia_<ver>-1~norse1_amd64.deb` in ~2–3 seconds. Returns `Err` on any error or when
+/// `pkg.noctalia.dev` has not yet published `requested_version`, allowing transparent fallback to
+/// the sandboxed `mmdebstrap` builder.
+fn try_stage_noctalia_binary_deb_from_pkg_repo(
+    runner: &dyn CommandRunner,
+    suite: &str,
+    requested_version: &str,
+    staging_dir: &Path,
+    tx: Option<&Sender<ActionEvent>>,
+    modal_title: &str,
+    on_progress: &mut dyn FnMut(String),
+) -> Result<BuiltNoctaliaDeb, String> {
+    let clean_suite = validate_pkg_noctalia_suite(suite)?;
+    let clean_ver = validate_noctalia_v5_version_arg(requested_version)?;
+
+    let emit_modal = |pct: u8, ceil: u8, step: &str| {
+        if let Some(sender) = tx {
+            let _ = sender.send(ActionEvent::ModalProgress {
+                title: modal_title.to_owned(),
+                step: step.to_owned(),
+                percent: pct,
+                soft_ceiling: ceil,
+            });
+        }
+    };
+
+    let work_dir = staging_dir.join("pkg-noctalia-repo");
+    let _ = fs::remove_dir_all(&work_dir);
+    ensure_private_dir_no_symlink(&work_dir, true)?;
+
+    let res = (|| -> Result<BuiltNoctaliaDeb, String> {
+        let msg = format!(
+            "Checking pkg.noctalia.dev ({clean_suite}) for Noctalia v{clean_ver} binary package..."
+        );
+        on_progress(msg.clone());
+        emit_modal(12, 22, &msg);
+
+        let inrelease_url = format!(
+            "{}/{}/InRelease",
+            noctalia_sync::PKG_NOCTALIA_BASE_URL,
+            clean_suite
+        );
+        let inrelease_path = work_dir.join("InRelease");
+        let inrelease_cmd = cachyos_mirror::curl_fetch_to_file_cmd(
+            &inrelease_url,
+            &inrelease_path,
+            PKG_NOCTALIA_INRELEASE_MAX_BYTES,
+            PKG_NOCTALIA_META_TIMEOUT,
+        )?;
+        let inrelease_out = runner
+            .run(&inrelease_cmd)
+            .map_err(|e| format!("Could not fetch pkg.noctalia.dev InRelease: {e}"))?;
+        if inrelease_out.timed_out || !inrelease_out.success() {
+            return Err(format!(
+                "Could not download InRelease from pkg.noctalia.dev ({}): {}",
+                clean_suite,
+                inrelease_out.stderr_text().trim()
+            ));
+        }
+        let inrelease_bytes = fs::read(&inrelease_path)
+            .map_err(|e| format!("Could not read downloaded InRelease: {e}"))?;
+        if inrelease_bytes.len() as u64 > PKG_NOCTALIA_INRELEASE_MAX_BYTES {
+            return Err("Downloaded InRelease exceeds maximum allowed size.".to_owned());
+        }
+        let inrelease_text = String::from_utf8(inrelease_bytes)
+            .map_err(|_| "Downloaded InRelease is not valid UTF-8.".to_owned())?;
+        let expected_packages_sha = noctalia_sync::parse_inrelease_packages_sha256(&inrelease_text)
+            .ok_or_else(|| {
+                format!("No Packages SHA-256 entry found in pkg.noctalia.dev/{clean_suite} InRelease.")
+            })?;
+
+        let packages_url = format!(
+            "{}/{}/Packages",
+            noctalia_sync::PKG_NOCTALIA_BASE_URL,
+            clean_suite
+        );
+        let packages_path = work_dir.join("Packages");
+        let packages_cmd = cachyos_mirror::curl_fetch_to_file_cmd(
+            &packages_url,
+            &packages_path,
+            PKG_NOCTALIA_PACKAGES_MAX_BYTES,
+            PKG_NOCTALIA_META_TIMEOUT,
+        )?;
+        let packages_out = runner
+            .run(&packages_cmd)
+            .map_err(|e| format!("Could not fetch pkg.noctalia.dev Packages: {e}"))?;
+        if packages_out.timed_out || !packages_out.success() {
+            return Err(format!(
+                "Could not download Packages from pkg.noctalia.dev ({}): {}",
+                clean_suite,
+                packages_out.stderr_text().trim()
+            ));
+        }
+        let packages_bytes = fs::read(&packages_path)
+            .map_err(|e| format!("Could not read downloaded Packages: {e}"))?;
+        if packages_bytes.len() as u64 > PKG_NOCTALIA_PACKAGES_MAX_BYTES {
+            return Err("Downloaded Packages index exceeds maximum allowed size.".to_owned());
+        }
+        let actual_packages_sha = debbuild::sha256_bytes(&packages_bytes);
+        if !actual_packages_sha.eq_ignore_ascii_case(&expected_packages_sha) {
+            return Err(format!(
+                "Packages SHA-256 mismatch against InRelease (expected {expected_packages_sha}, got {actual_packages_sha})."
+            ));
+        }
+        let packages_text = String::from_utf8(packages_bytes)
+            .map_err(|_| "Downloaded Packages index is not valid UTF-8.".to_owned())?;
+
+        let entries =
+            noctalia_sync::parse_noctalia_packages_bundle(&packages_text, "amd64", &clean_ver)
+                .ok_or_else(|| {
+                    format!(
+                        "Noctalia v{clean_ver} amd64 binary bundle is not yet available in pkg.noctalia.dev/{clean_suite}."
+                    )
+                })?;
+        if entries.is_empty() {
+            return Err("Parsed pkg.noctalia.dev bundle is empty.".to_owned());
+        }
+        let main_entry = entries
+            .iter()
+            .find(|e| e.package == "noctalia")
+            .ok_or_else(|| "pkg.noctalia.dev bundle missing 'noctalia' package.".to_owned())?;
+        for req_pkg in ["noctalia", "noctalia-data", "fonts-noctalia-tabler"] {
+            if !entries.iter().any(|e| e.package == req_pkg) {
+                return Err(format!(
+                    "pkg.noctalia.dev bundle missing required package '{req_pkg}'."
+                ));
+            }
+        }
+
+        let raw_ver = main_entry.version.trim();
+        let upstream_ver = raw_ver.split(['-', '~']).next().unwrap_or(&clean_ver);
+        let validated_upstream_ver = validate_noctalia_v5_version_arg(upstream_ver)?;
+
+        let unpack_root = work_dir.join("root");
+        ensure_private_dir_no_symlink(&unpack_root, true)?;
+
+        let dl_msg = format!(
+            "Downloading verified Noctalia v{validated_upstream_ver} binary bundle ({clean_suite})..."
+        );
+        on_progress(dl_msg.clone());
+        emit_modal(24, 66, &dl_msg);
+
+        let dl_start = Instant::now();
+        let mut downloaded_bytes = 0u64;
+        let mut downloaded_debs: Vec<(String, PathBuf)> = Vec::with_capacity(entries.len());
+
+        for (idx, entry) in entries.iter().enumerate() {
+            let rel_filename = validate_pkg_noctalia_deb_filename(&entry.filename)?;
+            if !is_valid_sha256_hex(&entry.sha256) {
+                return Err(format!(
+                    "Invalid SHA-256 metadata for {} in Packages.",
+                    entry.package
+                ));
+            }
+            if entry.size == 0 || entry.size > NOCTALIA_MAX_DEB_BYTES {
+                return Err(format!(
+                    "Invalid size ({}) for {} in Packages.",
+                    entry.size, entry.package
+                ));
+            }
+
+            let pkg_safe: String = entry
+                .package
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .collect();
+            if pkg_safe.is_empty() {
+                return Err(format!("Invalid package name {:?}.", entry.package));
+            }
+
+            let deb_url = format!(
+                "{}/{}/{}",
+                noctalia_sync::PKG_NOCTALIA_BASE_URL,
+                clean_suite,
+                rel_filename
+            );
+            let local_deb = work_dir.join(format!("{pkg_safe}-{idx}.deb"));
+            let dl_cmd = cachyos_mirror::curl_fetch_to_file_cmd(
+                &deb_url,
+                &local_deb,
+                NOCTALIA_MAX_DEB_BYTES,
+                PKG_NOCTALIA_DEB_TIMEOUT,
+            )?;
+            let dl_out = runner
+                .run(&dl_cmd)
+                .map_err(|e| format!("Could not download {}: {e}", entry.package))?;
+            if dl_out.timed_out || !dl_out.success() {
+                return Err(format!(
+                    "Failed to download {} from pkg.noctalia.dev: {}",
+                    entry.package,
+                    dl_out.stderr_text().trim()
+                ));
+            }
+
+            let (actual_sha, actual_size) = debbuild::sha256_file(&local_deb, NOCTALIA_MAX_DEB_BYTES)
+                .map_err(|e| format!("Failed to verify {} SHA-256: {e}", entry.package))?;
+            if !actual_sha.eq_ignore_ascii_case(&entry.sha256) {
+                return Err(format!(
+                    "SHA-256 mismatch for {} (expected {}, got {actual_sha}).",
+                    entry.package, entry.sha256
+                ));
+            }
+            if actual_size != entry.size {
+                return Err(format!(
+                    "Size mismatch for {} (expected {}, got {actual_size}).",
+                    entry.package, entry.size
+                ));
+            }
+
+            downloaded_bytes = downloaded_bytes.saturating_add(actual_size);
+            let is_last = idx + 1 == entries.len();
+            if let Some(sender) = tx {
+                let elapsed_secs = dl_start.elapsed().as_secs_f64().max(0.05);
+                let bps = ((downloaded_bytes as f64) / elapsed_secs) as u64;
+                let _ = sender.send(ActionEvent::HelperProgress(Event::DownloadSpeed {
+                    bytes_per_sec: bps.max(1),
+                    final_rate: is_last,
+                }));
+            }
+            let pct = 24 + (((idx + 1) * 42) / entries.len().max(1)) as u8;
+            emit_modal(
+                pct,
+                (pct + 8).min(72),
+                &format!("Verified {} ({}/{}).", entry.package, idx + 1, entries.len()),
+            );
+            downloaded_debs.push((entry.package.clone(), local_deb));
+        }
+
+        emit_modal(
+            68,
+            84,
+            &format!("Merging & repackaging Noctalia v{validated_upstream_ver} .deb..."),
+        );
+
+        let root_str = unpack_root
+            .to_str()
+            .ok_or_else(|| "Non-UTF-8 unpack root path.".to_owned())?;
+        let mut main_deb_path: Option<PathBuf> = None;
+        for (pkg_name, deb_file) in &downloaded_debs {
+            if pkg_name == "noctalia" {
+                main_deb_path = Some(deb_file.clone());
+            }
+            let deb_str = deb_file
+                .to_str()
+                .ok_or_else(|| "Non-UTF-8 downloaded .deb path.".to_owned())?;
+            let extract_cmd = Cmd::parsed(DPKG_DEB_BIN)
+                .args(["-x", "--", deb_str, root_str])
+                .timeout(Duration::from_secs(60));
+            let ex_out = runner
+                .run(&extract_cmd)
+                .map_err(|e| format!("Could not unpack {pkg_name}: {e}"))?;
+            if ex_out.timed_out || !ex_out.success() {
+                return Err(format!(
+                    "dpkg-deb -x failed for {pkg_name}: {}",
+                    ex_out.stderr_text().trim()
+                ));
+            }
+        }
+
+        let main_deb =
+            main_deb_path.ok_or_else(|| "Missing main 'noctalia' .deb path.".to_owned())?;
+        let raw_depends = main_entry
+            .depends
+            .clone()
+            .or_else(|| query_deb_control_field(runner, &main_deb, "Depends"))
+            .unwrap_or_default();
+        let rewritten_depends =
+            sanitize_single_line_control_value(&noctalia_sync::rewrite_merged_noctalia_depends(&raw_depends))?;
+        let raw_recommends = main_entry
+            .recommends
+            .clone()
+            .or_else(|| query_deb_control_field(runner, &main_deb, "Recommends"));
+        let recommends = match raw_recommends {
+            Some(r) => {
+                let s = sanitize_single_line_control_value(&r)?;
+                (!s.is_empty()).then_some(s)
+            }
+            None => None,
+        };
+
+        let debian_dir = unpack_root.join("DEBIAN");
+        ensure_private_dir_no_symlink(&debian_dir, false)?;
+        fs::set_permissions(&debian_dir, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("Cannot chmod DEBIAN dir: {e}"))?;
+
+        let mut control = format!(
+            "Package: noctalia\n\
+             Version: {validated_upstream_ver}-1~norse1\n\
+             Section: x11\n\
+             Priority: optional\n\
+             Architecture: amd64\n\
+             Maintainer: debian-update local builder <root@localhost>\n\
+             Provides: notification-daemon\n"
+        );
+        if !rewritten_depends.is_empty() {
+            control.push_str(&format!("Depends: {rewritten_depends}\n"));
+        }
+        if let Some(rec) = recommends {
+            control.push_str(&format!("Recommends: {rec}\n"));
+        }
+        control.push_str(
+            "Homepage: https://github.com/noctalia-dev/noctalia\n\
+             Description: Wayland desktop shell for Hyprland (Noctalia v5)\n \
+              Native C++23 and Luau desktop shell for Hyprland and Wayland compositors,\n \
+              repackaged from verified pkg.noctalia.dev binary packages.\n",
+        );
+
+        let control_path = debian_dir.join("control");
+        fs::write(&control_path, control.as_bytes())
+            .map_err(|e| format!("Cannot write DEBIAN/control: {e}"))?;
+        fs::set_permissions(&control_path, fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("Cannot chmod DEBIAN/control: {e}"))?;
+
+        let out_deb = staging_dir.join(format!("noctalia_{validated_upstream_ver}-1~norse1_amd64.deb"));
+        let out_str = out_deb
+            .to_str()
+            .ok_or_else(|| "Non-UTF-8 output .deb path.".to_owned())?;
+        let build_cmd = Cmd::parsed(DPKG_DEB_BIN)
+            .args(["--root-owner-group", "--build", "--", root_str, out_str])
+            .timeout(Duration::from_secs(120));
+        let build_out = runner
+            .run(&build_cmd)
+            .map_err(|e| format!("Could not build merged noctalia .deb: {e}"))?;
+        if build_out.timed_out || !build_out.success() {
+            return Err(format!(
+                "dpkg-deb --build failed: {}",
+                build_out.stderr_text().trim()
+            ));
+        }
+
+        ensure_local_deb_mode_0644(&out_deb)?;
+        let (sha256, _) = debbuild::sha256_file(&out_deb, NOCTALIA_MAX_DEB_BYTES)
+            .map_err(|e| format!("Failed to hash merged noctalia .deb: {e}"))?;
+
+        Ok(BuiltNoctaliaDeb {
+            deb_path: out_deb,
+            sha256,
+            version: validated_upstream_ver,
+        })
+    })();
+
+    let _ = fs::remove_dir_all(&work_dir);
+    res
+}
+
+fn spawn_line_reader<R: Read + Send + 'static>(
+    mut pipe: R,
+    is_stderr: bool,
+    tx: Sender<(bool, String, Vec<u8>)>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut line_acc: Vec<u8> = Vec::new();
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for &b in &buf[..n] {
+                        if b == b'\n' || b == b'\r' {
+                            let line = String::from_utf8_lossy(&line_acc).into_owned();
+                            let mut raw = std::mem::take(&mut line_acc);
+                            raw.push(b);
+                            let _ = tx.send((is_stderr, line, raw));
+                        } else {
+                            line_acc.push(b);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        if !line_acc.is_empty() {
+            let line = String::from_utf8_lossy(&line_acc).into_owned();
+            let _ = tx.send((is_stderr, line, line_acc));
+        }
+    })
+}
+
+fn run_noctalia_builder_deb(
+    runner: &dyn CommandRunner,
+    build_cmd: &Cmd,
+    stream_live: bool,
+    mut on_line: impl FnMut(&str),
+) -> std::io::Result<debian_update_core::runner::Output> {
+    if !stream_live {
+        let out = runner.run(build_cmd)?;
+        for line in out.stdout_text().lines() {
+            on_line(line);
+        }
+        for line in out.stderr_text().lines() {
+            on_line(line);
+        }
+        return Ok(out);
+    }
+
+    let mut command = Command::new(&build_cmd.program);
+    command.args(&build_cmd.args);
+    for (k, v) in &build_cmd.env {
+        command.env(k, v);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command.spawn()?;
+    let (line_tx, line_rx) = mpsc::channel::<(bool, String, Vec<u8>)>();
+    let out_handle = child
+        .stdout
+        .take()
+        .map(|p| spawn_line_reader(p, false, line_tx.clone()));
+    let err_handle = child
+        .stderr
+        .take()
+        .map(|p| spawn_line_reader(p, true, line_tx.clone()));
+    drop(line_tx);
+
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let started = Instant::now();
+    let mut timed_out = false;
+
+    loop {
+        if let Some(limit) = build_cmd.timeout
+            && !timed_out
+            && started.elapsed() >= limit
+        {
+            timed_out = true;
+            let _ = child.kill();
+        }
+        match line_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok((is_stderr, line, raw)) => {
+                if is_stderr {
+                    stderr_bytes.extend_from_slice(&raw);
+                } else {
+                    stdout_bytes.extend_from_slice(&raw);
+                }
+                if !line.trim().is_empty() {
+                    on_line(&line);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    if let Some(h) = out_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = err_handle {
+        let _ = h.join();
+    }
+    let status = child.wait()?;
+    Ok(debian_update_core::runner::Output {
+        code: status.code(),
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+        timed_out,
+    })
+}
+
+fn classify_noctalia_builder_line(line: &str, version: &str) -> Option<(u8, u8, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((done, total)) = parse_ninja_compile_progress(trimmed) {
+        let pct = (50usize + (done * 35) / total).min(85) as u8;
+        let ceil = (pct + 4).min(86);
+        return Some((
+            pct,
+            ceil,
+            format!("Compiling Noctalia v{version} ({done}/{total})..."),
+        ));
+    }
+    if let Some(rest) = trimmed.strip_prefix("I: ") {
+        let short = if rest.starts_with("downloading") {
+            "Chroot: downloading Debian build packages...".to_owned()
+        } else if rest.starts_with("extracting") {
+            "Chroot: extracting base build environment...".to_owned()
+        } else if rest.starts_with("installing") {
+            "Chroot: installing C++23 / Wayland build dependencies...".to_owned()
+        } else if rest.starts_with("running --customize-hook") {
+            "Chroot: preparing Noctalia build tree...".to_owned()
+        } else {
+            format!("Chroot: {rest}")
+        };
+        return Some((32, 49, short));
+    }
+    if trimmed.contains("The Meson build system") || trimmed.contains("meson setup") {
+        return Some((48, 52, format!("Configuring Meson build for Noctalia v{version}...")));
+    }
+    if trimmed.contains("Installing files") || trimmed.contains("dpkg-shlibdeps") {
+        return Some((
+            86,
+            91,
+            "Staging Noctalia & resolving Debian shlibdeps...".to_owned(),
+        ));
+    }
+    if trimmed.starts_with("dpkg-deb: building package") {
+        return Some((92, 95, format!("Packaging verified Noctalia v{version} .deb...")));
+    }
+    None
+}
+
+/// Runs the complete 1-flow Hyprland + Noctalia v5 installation sequence for the detected host
+/// distribution via [`install_hyprland_and_noctalia_for_distro_sync`].
 #[allow(clippy::too_many_arguments)]
 pub fn install_hyprland_and_noctalia_sync(
     runner: &dyn CommandRunner,
@@ -1641,22 +2652,373 @@ pub fn install_hyprland_and_noctalia_sync(
     respect_gate: bool,
     on_progress: &mut dyn FnMut(String),
 ) -> HelperRunOutcome {
+    let profile = DistroProfile::detect(&SysRoot::real());
+    install_hyprland_and_noctalia_for_distro_with_progress(
+        runner,
+        &profile,
+        hyprland_packages,
+        noctalia_version,
+        need_noctalia_build,
+        builder_script,
+        staging_dir,
+        respect_gate,
+        None,
+        false,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_hyprland_and_noctalia_with_progress(
+    runner: &dyn CommandRunner,
+    hyprland_packages: &[String],
+    noctalia_version: &str,
+    need_noctalia_build: bool,
+    builder_script: Option<&Path>,
+    staging_dir: &Path,
+    respect_gate: bool,
+    tx: Option<&Sender<ActionEvent>>,
+    stream_live: bool,
+    on_progress: &mut dyn FnMut(String),
+) -> HelperRunOutcome {
+    let profile = DistroProfile::detect(&SysRoot::real());
+    install_hyprland_and_noctalia_for_distro_with_progress(
+        runner,
+        &profile,
+        hyprland_packages,
+        noctalia_version,
+        need_noctalia_build,
+        builder_script,
+        staging_dir,
+        respect_gate,
+        tx,
+        stream_live,
+        on_progress,
+    )
+}
+
+fn check_trixie_backports_hyprland_candidate(runner: &dyn CommandRunner) -> Result<(), String> {
+    let cmd = Cmd::parsed(APT_CACHE_BIN)
+        .args(["policy", "hyprland"])
+        .timeout(Duration::from_secs(10));
+    let Ok(out) = runner.run(&cmd) else {
+        return Ok(());
+    };
+    if !out.success() || out.timed_out {
+        return Ok(());
+    }
+    let text = out.stdout_text();
+    let Some(candidate) = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Candidate:"))
+        .map(str::trim)
+    else {
+        return Ok(());
+    };
+    if candidate == "(none)" {
+        return Err(
+            "Debian 13 (Trixie) requires trixie-backports for Hyprland >= 0.55. Enable trixie-backports in Software Sources and refresh APT (apt-get install -t trixie-backports hyprland)."
+                .to_owned(),
+        );
+    }
+    if debver::compare(candidate, "0.55.0") == Some(std::cmp::Ordering::Less) {
+        return Err(format!(
+            "APT candidate for hyprland is {candidate} (< 0.55.0). Target trixie-backports explicitly (`sudo apt-get install -t trixie-backports hyprland xdg-desktop-portal-hyprland hyprlock hypridle hyprpaper hyprpolkitagent`)."
+        ));
+    }
+    Ok(())
+}
+
+fn command_on_path(bin: &str) -> bool {
+    let search_dirs = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default();
+    for dir in search_dirs.into_iter().chain(
+        ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+            .into_iter()
+            .map(PathBuf::from),
+    ) {
+        if dir.join(bin).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn missing_noctalia_build_packages(has_cmd: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    [
+        ("mmdebstrap", "mmdebstrap"),
+        ("newuidmap", "uidmap"),
+        ("curl", "curl"),
+    ]
+    .into_iter()
+    .filter_map(|(bin, pkg)| (!has_cmd(bin)).then_some(pkg))
+    .collect()
+}
+
+/// Distro-aware 1-flow Hyprland + Noctalia v5 installation sequence:
+/// 1. Evaluates `plan_hyprland_noctalia_recipe` (blocking unsupported/COSMIC/Bookworm/Jammy bases).
+/// 2. On Ubuntu 24.04 (`IsolatedOptBundle`), installs `HYPRLAND_NOBLE_HOST_PLUMBING_PACKAGES`
+///    and invokes `build-noble-hyprland-noctalia-opt.sh` if available (or returns clear guidance).
+/// 3. On Debian 13 (`trixie-backports`), verifies `trixie-backports` Hyprland >= 0.55 availability.
+/// 4. Builds Noctalia v5 inside a host-matched `mmdebstrap` chroot (`mmdebstrap_suite_for_distro`)
+///    and installs via `HelperRequest::InstallLocalDeb`.
+#[allow(clippy::too_many_arguments)]
+pub fn install_hyprland_and_noctalia_for_distro_sync(
+    runner: &dyn CommandRunner,
+    profile: &DistroProfile,
+    hyprland_packages: &[String],
+    noctalia_version: &str,
+    need_noctalia_build: bool,
+    builder_script: Option<&Path>,
+    staging_dir: &Path,
+    respect_gate: bool,
+    on_progress: &mut dyn FnMut(String),
+) -> HelperRunOutcome {
+    install_hyprland_and_noctalia_for_distro_with_progress(
+        runner,
+        profile,
+        hyprland_packages,
+        noctalia_version,
+        need_noctalia_build,
+        builder_script,
+        staging_dir,
+        respect_gate,
+        None,
+        false,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_hyprland_and_noctalia_for_distro_with_progress(
+    runner: &dyn CommandRunner,
+    profile: &DistroProfile,
+    hyprland_packages: &[String],
+    noctalia_version: &str,
+    need_noctalia_build: bool,
+    builder_script: Option<&Path>,
+    staging_dir: &Path,
+    respect_gate: bool,
+    tx: Option<&Sender<ActionEvent>>,
+    stream_live: bool,
+    on_progress: &mut dyn FnMut(String),
+) -> HelperRunOutcome {
+    let modal_title = format!("Installing Noctalia v{noctalia_version}");
+    let emit_modal = |pct: u8, ceil: u8, step: &str| {
+        if let Some(sender) = tx {
+            let _ = sender.send(ActionEvent::ModalProgress {
+                title: modal_title.clone(),
+                step: step.to_owned(),
+                percent: pct,
+                soft_ceiling: ceil,
+            });
+        }
+    };
     let clean_ver = match validate_noctalia_v5_version_arg(noctalia_version) {
         Ok(v) => v,
         Err(err) => {
-            return HelperRunOutcome {
-                verb: HelperVerb::InstallLocalDeb,
-                exit: HelperExitKind::Failed {
-                    code: None,
-                    message: err.clone(),
-                },
-                events: Vec::new(),
-                stderr: err,
-            };
+            return failed_helper_outcome(HelperVerb::InstallLocalDeb, err, Vec::new());
         }
     };
 
-    if hyprland_packages.is_empty() && !need_noctalia_build {
+    let recipe = curated::plan_hyprland_noctalia_recipe(profile, &BTreeSet::new());
+    if recipe.tier == HyprlandRecipeTier::Blocked
+        && (profile.track.is_franken_mixed()
+            || profile.base != DebianBase::Unknown
+            || profile.kind != DistroKind::UnknownDebianLike)
+    {
+        let reason = match &recipe.verdict {
+            debian_update_core::shield::ShieldVerdict::HardBlock { reason, .. } => reason.clone(),
+            _ => format!(
+                "Hyprland + Noctalia v5 is blocked on {} ({}).",
+                profile.kind.display_name(),
+                profile.base.slug()
+            ),
+        };
+        return failed_helper_outcome(HelperVerb::Install, reason, Vec::new());
+    }
+
+    let effective_need_noctalia_build = if need_noctalia_build {
+        true
+    } else {
+        match debian_update_core::dpkg::installed(runner) {
+            Ok(pkgs) => !pkgs
+                .iter()
+                .any(|p| p.name == "noctalia" && p.is_installed()),
+            Err(_) => false,
+        }
+    };
+
+    if recipe.tier == HyprlandRecipeTier::IsolatedOptBundle {
+        if hyprland_packages.is_empty() && !effective_need_noctalia_build {
+            return HelperRunOutcome {
+                verb: HelperVerb::Install,
+                exit: HelperExitKind::Succeeded,
+                events: Vec::new(),
+                stderr: String::new(),
+            };
+        }
+        if respect_gate {
+            let root = live_gate_root();
+            for verb in [HelperVerb::Install, HelperVerb::InstallLocalDeb] {
+                if !is_helper_verb_open(verb, &root) {
+                    let msg = format!(
+                        "Ubuntu 24.04 isolated Hyprland + Noctalia v{clean_ver} bundle is ready, but privileged execution is currently in read-only mode ({}).",
+                        gate_closed_message(verb)
+                    );
+                    return HelperRunOutcome {
+                        verb,
+                        exit: HelperExitKind::GateClosed(msg.clone()),
+                        events: Vec::new(),
+                        stderr: msg,
+                    };
+                }
+            }
+        }
+
+        let mut all_events = Vec::new();
+        let plumbing: Vec<String> = HYPRLAND_NOBLE_HOST_PLUMBING_PACKAGES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        on_progress(format!(
+            "Installing {} Ubuntu 24.04 (Noble) universe plumbing package(s) via APT...",
+            plumbing.len()
+        ));
+        let apt_req = HelperRequest::Install {
+            packages: plumbing,
+            allow_mixed_archives: false,
+        };
+        let apt_outcome = run_helper_sync(runner, &apt_req, respect_gate);
+        all_events.extend(apt_outcome.events.iter().cloned());
+        if apt_outcome.exit != HelperExitKind::Succeeded {
+            return apt_outcome;
+        }
+
+        if effective_need_noctalia_build {
+            let noble_script = find_noble_opt_builder_script().or_else(|| {
+                builder_script
+                    .and_then(|p| p.parent())
+                    .map(|d| d.join("build-noble-hyprland-noctalia-opt.sh"))
+                    .filter(|p| {
+                        if cfg!(debug_assertions) {
+                            is_regular_file_not_symlink(p)
+                        } else {
+                            is_trusted_root_owned_script(p)
+                        }
+                    })
+            });
+            let Some(script_path) = noble_script else {
+                let msg = format!(
+                    "Ubuntu 24.04 (Noble) requires the isolated /opt/norse-apps/hyprland-noctalia/ bundle builder ({INSTALLED_NOBLE_OPT_BUILDER} + rootless Podman) because pkg.noctalia.dev has no noble suite and noble lacks WirePlumber 0.5 / sdbus-c++ 2. Install podman and the Noble opt-bundle script, or upgrade to Ubuntu 26.04 LTS (Resolute)."
+                );
+                return failed_helper_outcome(HelperVerb::InstallLocalDeb, msg, all_events);
+            };
+
+            let Some(script_str) = script_path
+                .to_str()
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            else {
+                return failed_helper_outcome(
+                    HelperVerb::InstallLocalDeb,
+                    "Invalid Noble opt-bundle builder script path.".to_owned(),
+                    all_events,
+                );
+            };
+            let Some(out_str) = staging_dir
+                .to_str()
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            else {
+                return failed_helper_outcome(
+                    HelperVerb::InstallLocalDeb,
+                    "Invalid staging directory for Noble opt-bundle.".to_owned(),
+                    all_events,
+                );
+            };
+            on_progress(format!(
+                "Building isolated /opt/norse-apps/hyprland-noctalia (Noctalia v{clean_ver}) for Ubuntu 24.04 via Podman..."
+            ));
+            let build_cmd = Cmd::parsed(BASH_BIN)
+                .args([
+                    script_str,
+                    "--noctalia-version",
+                    &clean_ver,
+                    "--output-dir",
+                    out_str,
+                ])
+                .timeout(NOCTALIA_BUILD_TIMEOUT);
+            let build_out = match runner.run(&build_cmd) {
+                Ok(o) => o,
+                Err(err) => {
+                    return failed_helper_outcome(
+                        HelperVerb::InstallLocalDeb,
+                        format!("Could not start Noble opt-bundle builder: {err}"),
+                        all_events,
+                    );
+                }
+            };
+            if build_out.timed_out || !build_out.success() {
+                let detail = build_out.stderr_text();
+                let msg = if detail.trim().is_empty() {
+                    format!(
+                        "Noble opt-bundle build failed (exit {:?}, timed_out={}).",
+                        build_out.code, build_out.timed_out
+                    )
+                } else {
+                    format!("Noble opt-bundle build failed: {}", detail.trim())
+                };
+                return failed_helper_outcome(HelperVerb::InstallLocalDeb, msg, all_events);
+            }
+            let (deb_path, sha256) =
+                match parse_noble_opt_build_output(&build_out.stdout_text(), staging_dir) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        return failed_helper_outcome(HelperVerb::InstallLocalDeb, err, all_events);
+                    }
+                };
+            on_progress(format!(
+                "Installing verified isolated bundle {}...",
+                deb_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("norse-hyprland-noctalia.deb")
+            ));
+            let deb_req = HelperRequest::InstallLocalDeb {
+                deb_path,
+                sha256,
+                allow_mixed_archives: false,
+            };
+            let mut deb_outcome = run_helper_sync(runner, &deb_req, respect_gate);
+            all_events.extend(deb_outcome.events);
+            deb_outcome.events = all_events;
+            return deb_outcome;
+        }
+
+        return HelperRunOutcome {
+            verb: HelperVerb::Install,
+            exit: HelperExitKind::Succeeded,
+            events: all_events,
+            stderr: String::new(),
+        };
+    }
+
+    // Stage 1 package set: missing Hyprland session packages (filtering omitted packages such as
+    // Debian-only `desktop-base` on Ubuntu/Mint or `uwsm` on non-systemd hosts). Build
+    // prerequisites (`mmdebstrap`, `uidmap`, `curl`) are only needed if the fast
+    // `pkg.noctalia.dev/deb` path is unavailable and we fall back to `mmdebstrap`.
+    let filtered_hyprland: Vec<String> = hyprland_packages
+        .iter()
+        .filter(|pkg| !recipe.omitted_packages.contains(&pkg.as_str()))
+        .cloned()
+        .collect();
+    let pkg_repo_suite = if effective_need_noctalia_build {
+        noctalia_sync::pkg_noctalia_suite_for_base(profile.base)
+    } else {
+        None
+    };
+
+    if filtered_hyprland.is_empty() && !effective_need_noctalia_build {
         return HelperRunOutcome {
             verb: HelperVerb::Install,
             exit: HelperExitKind::Succeeded,
@@ -1667,7 +3029,7 @@ pub fn install_hyprland_and_noctalia_sync(
 
     if respect_gate {
         let root = live_gate_root();
-        let required_verb = if !hyprland_packages.is_empty() {
+        let required_verb = if !filtered_hyprland.is_empty() {
             HelperVerb::Install
         } else {
             HelperVerb::InstallLocalDeb
@@ -1688,14 +3050,41 @@ pub fn install_hyprland_and_noctalia_sync(
 
     let mut all_events = Vec::new();
 
-    // Stage 1: Install missing Debian Rank 1 Hyprland session packages via APT.
-    if !hyprland_packages.is_empty() {
-        on_progress(format!(
-            "Installing {} Debian Hyprland session package(s) via APT...",
-            hyprland_packages.len()
-        ));
+    // Stage 1: Install missing Hyprland session packages via APT. If pkg.noctalia.dev is not
+    // applicable, also include any missing mmdebstrap build prerequisites in the same APT call.
+    let mut stage1_packages = filtered_hyprland;
+    let mut prereqs_checked_in_stage1 = false;
+    if effective_need_noctalia_build && pkg_repo_suite.is_none() {
+        prereqs_checked_in_stage1 = true;
+        for pkg in missing_noctalia_build_packages(command_on_path) {
+            if !recipe.omitted_packages.contains(&pkg)
+                && !stage1_packages.iter().any(|existing| existing == pkg)
+            {
+                stage1_packages.push(pkg.to_owned());
+            }
+        }
+    }
+
+    if !stage1_packages.is_empty() {
+        if recipe.apt_target_release == Some("trixie-backports")
+            && let Err(err) = check_trixie_backports_hyprland_candidate(runner)
+        {
+            return failed_helper_outcome(HelperVerb::Install, err, all_events);
+        }
+        let msg = format!(
+            "Installing {} {} Hyprland session package(s) via APT{}...",
+            stage1_packages.len(),
+            profile.kind.display_name(),
+            recipe
+                .apt_target_release
+                .map(|t| format!(" ({t})"))
+                .unwrap_or_default()
+        );
+        on_progress(msg.clone());
+        emit_modal(8, 20, &msg);
         let apt_req = HelperRequest::Install {
-            packages: hyprland_packages.to_vec(),
+            packages: stage1_packages,
+            allow_mixed_archives: false,
         };
         let apt_outcome = run_helper_sync(runner, &apt_req, respect_gate);
         all_events.extend(apt_outcome.events.iter().cloned());
@@ -1704,110 +3093,155 @@ pub fn install_hyprland_and_noctalia_sync(
         }
     }
 
-    // Stage 2 & 3: Build Noctalia v5 .deb unprivileged and install via InstallLocalDeb.
-    if need_noctalia_build {
-        let Some(script_path) = builder_script else {
-            let msg = format!(
-                "Noctalia builder script not found (expected {INSTALLED_NOCTALIA_BUILDER})."
-            );
-            return HelperRunOutcome {
-                verb: HelperVerb::InstallLocalDeb,
-                exit: HelperExitKind::Failed {
-                    code: None,
-                    message: msg.clone(),
-                },
-                events: all_events,
-                stderr: msg,
-            };
-        };
+    // Stage 2 & 3: Fast pkg.noctalia.dev binary .deb merge (~2-3s), or sandboxed mmdebstrap fallback.
+    if effective_need_noctalia_build {
+        let mut built_opt: Option<BuiltNoctaliaDeb> = None;
 
-        on_progress(format!(
-            "Building Noctalia v{clean_ver} .deb inside isolated rootless mmdebstrap chroot..."
-        ));
-        let build_cmd = match build_noctalia_deb_cmd(script_path, &clean_ver, staging_dir, None) {
-            Ok(c) => c,
-            Err(err) => {
-                return HelperRunOutcome {
-                    verb: HelperVerb::InstallLocalDeb,
-                    exit: HelperExitKind::Failed {
-                        code: None,
-                        message: err.clone(),
-                    },
-                    events: all_events,
-                    stderr: err,
-                };
+        if let Some(suite) = pkg_repo_suite {
+            match try_stage_noctalia_binary_deb_from_pkg_repo(
+                runner,
+                suite,
+                &clean_ver,
+                staging_dir,
+                tx,
+                &modal_title,
+                on_progress,
+            ) {
+                Ok(built) => {
+                    built_opt = Some(built);
+                }
+                Err(err) => {
+                    let fallback_msg = format!(
+                        "pkg.noctalia.dev ({suite}) binary package unavailable ({err}); falling back to sandboxed mmdebstrap build..."
+                    );
+                    on_progress(fallback_msg.clone());
+                    emit_modal(20, 26, &fallback_msg);
+                }
             }
-        };
+        }
 
-        let build_out = match runner.run(&build_cmd) {
-            Ok(o) => o,
-            Err(err) => {
-                let msg = format!("Could not start Noctalia builder script: {err}");
+        let built = if let Some(fast_built) = built_opt {
+            fast_built
+        } else {
+            if !prereqs_checked_in_stage1 {
+                let missing_prereqs: Vec<String> = missing_noctalia_build_packages(command_on_path)
+                    .into_iter()
+                    .filter(|pkg| !recipe.omitted_packages.contains(pkg))
+                    .map(str::to_owned)
+                    .collect();
+                if !missing_prereqs.is_empty() {
+                    let prereq_msg = format!(
+                        "Installing {} Noctalia chroot build prerequisite(s) via APT...",
+                        missing_prereqs.len()
+                    );
+                    on_progress(prereq_msg.clone());
+                    emit_modal(21, 25, &prereq_msg);
+                    let apt_req = HelperRequest::Install {
+                        packages: missing_prereqs,
+                        allow_mixed_archives: false,
+                    };
+                    let apt_outcome = run_helper_sync(runner, &apt_req, respect_gate);
+                    all_events.extend(apt_outcome.events.iter().cloned());
+                    if apt_outcome.exit != HelperExitKind::Succeeded {
+                        return apt_outcome;
+                    }
+                }
+            }
+
+            let Some(script_path) = builder_script else {
+                let msg = format!(
+                    "Noctalia builder script not found (expected {INSTALLED_NOCTALIA_BUILDER})."
+                );
+                return failed_helper_outcome(HelperVerb::InstallLocalDeb, msg, all_events);
+            };
+
+            let suite = curated::mmdebstrap_suite_for_distro(profile);
+            let build_msg = format!(
+                "Building Noctalia v{clean_ver} .deb inside isolated rootless mmdebstrap chroot{}...",
+                suite.map(|s| format!(" ({s})")).unwrap_or_default()
+            );
+            on_progress(build_msg.clone());
+            emit_modal(24, 48, &build_msg);
+            let build_cmd = match build_noctalia_deb_cmd_for_suite(
+                script_path,
+                &clean_ver,
+                staging_dir,
+                None,
+                suite,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    return failed_helper_outcome(HelperVerb::InstallLocalDeb, err, all_events);
+                }
+            };
+
+            let mut last_stream_pct = 24u8;
+            let mut last_stream_emit = Instant::now() - Duration::from_secs(1);
+            let build_out = match run_noctalia_builder_deb(runner, &build_cmd, stream_live, |line| {
+                if let Some((pct, ceil, detail)) = classify_noctalia_builder_line(line, &clean_ver) {
+                    let now = Instant::now();
+                    let is_compile_finish =
+                        parse_ninja_compile_progress(line).is_some_and(|(d, t)| d == t);
+                    if pct > last_stream_pct
+                        || is_compile_finish
+                        || now.saturating_duration_since(last_stream_emit)
+                            >= Duration::from_millis(350)
+                    {
+                        last_stream_pct = last_stream_pct.max(pct);
+                        last_stream_emit = now;
+                        emit_modal(last_stream_pct, ceil, &detail);
+                    }
+                }
+            }) {
+                Ok(o) => o,
+                Err(err) => {
+                    let msg = format!("Could not start Noctalia builder script: {err}");
+                    return failed_helper_outcome(HelperVerb::InstallLocalDeb, msg, all_events);
+                }
+            };
+            if build_out.timed_out {
+                let msg = format!("Noctalia v{clean_ver} chroot build timed out.");
                 return HelperRunOutcome {
                     verb: HelperVerb::InstallLocalDeb,
                     exit: HelperExitKind::Failed {
-                        code: None,
+                        code: build_out.code,
                         message: msg.clone(),
                     },
                     events: all_events,
                     stderr: msg,
                 };
             }
-        };
-        if build_out.timed_out {
-            let msg = format!("Noctalia v{clean_ver} chroot build timed out.");
-            return HelperRunOutcome {
-                verb: HelperVerb::InstallLocalDeb,
-                exit: HelperExitKind::Failed {
-                    code: build_out.code,
-                    message: msg.clone(),
-                },
-                events: all_events,
-                stderr: msg,
-            };
-        }
-        if !build_out.success() {
-            let err_txt = build_out.stderr_text();
-            let detail = err_txt.trim();
-            let msg = if detail.is_empty() {
-                format!(
-                    "Noctalia v{clean_ver} build failed with exit code {:?}.",
-                    build_out.code
-                )
-            } else {
-                format!("Noctalia v{clean_ver} build failed: {detail}")
-            };
-            return HelperRunOutcome {
-                verb: HelperVerb::InstallLocalDeb,
-                exit: HelperExitKind::Failed {
-                    code: build_out.code,
-                    message: msg.clone(),
-                },
-                events: all_events,
-                stderr: msg,
-            };
-        }
-
-        let built = match parse_noctalia_build_output(
-            &build_out.stdout_text(),
-            staging_dir,
-            &clean_ver,
-        ) {
-            Ok(b) => b,
-            Err(err) => {
+            if !build_out.success() {
+                let err_txt = build_out.stderr_text();
+                let detail = err_txt.trim();
+                let msg = if detail.is_empty() {
+                    format!(
+                        "Noctalia v{clean_ver} build failed with exit code {:?}.",
+                        build_out.code
+                    )
+                } else {
+                    format!("Noctalia v{clean_ver} build failed: {detail}")
+                };
                 return HelperRunOutcome {
                     verb: HelperVerb::InstallLocalDeb,
                     exit: HelperExitKind::Failed {
-                        code: None,
-                        message: err.clone(),
+                        code: build_out.code,
+                        message: msg.clone(),
                     },
                     events: all_events,
-                    stderr: err,
+                    stderr: msg,
                 };
+            }
+
+            match parse_noctalia_build_output(&build_out.stdout_text(), staging_dir, &clean_ver) {
+                Ok(b) => b,
+                Err(err) => {
+                    return failed_helper_outcome(HelperVerb::InstallLocalDeb, err, all_events);
+                }
             }
         };
 
-        on_progress(format!(
+        let install_msg = format!(
             "Installing verified Noctalia v{} package ({})...",
             built.version,
             built
@@ -1815,10 +3249,13 @@ pub fn install_hyprland_and_noctalia_sync(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("noctalia.deb")
-        ));
+        );
+        on_progress(install_msg.clone());
+        emit_modal(88, 97, &install_msg);
         let deb_req = HelperRequest::InstallLocalDeb {
             deb_path: built.deb_path,
             sha256: built.sha256,
+            allow_mixed_archives: false,
         };
         let mut deb_outcome = run_helper_sync(runner, &deb_req, respect_gate);
         all_events.extend(deb_outcome.events);
@@ -1865,7 +3302,20 @@ pub fn deploy_hyprland_user_config(home: &Path, gpu: &GpuProfile) -> Result<Stri
     let stamp = utc_backup_stamp();
     let discovered = curated::discover_desktop_entries(Path::new("/usr/share/applications"));
 
-    let files = render_hyprland_user_configs(gpu, &discovered)?;
+    let profile = DistroProfile::detect(&SysRoot::real());
+    let hyprland_ver = dpkg::installed(&SystemRunner).ok().and_then(|pkgs| {
+        pkgs.into_iter()
+            .find(|p| p.is_installed() && p.name == "hyprland")
+            .map(|p| p.version)
+    });
+    let style = hyprland_ver
+        .as_deref()
+        .map(noctalia_sync::hypr_config_style_for_version)
+        .unwrap_or_else(|| {
+            curated::plan_hyprland_noctalia_recipe(&profile, &BTreeSet::new()).config_style
+        });
+
+    let files = render_hyprland_user_configs_for_distro(gpu, &discovered, profile.kind, style)?;
     let plan = curated::plan_user_config_deploy(&config_root, &files, &stamp, true, false)?;
 
     let mut written = 0usize;
@@ -2024,12 +3474,8 @@ fn create_private_temp_staging_in(stage_root: &Path, label: &str) -> Result<Path
         if let Some(grandparent) = parent.parent()
             && !grandparent.exists()
         {
-            fs::create_dir_all(grandparent).map_err(|e| {
-                format!(
-                    "Cannot create cache root {}: {e}",
-                    grandparent.display()
-                )
-            })?;
+            fs::create_dir_all(grandparent)
+                .map_err(|e| format!("Cannot create cache root {}: {e}", grandparent.display()))?;
         }
         let own_parent = parent
             .file_name()
@@ -2053,7 +3499,9 @@ fn create_private_temp_staging_in(stage_root: &Path, label: &str) -> Result<Path
         hasher.write_u64(attempt);
         let rand_hex = hasher.finish();
 
-        let dir = stage_root.join(format!("{clean_label}-{pid}-{seq}-{nanos:x}-{rand_hex:016x}"));
+        let dir = stage_root.join(format!(
+            "{clean_label}-{pid}-{seq}-{nanos:x}-{rand_hex:016x}"
+        ));
         match fs::create_dir(&dir) {
             Ok(()) => {
                 let meta = fs::symlink_metadata(&dir).map_err(|e| {
@@ -2142,11 +3590,8 @@ pub fn probe_cachyos_mirror(
             .find(|i| i.repo == selected.repo)
             .map(|i| format!("{}{}.db", i.base_url, i.repo))
             .unwrap_or_else(|| {
-                cachyos_mirror::repo_db_url(
-                    cachyos_mirror::DEFAULT_CACHYOS_MIRROR,
-                    &selected.repo,
-                )
-                .unwrap_or_default()
+                cachyos_mirror::repo_db_url(cachyos_mirror::DEFAULT_CACHYOS_MIRROR, &selected.repo)
+                    .unwrap_or_default()
             });
         Ok(CachyOsMirrorStatus {
             track,
@@ -2216,6 +3661,202 @@ fn ensure_cachyos_baseline_repo_index(
     )?;
     indexes.push(idx);
     Ok(())
+}
+
+/// Filters installed kernels before planning the companion NVIDIA suite during a CachyOS kernel
+/// bundle upgrade. Keeps all non-CachyOS (stock Debian/Ubuntu) and other-track kernels intact so
+/// stock kernels still trigger `needs_dkms = true` and the single consolidated DKMS pass, while
+/// excluding older installed CachyOS kernels of the same track whose version differs from the
+/// newly staged `staged_version` (whose prebuilt module was already staged in `kern_bundle`).
+pub(crate) fn filter_installed_kernels_for_cachyos_nvidia_suite(
+    installed_kernels: Vec<KernelRelease>,
+    staged_track: CachyOsTrack,
+    staged_version: &str,
+    staged_release: Option<&str>,
+) -> Vec<KernelRelease> {
+    let staged_flavor = staged_track
+        .package_name()
+        .strip_prefix("linux-")
+        .unwrap_or("cachyos");
+    let staged_parsed_ver = staged_release
+        .and_then(KernelRelease::parse)
+        .map(|k| k.version);
+    installed_kernels
+        .into_iter()
+        .filter(|k| match cachyos::classify_kernel(k) {
+            cachyos::KernelKind::CachyOs(flavor) if flavor == staged_flavor => {
+                staged_release.is_some_and(|rel| k.release == rel)
+                    || k.version == staged_version
+                    || staged_parsed_ver
+                        .as_deref()
+                        .is_some_and(|sv| k.version == sv)
+            }
+            _ => true,
+        })
+        .collect()
+}
+
+fn sum_staging_download_bytes(dir: &Path, extensions: &[&str], depth: usize) -> u64 {
+    if depth > 3 {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let skip = path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                matches!(
+                    name,
+                    "src"
+                        | "usr"
+                        | "etc"
+                        | "opt"
+                        | "lib"
+                        | "var"
+                        | "boot"
+                        | "DEBIAN"
+                        | "pkg-root"
+                        | "extract"
+                        | "deb-abi-inspect"
+                        | "chroot"
+                )
+            });
+            if !skip {
+                total = total.saturating_add(sum_staging_download_bytes(
+                    &path,
+                    extensions,
+                    depth + 1,
+                ));
+            }
+        } else if meta.is_file()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && extensions.iter().any(|ext| name.ends_with(ext))
+        {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Polls `watch_dir` recursively (bounded shallow walk, skipping unpacked `src`/`usr`/`etc`
+/// trees) every `350ms` until `stop` is set, emitting live [`Event::DownloadSpeed`] updates
+/// whenever downloaded bytes matching `extensions` grow.
+pub(crate) fn spawn_staging_download_speed_watcher(
+    watch_dir: &Path,
+    extensions: &'static [&'static str],
+    tx: Sender<ActionEvent>,
+    stop: Arc<AtomicBool>,
+) -> Option<thread::JoinHandle<()>> {
+    if extensions.is_empty() {
+        return None;
+    }
+    let root = watch_dir.to_path_buf();
+    Some(thread::spawn(move || {
+        let mut first_growth_at: Option<Instant> = None;
+        let mut idle_since = Instant::now();
+        let mut last_sample_bytes = 0u64;
+        let mut last_sample_at = Instant::now();
+        let mut max_bytes_seen = 0u64;
+
+        while !stop.load(Ordering::Relaxed) {
+            for _ in 0..7 {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let now = Instant::now();
+            let cur_bytes = sum_staging_download_bytes(&root, extensions, 0);
+            max_bytes_seen = max_bytes_seen.max(cur_bytes);
+            if cur_bytes == 0 && first_growth_at.is_none() {
+                idle_since = now;
+            }
+            if cur_bytes > last_sample_bytes {
+                first_growth_at.get_or_insert(idle_since);
+                let delta = cur_bytes - last_sample_bytes;
+                let dt = now
+                    .saturating_duration_since(last_sample_at)
+                    .as_secs_f64()
+                    .max(0.05);
+                let bps = (delta as f64 / dt) as u64;
+                let _ = tx.send(ActionEvent::HelperProgress(Event::DownloadSpeed {
+                    bytes_per_sec: bps.max(1),
+                    final_rate: false,
+                }));
+                last_sample_bytes = cur_bytes;
+                last_sample_at = now;
+            }
+        }
+
+        let final_bytes = max_bytes_seen.max(sum_staging_download_bytes(&root, extensions, 0));
+        if final_bytes > 0
+            && let Some(t0) = first_growth_at
+        {
+            let elapsed = Instant::now().saturating_duration_since(t0);
+            if elapsed >= Duration::from_millis(150) {
+                let avg_bps = (final_bytes as f64 / elapsed.as_secs_f64()) as u64;
+                let _ = tx.send(ActionEvent::HelperProgress(Event::DownloadSpeed {
+                    bytes_per_sec: avg_bps.max(1),
+                    final_rate: true,
+                }));
+            }
+        }
+    }))
+}
+
+struct StagingSpeedWatcherGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl StagingSpeedWatcherGuard {
+    fn start(
+        watch_dir: &Path,
+        extensions: &'static [&'static str],
+        tx: Option<&Sender<ActionEvent>>,
+    ) -> Option<Self> {
+        let sender = tx?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_staging_download_speed_watcher(
+            watch_dir,
+            extensions,
+            sender.clone(),
+            Arc::clone(&stop),
+        )?;
+        Some(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn finish(mut self) {
+        self.stop_and_join();
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for StagingSpeedWatcherGuard {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
 }
 
 /// Stages a CachyOS kernel `.deb` bundle unprivileged via
@@ -2304,7 +3945,11 @@ fn stage_and_apply_cachyos_kernel_with_progress(
         };
     }
 
-    report(10, 19, "Preparing CachyOS OpenPGP keyring and private staging directory...");
+    report(
+        10,
+        19,
+        "Preparing CachyOS OpenPGP keyring and private staging directory...",
+    );
     let resolved_keyring =
         match cachyos::resolve_or_materialize_cachyos_keyring(keyring_path, staging_dir) {
             Ok(p) => p,
@@ -2321,6 +3966,7 @@ fn stage_and_apply_cachyos_kernel_with_progress(
             }
         };
 
+    let speed_watcher = StagingSpeedWatcherGuard::start(staging_dir, &[".pkg.tar.zst"], tx);
     let staged: Result<(PathBuf, String), String> = (|| {
         let core_track = track.to_core_track();
         let host_abi = default_debian_host_abi();
@@ -2338,7 +3984,11 @@ fn stage_and_apply_cachyos_kernel_with_progress(
                     .map_err(|e| format!("failed to chmod {}: {e}", d.display()))?;
             }
 
-            report(20, 36, "Querying CachyOS mirrors across compatible CPU tiers...");
+            report(
+                20,
+                36,
+                "Querying CachyOS mirrors across compatible CPU tiers...",
+            );
             let preferred_mirrors = crate::config::load_preferred_cachyos_mirrors();
             let mut indexes = fetch_all_nvidia_repo_indexes(
                 runner,
@@ -2428,7 +4078,14 @@ fn stage_and_apply_cachyos_kernel_with_progress(
             let include_i386 = nvidia::check_i386_readiness(runner, &[])
                 .map(|s| s.i386_enabled)
                 .unwrap_or(false);
-            let installed_kernels = debian_update_core::kernel::installed(&sysroot).unwrap_or_default();
+            let raw_installed_kernels =
+                debian_update_core::kernel::installed(&sysroot).unwrap_or_default();
+            let installed_kernels = filter_installed_kernels_for_cachyos_nvidia_suite(
+                raw_installed_kernels,
+                track,
+                &selected.version,
+                kern_bundle.kernel_release.as_deref(),
+            );
             let nv_plan = nvidia::plan_approved_nvidia_suite(
                 &gpus,
                 host_level,
@@ -2448,7 +4105,11 @@ fn stage_and_apply_cachyos_kernel_with_progress(
             };
             let nv_bundle = cachyos_mirror::stage_nvidia_bundle(runner, &nv_cfg)?;
 
-            report(78, 83, "Verifying Footprint Guard & locking SHA-256 bundle manifest...");
+            report(
+                78,
+                83,
+                "Verifying Footprint Guard & locking SHA-256 bundle manifest...",
+            );
             // Merge built .debs into one deduplicated SHA-256 locked manifest so apt-get applies
             // kernel + prebuilt module + optional EAC runtime + userspace + DKMS atomically.
             let mut seen_names: BTreeSet<String> = BTreeSet::new();
@@ -2474,7 +4135,11 @@ fn stage_and_apply_cachyos_kernel_with_progress(
                 .map_err(|e| format!("failed to write combined bundle manifest: {e}"))?;
             Ok((manifest.path, manifest.sha256))
         } else {
-            report(20, 44, "Querying CachyOS mirrors across compatible CPU tiers...");
+            report(
+                20,
+                44,
+                "Querying CachyOS mirrors across compatible CPU tiers...",
+            );
             let preferred_mirrors = crate::config::load_preferred_cachyos_mirrors();
             let mut indexes = cachyos_mirror::fetch_kernel_repo_indexes_with_failover(
                 runner,
@@ -2553,6 +4218,9 @@ fn stage_and_apply_cachyos_kernel_with_progress(
             }
         }
     })();
+    if let Some(w) = speed_watcher {
+        w.finish();
+    }
 
     let (manifest_path, manifest_sha256) = match staged {
         Ok(m) => m,
@@ -2615,6 +4283,47 @@ pub fn stage_and_apply_nvidia_bundle(
     staging_dir: &Path,
     respect_gate: bool,
 ) -> HelperRunOutcome {
+    stage_and_apply_nvidia_bundle_with_progress(
+        runner,
+        host_level,
+        gpus,
+        installed_kernels,
+        include_i386,
+        allow_legacy_470xx,
+        keyring_path,
+        staging_dir,
+        respect_gate,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_and_apply_nvidia_bundle_with_progress(
+    runner: &dyn CommandRunner,
+    host_level: CpuLevel,
+    gpus: &[PciNvidiaGpu],
+    installed_kernels: &[KernelRelease],
+    include_i386: bool,
+    allow_legacy_470xx: bool,
+    keyring_path: &Path,
+    staging_dir: &Path,
+    respect_gate: bool,
+    tx: Option<&Sender<ActionEvent>>,
+    active_pid: Option<&Arc<Mutex<Option<u32>>>>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+) -> HelperRunOutcome {
+    let report = |pct: u8, ceiling: u8, step: &str| {
+        if let Some(sender) = tx {
+            let _ = sender.send(ActionEvent::ModalProgress {
+                title: "Updating CachyOS NVIDIA driver".to_owned(),
+                step: step.to_owned(),
+                percent: pct,
+                soft_ceiling: ceiling,
+            });
+        }
+    };
     let verb = HelperVerb::ApplyCachyosBundle;
 
     let advice = nvidia::advise_driver_for_hardware(gpus);
@@ -2667,7 +4376,13 @@ pub fn stage_and_apply_nvidia_bundle(
         };
     }
 
+    let speed_watcher = StagingSpeedWatcherGuard::start(staging_dir, &[".pkg.tar.zst"], tx);
     let staged: Result<StagedBundleResult, String> = (|| {
+        report(
+            15,
+            39,
+            "Querying CachyOS mirrors for NVIDIA driver suite...",
+        );
         let preferred_mirrors = crate::config::load_preferred_cachyos_mirrors();
         let indexes = fetch_all_nvidia_repo_indexes(
             runner,
@@ -2678,6 +4393,14 @@ pub fn stage_and_apply_nvidia_bundle(
         )?;
         let catalog =
             cachyos_mirror::extract_nvidia_suite_descriptors(host_level, offer.branch, &indexes)?;
+        report(
+            40,
+            59,
+            &format!(
+                "Planning & resolving CachyOS NVIDIA {} suite...",
+                catalog.driver_version
+            ),
+        );
         let plan = nvidia::plan_approved_nvidia_suite(
             gpus,
             host_level,
@@ -2687,6 +4410,14 @@ pub fn stage_and_apply_nvidia_bundle(
             allow_legacy_470xx,
         )?;
         let resolved = cachyos_mirror::resolve_nvidia_suite_plan(&plan, &indexes)?;
+        report(
+            60,
+            81,
+            &format!(
+                "Downloading & repackaging CachyOS NVIDIA {} .deb bundle...",
+                catalog.driver_version
+            ),
+        );
         let cfg = NvidiaStageConfig {
             host_level,
             plan: &plan,
@@ -2697,6 +4428,9 @@ pub fn stage_and_apply_nvidia_bundle(
         };
         cachyos_mirror::stage_nvidia_bundle(runner, &cfg)
     })();
+    if let Some(w) = speed_watcher {
+        w.finish();
+    }
 
     let bundle = match staged {
         Ok(b) => b,
@@ -2713,11 +4447,16 @@ pub fn stage_and_apply_nvidia_bundle(
         }
     };
 
+    report(82, 98, "Applying NVIDIA bundle & DKMS pass...");
     let req = HelperRequest::ApplyCachyosBundle {
         manifest_path: bundle.manifest.path,
         manifest_sha256: bundle.manifest.sha256,
     };
-    run_helper_sync(runner, &req, respect_gate)
+    if let (Some(sender), Some(pid_slot), Some(cancel)) = (tx, active_pid, cancel_flag) {
+        run_helper_streaming(&req, sender, pid_slot, cancel)
+    } else {
+        run_helper_sync(runner, &req, respect_gate)
+    }
 }
 
 // ------------------------------------------------------------------ Curated 1-click installers
@@ -2733,7 +4472,11 @@ pub struct LactReleaseAsset {
     pub download_url: String,
 }
 
-fn failed_helper_outcome(verb: HelperVerb, message: String, events: Vec<Event>) -> HelperRunOutcome {
+fn failed_helper_outcome(
+    verb: HelperVerb,
+    message: String,
+    events: Vec<Event>,
+) -> HelperRunOutcome {
     HelperRunOutcome {
         verb,
         exit: HelperExitKind::Failed {
@@ -2745,32 +4488,33 @@ fn failed_helper_outcome(verb: HelperVerb, message: String, events: Vec<Event>) 
     }
 }
 
-/// Validates that `raw` is a clean HTTPS URL pointing strictly to an allowlisted GitHub host for
-/// LACT release metadata or `.deb` asset downloads.
-pub fn validate_lact_https_url(raw: &str) -> Result<(), String> {
+fn validate_https_url_with_hosts(raw: &str, allowed_hosts: &[&str]) -> Result<(), String> {
     let url = raw.trim();
     if url.is_empty() || url.len() > 2048 {
-        return Err("LACT URL must be 1..=2048 bytes.".to_owned());
+        return Err("URL must be 1..=2048 bytes.".to_owned());
     }
     if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return Err("LACT URL contains whitespace or control characters.".to_owned());
+        return Err("URL contains whitespace or control characters.".to_owned());
     }
     let Some(rest) = url.strip_prefix("https://") else {
-        return Err(format!("LACT URL must use https://: {url}"));
+        return Err(format!("URL must use https://: {url}"));
     };
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => return Err(format!("LACT URL is missing a path: {url}")),
+        None => return Err(format!("URL is missing a path: {url}")),
     };
     if authority.is_empty() || authority.contains('@') || authority.contains(':') {
         return Err(format!(
-            "LACT URL authority must not contain userinfo or custom ports: {url}"
+            "URL authority must not contain userinfo or custom ports: {url}"
         ));
     }
     let host_lower = authority.to_ascii_lowercase();
-    if !LACT_ALLOWED_HOSTS.contains(&host_lower.as_str()) {
+    if !allowed_hosts
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(&host_lower))
+    {
         return Err(format!(
-            "LACT URL host {authority:?} is not in the GitHub allowlist."
+            "URL host {authority:?} is not in the GitHub allowlist."
         ));
     }
     let path_only = path_and_query
@@ -2778,9 +4522,15 @@ pub fn validate_lact_https_url(raw: &str) -> Result<(), String> {
         .next()
         .unwrap_or(path_and_query);
     if path_only.len() <= 1 || path_only.split('/').any(|seg| seg == "..") {
-        return Err(format!("LACT URL path is invalid or contains traversal: {url}"));
+        return Err(format!("URL path is invalid or contains traversal: {url}"));
     }
     Ok(())
+}
+
+/// Validates that `raw` is a clean HTTPS URL pointing strictly to an allowlisted GitHub host for
+/// LACT release metadata or `.deb` asset downloads.
+pub fn validate_lact_https_url(raw: &str) -> Result<(), String> {
+    validate_https_url_with_hosts(raw, LACT_ALLOWED_HOSTS)
 }
 
 fn is_safe_deb_asset_filename(name: &str) -> bool {
@@ -2794,16 +4544,103 @@ fn is_safe_deb_asset_filename(name: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | b'~'))
 }
 
-/// Parses a GitHub `/releases/latest` JSON payload for `ilya-zlobintsev/LACT` and selects the best
-/// Debian `amd64` `.deb` asset.
-///
-/// Preference order:
-/// 1. `debian-13` / `trixie` -> `debian-sid` / `sid` -> `debian-12` / `bookworm` -> `debian` -> `ubuntu`.
-/// 2. Full GUI/GTK (`libadwaita`/`gtk`/non-headless) preferred over `headless` (with `headless`
-///    still accepted as a fallback when no GUI `.deb` is published).
-/// 3. Strictly rejects `.rpm`, `.tar.*`, non-`amd64` architectures, unsafe filenames, and
-///    non-allowlisted download hosts.
-pub fn select_lact_debian_amd64_asset(release_json: &str) -> Result<LactReleaseAsset, String> {
+fn score_lact_asset_for_distro(lower: &str, profile: &DistroProfile) -> i32 {
+    if profile.kind.is_ubuntu_family() || profile.base.is_ubuntu_base() {
+        if lower.contains("ubuntu-26")
+            || lower.contains("ubuntu26")
+            || lower.contains("resolute")
+            || lower.contains("stonking")
+        {
+            if matches!(
+                profile.base,
+                DebianBase::UbuntuResolute2604 | DebianBase::UbuntuStonking2610
+            ) {
+                450
+            } else {
+                300
+            }
+        } else if lower.contains("ubuntu-24")
+            || lower.contains("ubuntu24")
+            || lower.contains("noble")
+        {
+            if profile.base == DebianBase::UbuntuNoble2404 {
+                450
+            } else if matches!(
+                profile.base,
+                DebianBase::UbuntuResolute2604
+                    | DebianBase::UbuntuStonking2610
+                    | DebianBase::UbuntuInterim25xx
+            ) {
+                400
+            } else {
+                300
+            }
+        } else if lower.contains("ubuntu-25") || lower.contains("ubuntu25") {
+            if profile.base == DebianBase::UbuntuInterim25xx {
+                450
+            } else {
+                360
+            }
+        } else if lower.contains("ubuntu-22")
+            || lower.contains("ubuntu22")
+            || lower.contains("jammy")
+        {
+            if profile.base == DebianBase::UbuntuJammy2204 {
+                450
+            } else {
+                280
+            }
+        } else if lower.contains("ubuntu") {
+            350
+        } else if lower.contains("debian-13")
+            || lower.contains("debian13")
+            || lower.contains("trixie")
+        {
+            200
+        } else if lower.contains("debian-sid")
+            || lower.contains("debian_sid")
+            || lower.contains("sid")
+        {
+            180
+        } else if lower.contains("debian-12")
+            || lower.contains("debian12")
+            || lower.contains("bookworm")
+        {
+            150
+        } else if lower.contains("debian") {
+            120
+        } else {
+            50
+        }
+    } else if lower.contains("debian-13") || lower.contains("debian13") || lower.contains("trixie")
+    {
+        400
+    } else if lower.contains("debian-sid") || lower.contains("debian_sid") || lower.contains("sid")
+    {
+        350
+    } else if lower.contains("debian-12")
+        || lower.contains("debian12")
+        || lower.contains("bookworm")
+    {
+        250
+    } else if lower.contains("debian") {
+        200
+    } else if lower.contains("ubuntu-24") || lower.contains("ubuntu24") || lower.contains("noble") {
+        150
+    } else if lower.contains("ubuntu") {
+        100
+    } else {
+        50
+    }
+}
+
+fn select_lact_amd64_asset_with_scorer<F>(
+    release_json: &str,
+    score_distro: F,
+) -> Result<LactReleaseAsset, String>
+where
+    F: Fn(&str) -> i32,
+{
     if release_json.len() > LACT_MAX_JSON_BYTES {
         return Err(format!(
             "LACT GitHub release payload exceeds {LACT_MAX_JSON_BYTES} bytes."
@@ -2857,34 +4694,7 @@ pub fn select_lact_debian_amd64_asset(release_json: &str) -> Result<LactReleaseA
             continue;
         }
 
-        let distro_score = if lower.contains("debian-13")
-            || lower.contains("debian13")
-            || lower.contains("trixie")
-        {
-            400
-        } else if lower.contains("debian-sid")
-            || lower.contains("debian_sid")
-            || lower.contains("sid")
-        {
-            350
-        } else if lower.contains("debian-12")
-            || lower.contains("debian12")
-            || lower.contains("bookworm")
-        {
-            250
-        } else if lower.contains("debian") {
-            200
-        } else if lower.contains("ubuntu-24")
-            || lower.contains("ubuntu24")
-            || lower.contains("noble")
-        {
-            150
-        } else if lower.contains("ubuntu") {
-            100
-        } else {
-            50
-        };
-
+        let distro_score = score_distro(&lower);
         let variant_score = if lower.contains("headless") {
             0
         } else if lower.contains("gtk") || lower.contains("libadwaita") {
@@ -2912,15 +4722,76 @@ pub fn select_lact_debian_amd64_asset(release_json: &str) -> Result<LactReleaseA
     }
 
     best.map(|(_, asset)| asset).ok_or_else(|| {
-        format!(
-            "No compatible Debian amd64 .deb asset found in LACT release {tag_name}."
-        )
+        format!("No compatible Debian/Ubuntu amd64 .deb asset found in LACT release {tag_name}.")
     })
 }
 
-/// Unprivileged 1-click LACT staging + verified `HelperRequest::InstallLocalDeb` install flow.
+/// Parses a GitHub `/releases/latest` JSON payload for `ilya-zlobintsev/LACT` and selects the best
+/// Debian `amd64` `.deb` asset.
+///
+/// Preference order:
+/// 1. `debian-13` / `trixie` -> `debian-sid` / `sid` -> `debian-12` / `bookworm` -> `debian` -> `ubuntu`.
+/// 2. Full GUI/GTK (`libadwaita`/`gtk`/non-headless) preferred over `headless` (with `headless`
+///    still accepted as a fallback when no GUI `.deb` is published).
+/// 3. Strictly rejects `.rpm`, `.tar.*`, non-`amd64` architectures, unsafe filenames, and
+///    non-allowlisted download hosts.
+pub fn select_lact_debian_amd64_asset(release_json: &str) -> Result<LactReleaseAsset, String> {
+    select_lact_amd64_asset_with_scorer(release_json, |lower| {
+        if lower.contains("debian-13") || lower.contains("debian13") || lower.contains("trixie") {
+            400
+        } else if lower.contains("debian-sid")
+            || lower.contains("debian_sid")
+            || lower.contains("sid")
+        {
+            350
+        } else if lower.contains("debian-12")
+            || lower.contains("debian12")
+            || lower.contains("bookworm")
+        {
+            250
+        } else if lower.contains("debian") {
+            200
+        } else if lower.contains("ubuntu-24")
+            || lower.contains("ubuntu24")
+            || lower.contains("noble")
+        {
+            150
+        } else if lower.contains("ubuntu") {
+            100
+        } else {
+            50
+        }
+    })
+}
+
+/// Distro-aware variant of [`select_lact_debian_amd64_asset`], preferring Ubuntu 24.04/26.04/26.10
+/// `.deb` builds on Ubuntu-family hosts (`Ubuntu`, `LinuxMint`, `PopOs`, `Zorin`) and Debian
+/// builds (`debian-13` -> `debian-sid` -> `debian-12`) on Debian-family hosts.
+pub fn select_lact_amd64_asset_for_distro(
+    release_json: &str,
+    profile: &DistroProfile,
+) -> Result<LactReleaseAsset, String> {
+    select_lact_amd64_asset_with_scorer(release_json, |lower| {
+        score_lact_asset_for_distro(lower, profile)
+    })
+}
+
+/// Unprivileged 1-click LACT staging + verified `HelperRequest::InstallLocalDeb` install flow
+/// for the detected host distribution.
 pub fn install_curated_lact_sync(
     runner: &dyn CommandRunner,
+    staging_dir: &Path,
+    respect_gate: bool,
+    on_progress: &mut dyn FnMut(String),
+) -> HelperRunOutcome {
+    let profile = DistroProfile::detect(&SysRoot::real());
+    install_curated_lact_for_distro_sync(runner, &profile, staging_dir, respect_gate, on_progress)
+}
+
+/// Distro-aware unprivileged 1-click LACT staging + verified `HelperRequest::InstallLocalDeb` flow.
+pub fn install_curated_lact_for_distro_sync(
+    runner: &dyn CommandRunner,
+    profile: &DistroProfile,
     staging_dir: &Path,
     respect_gate: bool,
     on_progress: &mut dyn FnMut(String),
@@ -2995,7 +4866,7 @@ pub fn install_curated_lact_sync(
         return failed_helper_outcome(HelperVerb::InstallLocalDeb, msg, Vec::new());
     }
 
-    let asset = match select_lact_debian_amd64_asset(&api_out.stdout_text()) {
+    let asset = match select_lact_amd64_asset_for_distro(&api_out.stdout_text(), profile) {
         Ok(a) => a,
         Err(err) => return failed_helper_outcome(HelperVerb::InstallLocalDeb, err, Vec::new()),
     };
@@ -3067,19 +4938,19 @@ pub fn install_curated_lact_sync(
         "Installing SHA-256 verified LACT {} ({})...",
         asset.tag_name, asset.asset_name
     ));
-    let deb_req = HelperRequest::InstallLocalDeb { deb_path, sha256 };
+    let deb_req = HelperRequest::InstallLocalDeb {
+        deb_path,
+        sha256,
+        allow_mixed_archives: false,
+    };
     run_helper_sync(runner, &deb_req, respect_gate)
 }
 
 /// Ensures a staged local `.deb` is a regular non-symlink file with mode `0644` (not group- or
 /// world-writable under Debian's default `umask 0002`), matching `debian-update-helper`'s gate.
 fn ensure_local_deb_mode_0644(deb_path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(deb_path).map_err(|e| {
-        format!(
-            "Cannot inspect downloaded .deb {}: {e}",
-            deb_path.display()
-        )
-    })?;
+    let meta = fs::symlink_metadata(deb_path)
+        .map_err(|e| format!("Cannot inspect downloaded .deb {}: {e}", deb_path.display()))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(format!(
             "Refusing non-regular or symlink .deb at {}",
@@ -3128,10 +4999,7 @@ pub fn inspect_local_deb_package_and_arch(
         if out.timed_out || !out.success() {
             let detail = out.stderr_text();
             return Err(if detail.trim().is_empty() {
-                format!(
-                    "dpkg-deb --field {field} failed (exit {:?}).",
-                    out.code
-                )
+                format!("dpkg-deb --field {field} failed (exit {:?}).", out.code)
             } else {
                 format!("dpkg-deb --field {field} failed: {}", detail.trim())
             });
@@ -3251,8 +5119,14 @@ pub fn install_curated_epic_games_sync(
         return failed_helper_outcome(HelperVerb::InstallLocalDeb, err, Vec::new());
     }
 
-    on_progress("Installing SHA-256 verified Epic Games Launcher (epic-games-launcher)...".to_owned());
-    let deb_req = HelperRequest::InstallLocalDeb { deb_path, sha256 };
+    on_progress(
+        "Installing SHA-256 verified Epic Games Launcher (epic-games-launcher)...".to_owned(),
+    );
+    let deb_req = HelperRequest::InstallLocalDeb {
+        deb_path,
+        sha256,
+        allow_mixed_archives: false,
+    };
     run_helper_sync(runner, &deb_req, respect_gate)
 }
 
@@ -3260,9 +5134,7 @@ pub fn install_curated_epic_games_sync(
 /// (e.g. `"0.8.4-1.1"` -> `"0.8.4"`).
 pub fn arch_upstream_base_version(raw: &str) -> &str {
     let trimmed = raw.trim();
-    trimmed
-        .rsplit_once('-')
-        .map_or(trimmed, |(base, _)| base)
+    trimmed.rsplit_once('-').map_or(trimmed, |(base, _)| base)
 }
 
 /// Converts a CachyOS `mangohud` Arch version string (e.g. `"0.8.4-1.1"`) into a Debian version
@@ -3314,10 +5186,9 @@ pub fn detect_i386_foreign_arch(runner: &dyn CommandRunner) -> bool {
         .args(["--print-foreign-architectures"])
         .timeout(DPKG_QUERY_TIMEOUT);
     match runner.run(&cmd) {
-        Ok(out) if !out.timed_out && out.success() => out
-            .stdout_text()
-            .lines()
-            .any(|line| line.trim() == "i386"),
+        Ok(out) if !out.timed_out && out.success() => {
+            out.stdout_text().lines().any(|line| line.trim() == "i386")
+        }
         _ => false,
     }
 }
@@ -3344,7 +5215,9 @@ fn fetch_and_extract_multilib_lib32_mangohud(
     let entry = entries
         .into_iter()
         .find(|e| e.name == "lib32-mangohud")
-        .ok_or_else(|| "Package \"lib32-mangohud\" was not found in Arch multilib.db.".to_owned())?;
+        .ok_or_else(|| {
+            "Package \"lib32-mangohud\" was not found in Arch multilib.db.".to_owned()
+        })?;
 
     let lib32_base = arch_upstream_base_version(&entry.version);
     if lib32_base != expected_upstream_base {
@@ -3493,7 +5366,8 @@ pub fn build_cachyos_mangohud_deb(
     }
 
     // 3. 64-bit Vulkan implicit layer manifest (rewrite /usr/lib/mangohud/ -> /usr/lib/x86_64-linux-gnu/mangohud/).
-    let vk_64_path = extracted_64_root.join("usr/share/vulkan/implicit_layer.d/MangoHud.x86_64.json");
+    let vk_64_path =
+        extracted_64_root.join("usr/share/vulkan/implicit_layer.d/MangoHud.x86_64.json");
     let vk_64_meta = fs::symlink_metadata(&vk_64_path).map_err(|_| {
         "Extracted CachyOS mangohud archive is missing usr/share/vulkan/implicit_layer.d/MangoHud.x86_64.json."
             .to_owned()
@@ -3503,10 +5377,8 @@ pub fn build_cachyos_mangohud_deb(
     }
     let vk_64_raw = fs::read_to_string(&vk_64_path)
         .map_err(|e| format!("Failed to read {}: {e}", vk_64_path.display()))?;
-    let vk_64_rewritten = vk_64_raw.replace(
-        "/usr/lib/mangohud/",
-        "/usr/lib/x86_64-linux-gnu/mangohud/",
-    );
+    let vk_64_rewritten =
+        vk_64_raw.replace("/usr/lib/mangohud/", "/usr/lib/x86_64-linux-gnu/mangohud/");
     spec.add_file(
         "/usr/share/vulkan/implicit_layer.d/MangoHud.x86_64.json",
         vk_64_rewritten.into_bytes(),
@@ -3544,10 +5416,8 @@ pub fn build_cachyos_mangohud_deb(
         }
         let vk_32_raw = fs::read_to_string(&vk_32_path)
             .map_err(|e| format!("Failed to read {}: {e}", vk_32_path.display()))?;
-        let vk_32_rewritten = vk_32_raw.replace(
-            "/usr/lib32/mangohud/",
-            "/usr/lib/i386-linux-gnu/mangohud/",
-        );
+        let vk_32_rewritten =
+            vk_32_raw.replace("/usr/lib32/mangohud/", "/usr/lib/i386-linux-gnu/mangohud/");
         spec.add_file(
             "/usr/share/vulkan/implicit_layer.d/MangoHud.x86.json",
             vk_32_rewritten.into_bytes(),
@@ -3591,8 +5461,482 @@ pub fn build_cachyos_mangohud_deb(
         .map_err(|e| format!("Failed to build CachyOS mangohud .deb: {e}"))
 }
 
-/// Unprivileged 1-click CachyOS MangoHud (64-bit + 32-bit) staging, GPG + SHA-256 verification,
-/// Debian multiarch `.deb` repackaging, and `HelperRequest::InstallLocalDeb` install flow.
+fn is_safe_tar_member_path(entry: &str) -> bool {
+    let trimmed = entry.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    !Path::new(trimmed).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    })
+}
+
+fn select_github_tarball_asset(
+    release_json: &str,
+    patterns: &[&str],
+    allowed_hosts: &[&str],
+) -> Result<(String, String, String), String> {
+    if release_json.len() > LACT_MAX_JSON_BYTES {
+        return Err(format!(
+            "GitHub release payload exceeds {LACT_MAX_JSON_BYTES} bytes."
+        ));
+    }
+    let root: serde_json::Value = serde_json::from_str(release_json)
+        .map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+    let tag_name = root
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64 && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+        .ok_or_else(|| "GitHub release JSON is missing a valid tag_name.".to_owned())?
+        .to_owned();
+    let assets = root
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "GitHub release JSON is missing an assets array.".to_owned())?;
+
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        let Some(url) = asset
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if name.is_empty()
+            || name.starts_with('-')
+            || name.starts_with('.')
+            || name.len() > 200
+            || name.contains('/')
+            || name.contains('\\')
+            || name.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if [
+            "arm64", "aarch64", "armv7", "armhf", "i386", "i686", "sha256", ".asc", ".sig",
+        ]
+        .iter()
+        .any(|bad| lower.contains(bad))
+        {
+            continue;
+        }
+        if !patterns.iter().all(|pat| name.contains(pat)) {
+            continue;
+        }
+        if validate_https_url_with_hosts(url, allowed_hosts).is_err() {
+            continue;
+        }
+        return Ok((tag_name, name.to_owned(), url.to_owned()));
+    }
+
+    Err(format!(
+        "No matching release tarball asset found for tag {tag_name}."
+    ))
+}
+
+fn select_github_deb_asset(
+    release_json: &str,
+    patterns: &[&str],
+    allowed_hosts: &[&str],
+) -> Result<LactReleaseAsset, String> {
+    if release_json.len() > LACT_MAX_JSON_BYTES {
+        return Err(format!(
+            "GitHub release payload exceeds {LACT_MAX_JSON_BYTES} bytes."
+        ));
+    }
+    let root: serde_json::Value = serde_json::from_str(release_json)
+        .map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+    let tag_name = root
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64 && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+        .ok_or_else(|| "GitHub release JSON is missing a valid tag_name.".to_owned())?
+        .to_owned();
+    let assets = root
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "GitHub release JSON is missing an assets array.".to_owned())?;
+
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        let Some(url) = asset
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if !is_safe_deb_asset_filename(name) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if [
+            "arm64", "aarch64", "armv7", "armhf", "i386", "i686", "ppc64", "riscv64", "s390x",
+            "dbgsym",
+        ]
+        .iter()
+        .any(|bad| lower.contains(bad))
+        {
+            continue;
+        }
+        if !patterns.iter().all(|pat| name.contains(pat)) {
+            continue;
+        }
+        if validate_https_url_with_hosts(url, allowed_hosts).is_err() {
+            continue;
+        }
+        return Ok(LactReleaseAsset {
+            tag_name,
+            asset_name: name.to_owned(),
+            download_url: url.to_owned(),
+        });
+    }
+
+    Err(format!(
+        "No compatible amd64/all .deb asset found in GitHub release {tag_name}."
+    ))
+}
+
+fn fetch_github_release_json(
+    runner: &dyn CommandRunner,
+    api_url: &str,
+    allowed_hosts: &[&str],
+) -> Result<String, String> {
+    validate_https_url_with_hosts(api_url, allowed_hosts)?;
+    let cmd = Cmd::parsed(CURL_BIN)
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "--max-filesize",
+            &LACT_MAX_JSON_BYTES.to_string(),
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            &LACT_API_TIMEOUT.as_secs().to_string(),
+            "--header",
+            "Accept: application/vnd.github+json",
+            "--header",
+            "User-Agent: debian-update",
+            "--",
+            api_url,
+        ])
+        .timeout(LACT_API_TIMEOUT.saturating_add(Duration::from_secs(10)));
+    let out = runner
+        .run(&cmd)
+        .map_err(|e| format!("Could not query GitHub releases ({api_url}): {e}"))?;
+    if out.timed_out || !out.success() {
+        let detail = out.stderr_text();
+        return Err(if detail.trim().is_empty() {
+            format!("Failed to query GitHub releases (exit {:?}).", out.code)
+        } else {
+            format!("Failed to query GitHub releases: {}", detail.trim())
+        });
+    }
+    Ok(out.stdout_text())
+}
+
+fn safe_extract_tarball(
+    runner: &dyn CommandRunner,
+    archive_path: &Path,
+    dest_dir: &Path,
+) -> Result<(), String> {
+    let archive_str = archive_path
+        .to_str()
+        .ok_or_else(|| "Non-UTF-8 tarball path.".to_owned())?;
+    let dest_str = dest_dir
+        .to_str()
+        .ok_or_else(|| "Non-UTF-8 extract directory path.".to_owned())?;
+
+    let list_cmd = Cmd::parsed(TAR_BIN)
+        .args(["-tf", archive_str])
+        .timeout(Duration::from_secs(60));
+    let list_out = runner
+        .run(&list_cmd)
+        .map_err(|e| format!("Could not inspect tarball entries: {e}"))?;
+    if list_out.timed_out || !list_out.success() {
+        return Err(format!(
+            "Failed to list tarball contents: {}",
+            list_out.stderr_text().trim()
+        ));
+    }
+    for line in list_out.stdout_text().lines() {
+        if !is_safe_tar_member_path(line) {
+            return Err(format!(
+                "Refusing tarball containing unsafe member path {line:?}."
+            ));
+        }
+    }
+
+    ensure_private_dir_no_symlink(dest_dir, true)?;
+    let extract_cmd = Cmd::parsed(TAR_BIN)
+        .args([
+            "-xf",
+            archive_str,
+            "-C",
+            dest_str,
+            "--no-same-owner",
+            "--no-same-permissions",
+        ])
+        .timeout(Duration::from_secs(120));
+    let ext_out = runner
+        .run(&extract_cmd)
+        .map_err(|e| format!("Could not extract tarball: {e}"))?;
+    if ext_out.timed_out || !ext_out.success() {
+        return Err(format!(
+            "Failed to extract tarball: {}",
+            ext_out.stderr_text().trim()
+        ));
+    }
+    Ok(())
+}
+
+fn inspect_tree_elf64_max_glibc(root_dir: &Path) -> Result<Option<GlibcVersion>, String> {
+    let mut files = Vec::new();
+    collect_regular_files_sorted(root_dir, root_dir, &mut files)?;
+    let mut max_glibc: Option<GlibcVersion> = None;
+    for (_, path) in files {
+        let bytes =
+            fs::read(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        if bytes.len() >= 64 && &bytes[0..4] == b"\x7fELF" && bytes[4] == 2 && bytes[5] == 1 {
+            let abi = cachyos::parse_elf64_abi_requirements(&bytes)?;
+            if let Some(req) = distro::max_glibc_from_tags(&abi.version_needs) {
+                max_glibc = Some(max_glibc.map_or(req, |cur| cur.max(req)));
+            }
+        }
+    }
+    Ok(max_glibc)
+}
+
+fn stage_mangohud_github_opt_deb(
+    runner: &dyn CommandRunner,
+    profile: &DistroProfile,
+    staging_dir: &Path,
+    on_progress: &mut dyn FnMut(String),
+) -> Result<(PathBuf, String, String), String> {
+    let spec = curated_apps::MANGOHUD_OPT_BUNDLE_SPEC;
+    on_progress(format!(
+        "Checking latest upstream {} release on GitHub...",
+        spec.github_repo
+    ));
+    let json = fetch_github_release_json(runner, spec.releases_api_url, LACT_ALLOWED_HOSTS)?;
+    let (tag_name, asset_name, dl_url) =
+        select_github_tarball_asset(&json, &["MangoHud-", ".tar.gz"], LACT_ALLOWED_HOSTS)?;
+
+    let clean_ver = normalize_curated_version(&tag_name)
+        .ok_or_else(|| format!("Invalid MangoHud GitHub release tag {tag_name:?}."))?;
+    let deb_ver = format!("{clean_ver}-1~norse1");
+
+    on_progress(format!("Downloading {asset_name} ({tag_name})..."));
+    let tarball_path = staging_dir.join(&asset_name);
+    let dl_cmd = cachyos_mirror::curl_fetch_to_file_cmd(
+        &dl_url,
+        &tarball_path,
+        64 * 1024 * 1024,
+        LACT_DOWNLOAD_TIMEOUT,
+    )?;
+    let dl_out = runner
+        .run(&dl_cmd)
+        .map_err(|e| format!("Could not start MangoHud tarball download: {e}"))?;
+    if dl_out.timed_out || !dl_out.success() {
+        return Err(format!(
+            "Failed to download MangoHud tarball {}: {}",
+            asset_name,
+            dl_out.stderr_text().trim()
+        ));
+    }
+
+    let extract_dir = staging_dir.join("mangohud-gh-extracted");
+    safe_extract_tarball(runner, &tarball_path, &extract_dir)?;
+
+    let mut all_files = Vec::new();
+    collect_regular_files_sorted(&extract_dir, &extract_dir, &mut all_files)?;
+    if all_files.is_empty() {
+        return Err("Extracted MangoHud GitHub archive contained no regular files.".to_owned());
+    }
+
+    let mut max_glibc: Option<GlibcVersion> = None;
+    let mut binaries: Vec<BundleFile> = Vec::new();
+    let mut private_libs: Vec<BundleFile> = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+
+    for (rel, full_path) in all_files {
+        let rel_str = rel.to_string_lossy();
+        let bytes = fs::read(&full_path)
+            .map_err(|e| format!("Failed to read {}: {e}", full_path.display()))?;
+        let is_elf = bytes.len() >= 6 && &bytes[0..4] == b"\x7fELF";
+        let is_elf32 = is_elf && bytes[4] == 1;
+        let is_elf64 = is_elf && bytes[4] == 2 && bytes[5] == 1;
+        if is_elf32 {
+            // private_bundle inspects ELF64 dynamic headers; skip 32-bit sidecars in /opt bundle.
+            continue;
+        }
+        if is_elf64 {
+            let abi = cachyos::parse_elf64_abi_requirements(&bytes)?;
+            if let Some(req) = distro::max_glibc_from_tags(&abi.version_needs) {
+                max_glibc = Some(max_glibc.map_or(req, |cur| cur.max(req)));
+            }
+        }
+
+        let Some(fname) = full_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower_rel = rel_str.to_ascii_lowercase();
+        if lower_rel.contains("lib32") || lower_rel.contains("i386") {
+            continue;
+        }
+
+        if (lower_rel.contains("/bin/") || lower_rel.starts_with("bin/"))
+            && MANGOHUD_BIN_NAMES.contains(&fname)
+        {
+            let install_path = format!("{}/bin/{fname}", spec.opt_prefix);
+            if seen_paths.insert(install_path.clone()) {
+                let contents = if fname == "mangohud" && !is_elf {
+                    let text = String::from_utf8_lossy(&bytes);
+                    text.replace("/usr/$LIB/mangohud", &format!("{}/lib", spec.opt_prefix))
+                        .replace("/usr/\\$LIB/mangohud", &format!("{}/lib", spec.opt_prefix))
+                        .replace("/usr/lib/mangohud", &format!("{}/lib", spec.opt_prefix))
+                        .into_bytes()
+                } else {
+                    bytes
+                };
+                binaries.push(BundleFile {
+                    install_path,
+                    contents,
+                    mode: 0o755,
+                });
+            }
+        } else if fname.contains(".so") && !private_bundle::is_base_system_abi_lib(fname) {
+            let install_path = format!("{}/lib/{fname}", spec.opt_prefix);
+            if seen_paths.insert(install_path.clone()) {
+                private_libs.push(BundleFile {
+                    install_path,
+                    contents: bytes,
+                    mode: 0o644,
+                });
+            }
+        } else if lower_rel.contains("implicit_layer.d") && fname.ends_with(".json") {
+            let install_path = format!("{}/share/vulkan/implicit_layer.d/{fname}", spec.opt_prefix);
+            if seen_paths.insert(install_path.clone()) {
+                let rewritten = String::from_utf8_lossy(&bytes)
+                    .replace(
+                        "/usr/lib/mangohud/libMangoHud.so",
+                        &format!("{}/lib/libMangoHud.so", spec.opt_prefix),
+                    )
+                    .replace(
+                        "/usr/$LIB/mangohud/libMangoHud.so",
+                        &format!("{}/lib/libMangoHud.so", spec.opt_prefix),
+                    )
+                    .into_bytes();
+                binaries.push(BundleFile {
+                    install_path,
+                    contents: rewritten,
+                    mode: 0o644,
+                });
+            }
+        }
+    }
+
+    if !binaries
+        .iter()
+        .any(|b| b.install_path == format!("{}/bin/mangohud", spec.opt_prefix))
+    {
+        return Err("Extracted MangoHud GitHub archive is missing bin/mangohud.".to_owned());
+    }
+
+    if !curated_apps::mangohud_opt_bundle_compatible_with_host(profile, max_glibc) {
+        return Err(format!(
+            "MangoHud GitHub release ({tag_name}) requires {} which is incompatible with {} ({}) glibc ABI.",
+            max_glibc
+                .map(|g| format!("GLIBC_{g}"))
+                .unwrap_or_else(|| "unknown GLIBC".to_owned()),
+            profile.kind.display_name(),
+            profile.base.slug()
+        ));
+    }
+
+    let bundle_spec = curated_apps::mangohud_private_bundle_spec(
+        profile,
+        &deb_ver,
+        "amd64",
+        max_glibc,
+        binaries,
+        private_libs,
+    )
+    .map_err(|e| e.to_string())?;
+    let deb_bytes = private_bundle::stage_private_bundle_deb(&bundle_spec, &FootprintIndex::new())
+        .map_err(|e| e.to_string())?;
+
+    let out_dir = staging_dir.join("debs");
+    ensure_private_dir_no_symlink(&out_dir, true)?;
+    let deb_path = out_dir.join(format!("{}_{deb_ver}_amd64.deb", spec.bundle_pkg_name));
+    fs::write(&deb_path, &deb_bytes)
+        .map_err(|e| format!("Failed to write {}: {e}", deb_path.display()))?;
+    ensure_local_deb_mode_0644(&deb_path)?;
+    let sha256 = debbuild::sha256_bytes(&deb_bytes);
+    Ok((deb_path, sha256, tag_name))
+}
+
+fn install_mangohud_native_apt_sync(
+    runner: &dyn CommandRunner,
+    respect_gate: bool,
+    on_progress: &mut dyn FnMut(String),
+    fallback_note: Option<&str>,
+) -> HelperRunOutcome {
+    if !apt_package_available(runner, "mangohud") {
+        let base_msg = "Native APT package 'mangohud' was not found in configured repositories.";
+        let msg = match fallback_note {
+            Some(note) => format!("{note} {base_msg}"),
+            None => base_msg.to_owned(),
+        };
+        return failed_helper_outcome(HelperVerb::Install, msg, Vec::new());
+    }
+    let mut packages = vec!["mangohud".to_owned()];
+    if detect_i386_foreign_arch(runner) && apt_package_available(runner, "mangohud:i386") {
+        packages.push("mangohud:i386".to_owned());
+    }
+    if let Some(note) = fallback_note {
+        on_progress(format!(
+            "{note} Falling back to native APT ({})...",
+            packages.join(", ")
+        ));
+    } else {
+        on_progress(format!(
+            "Installing native APT MangoHud ({})...",
+            packages.join(", ")
+        ));
+    }
+    let req = HelperRequest::Install {
+        packages,
+        allow_mixed_archives: false,
+    };
+    run_helper_sync(runner, &req, respect_gate)
+}
+
+/// Unprivileged 1-click MangoHud install flow for the detected host distribution via
+/// [`install_curated_mangohud_for_distro_sync`].
 pub fn install_curated_mangohud_sync(
     runner: &dyn CommandRunner,
     cpu_level: CpuLevel,
@@ -3601,6 +5945,84 @@ pub fn install_curated_mangohud_sync(
     respect_gate: bool,
     on_progress: &mut dyn FnMut(String),
 ) -> HelperRunOutcome {
+    let profile = DistroProfile::detect(&SysRoot::real());
+    install_curated_mangohud_for_distro_sync(
+        runner,
+        &profile,
+        cpu_level,
+        keyring_path,
+        staging_dir,
+        respect_gate,
+        on_progress,
+    )
+}
+
+/// Distro-aware MangoHud 1-click install flow (PPA-free, ABI-safe):
+/// * **Pure Debian Sid:** GPG-verified CachyOS/multilib repack path.
+/// * **Bookworm / LMDE 6 / Devuan 5 / Ubuntu 22.04:** strictly native APT multiarch (`mangohud` + `mangohud:i386`).
+/// * **Debian 13 / Testing / MX 25 / LMDE 7 / Devuan 6 / Ubuntu 24.04-26.10 / Mint / Pop!_OS:**
+///   fetches upstream `flightlessmango/MangoHud` GitHub tarball, verifies 64-bit ELF `GLIBC_*`
+///   compatibility against host `libc.so.6`, packages `/opt/norse-apps/mangohud` into
+///   `norse-app-mangohud_<ver>-1~norse1_amd64.deb`, and falls back cleanly to native APT on error
+///   or glibc incompatibility.
+pub fn install_curated_mangohud_for_distro_sync(
+    runner: &dyn CommandRunner,
+    profile: &DistroProfile,
+    cpu_level: CpuLevel,
+    keyring_path: &Path,
+    staging_dir: &Path,
+    respect_gate: bool,
+    on_progress: &mut dyn FnMut(String),
+) -> HelperRunOutcome {
+    let policy = curated_apps::resolve_mangohud_policy(profile);
+    if let debian_update_core::shield::ShieldVerdict::HardBlock { reason, .. } = &policy.verdict {
+        return failed_helper_outcome(HelperVerb::Install, reason.clone(), Vec::new());
+    }
+
+    if !curated_apps::mangohud_arch_repack_permitted(profile) {
+        if policy.delivery_method == DeliveryMethod::NativeArchiveOnly {
+            return install_mangohud_native_apt_sync(runner, respect_gate, on_progress, None);
+        }
+
+        if respect_gate {
+            let root = live_gate_root();
+            if !is_helper_verb_open(HelperVerb::InstallLocalDeb, &root) {
+                let msg = format!(
+                    "MangoHud 1-click install is ready, but privileged execution is currently in read-only mode ({}).",
+                    gate_closed_message(HelperVerb::InstallLocalDeb)
+                );
+                return HelperRunOutcome {
+                    verb: HelperVerb::InstallLocalDeb,
+                    exit: HelperExitKind::GateClosed(msg.clone()),
+                    events: Vec::new(),
+                    stderr: msg,
+                };
+            }
+        }
+
+        match stage_mangohud_github_opt_deb(runner, profile, staging_dir, on_progress) {
+            Ok((deb_path, sha256, tag_name)) => {
+                on_progress(format!(
+                    "Installing SHA-256 verified norse-app-mangohud ({tag_name})..."
+                ));
+                let deb_req = HelperRequest::InstallLocalDeb {
+                    deb_path,
+                    sha256,
+                    allow_mixed_archives: false,
+                };
+                return run_helper_sync(runner, &deb_req, respect_gate);
+            }
+            Err(reason) => {
+                return install_mangohud_native_apt_sync(
+                    runner,
+                    respect_gate,
+                    on_progress,
+                    Some(&reason),
+                );
+            }
+        }
+    }
+
     if respect_gate {
         let root = live_gate_root();
         if !is_helper_verb_open(HelperVerb::InstallLocalDeb, &root) {
@@ -3707,6 +6129,7 @@ pub fn install_curated_mangohud_sync(
     let deb_req = HelperRequest::InstallLocalDeb {
         deb_path: built.path,
         sha256: built.sha256,
+        allow_mixed_archives: false,
     };
     run_helper_sync(runner, &deb_req, respect_gate)
 }
@@ -3747,16 +6170,29 @@ pub fn sanitize_arch_version_for_deb(raw: &str) -> Result<String, String> {
     Ok(cleaned)
 }
 
-/// Read-only check for whether a package name is present in the configured Debian APT cache via
-/// `/usr/bin/apt-cache show -- <pkg>`.
+/// Read-only check for whether a package name (with optional `:arch` suffix such as `:i386`)
+/// is present in the configured Debian APT cache via `/usr/bin/apt-cache show -- <pkg>`.
 pub fn apt_package_available(runner: &dyn CommandRunner, pkg: &str) -> bool {
     let clean = pkg.trim();
-    if clean.is_empty()
-        || clean.starts_with('-')
-        || clean.len() > 128
-        || !clean
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
+    if clean.is_empty() || clean.starts_with('-') || clean.len() > 128 {
+        return false;
+    }
+    let (base, arch_opt) = match clean.split_once(':') {
+        Some((b, a)) => (b, Some(a)),
+        None => (clean, None),
+    };
+    if base.len() < 2
+        || !base.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.')
+        })
+    {
+        return false;
+    }
+    if let Some(arch) = arch_opt
+        && (arch.is_empty()
+            || !arch
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
     {
         return false;
     }
@@ -3826,7 +6262,8 @@ fn download_verify_and_extract_cachyos_pkg(
         &pkg.name,
     )?;
 
-    let resolved_keyring = cachyos::resolve_or_materialize_cachyos_keyring(keyring_path, staging_dir)?;
+    let resolved_keyring =
+        cachyos::resolve_or_materialize_cachyos_keyring(keyring_path, staging_dir)?;
     let signed = [SignedArtifact {
         keyring: resolved_keyring.as_path(),
         sig_path: sig_path.as_path(),
@@ -3852,8 +6289,8 @@ fn collect_regular_files_sorted(
         .map_err(|e| format!("Failed to read directory {}: {e}", dir.display()))?;
     let mut children = Vec::new();
     for entry in entries {
-        let entry = entry
-            .map_err(|e| format!("Failed to iterate directory {}: {e}", dir.display()))?;
+        let entry =
+            entry.map_err(|e| format!("Failed to iterate directory {}: {e}", dir.display()))?;
         children.push(entry.path());
     }
     children.sort();
@@ -3868,7 +6305,12 @@ fn collect_regular_files_sorted(
         } else if meta.is_file() {
             let rel = path
                 .strip_prefix(base)
-                .map_err(|e| format!("Failed to compute relative path for {}: {e}", path.display()))?
+                .map_err(|e| {
+                    format!(
+                        "Failed to compute relative path for {}: {e}",
+                        path.display()
+                    )
+                })?
                 .to_path_buf();
             out.push((rel, path));
         }
@@ -3923,8 +6365,8 @@ pub fn build_scx_scheds_deb(
             if !name.starts_with("scx_") {
                 continue;
             }
-            let bytes = fs::read(&path)
-                .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+            let bytes =
+                fs::read(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
             if bytes.is_empty() {
                 continue;
             }
@@ -3965,8 +6407,8 @@ pub fn build_scx_scheds_deb(
             {
                 continue;
             }
-            let bytes = fs::read(&path)
-                .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+            let bytes =
+                fs::read(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
             spec.add_file(format!("/usr/lib/systemd/system/{name}"), bytes, 0o644)
                 .map_err(|e| e.to_string())?;
         }
@@ -3988,8 +6430,8 @@ pub fn build_scx_scheds_deb(
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let bytes = fs::read(&path)
-                .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+            let bytes =
+                fs::read(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
             spec.add_file(format!("/etc/default/{name}"), bytes, 0o644)
                 .map_err(|e| e.to_string())?;
         }
@@ -4004,10 +6446,8 @@ pub fn build_scx_scheds_deb(
         .map_err(|e| format!("Failed to build {SCX_SCHEDS_NORSE_DEB_NAME}: {e}"))
 }
 
-/// Unprivileged 1-click SCX Schedulers (`scx`) install flow:
-/// prefers Debian APT `scx` if available, otherwise stages `scx-scheds` unprivileged from CachyOS
-/// with `.db` SHA-256 + pinned `gpgv` verification, repackages it as `scx-scheds-norse`, and
-/// installs via `HelperRequest::InstallLocalDeb`.
+/// Unprivileged 1-click SCX Schedulers (`scx`) install flow for the detected host distribution
+/// via [`install_curated_scx_for_distro_sync`].
 pub fn install_curated_scx_sync(
     runner: &dyn CommandRunner,
     cpu_level: CpuLevel,
@@ -4016,17 +6456,85 @@ pub fn install_curated_scx_sync(
     respect_gate: bool,
     on_progress: &mut dyn FnMut(String),
 ) -> HelperRunOutcome {
+    let root = SysRoot::real();
+    let profile = DistroProfile::detect(&root);
+    install_curated_scx_for_distro_sync(
+        runner,
+        &root,
+        &profile,
+        cpu_level,
+        keyring_path,
+        staging_dir,
+        respect_gate,
+        on_progress,
+    )
+}
+
+/// Distro-aware SCX Schedulers (`scx`) install flow:
+/// * Refuses immediately with `system76-scheduler-conflict` when `profile.system76_scheduler_present`.
+/// * Prefers native APT `scx` when available.
+/// * Before falling back to CachyOS `scx-scheds`, checks `probe_sched_ext_support(root)` and
+///   host `GLIBC` compatibility (`CACHYOS_MIN_HOST_GLIBC` + ELF64 `parse_elf64_abi_requirements`).
+#[allow(clippy::too_many_arguments)]
+pub fn install_curated_scx_for_distro_sync(
+    runner: &dyn CommandRunner,
+    root: &SysRoot,
+    profile: &DistroProfile,
+    cpu_level: CpuLevel,
+    keyring_path: &Path,
+    staging_dir: &Path,
+    respect_gate: bool,
+    on_progress: &mut dyn FnMut(String),
+) -> HelperRunOutcome {
+    if profile.system76_scheduler_present {
+        return failed_helper_outcome(
+            HelperVerb::Install,
+            format!(
+                "Refused (system76-scheduler-conflict): {} runs system76-scheduler; installing scx causes competing CPU scheduler policies.",
+                profile.kind.display_name()
+            ),
+            Vec::new(),
+        );
+    }
+
     if apt_package_available(runner, "scx") {
         on_progress("Installing Debian APT package scx...".to_owned());
         let apt_req = HelperRequest::Install {
             packages: vec!["scx".to_owned()],
+            allow_mixed_archives: false,
         };
         return run_helper_sync(runner, &apt_req, respect_gate);
     }
 
+    let sched_ext = curated::probe_sched_ext_support(root);
+    if !sched_ext.available {
+        return failed_helper_outcome(
+            HelperVerb::InstallLocalDeb,
+            format!(
+                "SCX Schedulers require kernel sched_ext support (CONFIG_SCHED_CLASS_EXT=y), which was not detected ({}).",
+                sched_ext.summary
+            ),
+            Vec::new(),
+        );
+    }
+
+    if let Some(host_glibc) = profile.abi.max_glibc_amd64
+        && host_glibc < CACHYOS_MIN_HOST_GLIBC
+    {
+        return failed_helper_outcome(
+            HelperVerb::InstallLocalDeb,
+            format!(
+                "Refusing CachyOS scx-scheds fallback: host {} ({}) GLIBC_{host_glibc} is below minimum GLIBC_{CACHYOS_MIN_HOST_GLIBC}.",
+                profile.kind.display_name(),
+                profile.base.slug()
+            ),
+            Vec::new(),
+        );
+    }
+
     if respect_gate {
-        let root = live_gate_root();
-        if !is_helper_verb_open(HelperVerb::InstallLocalDeb, &root) {
+        let gate_root = live_gate_root();
+        if !is_helper_verb_open(HelperVerb::InstallLocalDeb, &gate_root) {
             let msg = format!(
                 "SCX Schedulers 1-click install is ready, but privileged execution is currently in read-only mode ({}).",
                 gate_closed_message(HelperVerb::InstallLocalDeb)
@@ -4083,6 +6591,27 @@ pub fn install_curated_scx_sync(
         Err(err) => return failed_helper_outcome(HelperVerb::InstallLocalDeb, err, Vec::new()),
     };
 
+    if let Some(host_glibc) = profile.abi.max_glibc_amd64 {
+        match inspect_tree_elf64_max_glibc(&extracted_root) {
+            Ok(Some(req)) if req > host_glibc => {
+                return failed_helper_outcome(
+                    HelperVerb::InstallLocalDeb,
+                    format!(
+                        "Refusing CachyOS scx-scheds ({}): requires GLIBC_{req}, but host {} ({}) provides GLIBC_{host_glibc}.",
+                        pkg.version,
+                        profile.kind.display_name(),
+                        profile.base.slug()
+                    ),
+                    Vec::new(),
+                );
+            }
+            Err(err) => {
+                return failed_helper_outcome(HelperVerb::InstallLocalDeb, err, Vec::new());
+            }
+            _ => {}
+        }
+    }
+
     on_progress(format!(
         "Packaging verified scx-scheds {} into local Debian .deb...",
         pkg.version
@@ -4104,6 +6633,7 @@ pub fn install_curated_scx_sync(
     let deb_req = HelperRequest::InstallLocalDeb {
         deb_path: built.path,
         sha256: built.sha256,
+        allow_mixed_archives: false,
     };
     run_helper_sync(runner, &deb_req, respect_gate)
 }
@@ -4173,11 +6703,8 @@ pub fn build_cachyos_ananicy_rules_deb(
         .map_err(|e| format!("Failed to build {CACHYOS_ANANICY_RULES_NORSE_DEB_NAME}: {e}"))
 }
 
-/// Unprivileged 1-click Ananicy-Cpp + CachyOS rules staging & install flow:
-/// verifies `ananicy-cpp` is available in Debian APT, stages `cachyos-ananicy-rules` unprivileged
-/// from CachyOS `x86_64/cachyos` with `.db` SHA-256 + pinned `gpgv`, builds
-/// `cachyos-ananicy-rules-norse_<ver>_all.deb`, then installs via `HelperRequest::Install` +
-/// `HelperRequest::InstallLocalDeb`.
+/// Unprivileged 1-click Ananicy-Cpp + CachyOS rules staging & install flow for the detected
+/// host distribution via [`install_curated_ananicy_for_distro_sync`].
 pub fn install_curated_ananicy_sync(
     runner: &dyn CommandRunner,
     cpu_level: CpuLevel,
@@ -4186,6 +6713,40 @@ pub fn install_curated_ananicy_sync(
     respect_gate: bool,
     on_progress: &mut dyn FnMut(String),
 ) -> HelperRunOutcome {
+    let profile = DistroProfile::detect(&SysRoot::real());
+    install_curated_ananicy_for_distro_sync(
+        runner,
+        &profile,
+        cpu_level,
+        keyring_path,
+        staging_dir,
+        respect_gate,
+        on_progress,
+    )
+}
+
+/// Distro-aware Ananicy-Cpp + CachyOS rules staging & install flow.
+/// Refuses immediately with `system76-scheduler-conflict` when `profile.system76_scheduler_present`.
+pub fn install_curated_ananicy_for_distro_sync(
+    runner: &dyn CommandRunner,
+    profile: &DistroProfile,
+    cpu_level: CpuLevel,
+    keyring_path: &Path,
+    staging_dir: &Path,
+    respect_gate: bool,
+    on_progress: &mut dyn FnMut(String),
+) -> HelperRunOutcome {
+    if profile.system76_scheduler_present {
+        return failed_helper_outcome(
+            HelperVerb::Install,
+            format!(
+                "Refused (system76-scheduler-conflict): {} runs system76-scheduler; installing ananicy-cpp causes competing process scheduler policies.",
+                profile.kind.display_name()
+            ),
+            Vec::new(),
+        );
+    }
+
     if respect_gate {
         let root = live_gate_root();
         for verb in [HelperVerb::Install, HelperVerb::InstallLocalDeb] {
@@ -4263,6 +6824,7 @@ pub fn install_curated_ananicy_sync(
     on_progress("Installing Debian APT package ananicy-cpp...".to_owned());
     let apt_req = HelperRequest::Install {
         packages: vec!["ananicy-cpp".to_owned()],
+        allow_mixed_archives: false,
     };
     let apt_outcome = run_helper_sync(runner, &apt_req, respect_gate);
     all_events.extend(apt_outcome.events.iter().cloned());
@@ -4281,6 +6843,7 @@ pub fn install_curated_ananicy_sync(
     let deb_req = HelperRequest::InstallLocalDeb {
         deb_path: built.path,
         sha256: built.sha256,
+        allow_mixed_archives: false,
     };
     let mut deb_outcome = run_helper_sync(runner, &deb_req, respect_gate);
     all_events.extend(deb_outcome.events);
@@ -4352,8 +6915,12 @@ impl CachyosCuratedApp {
     const fn deb_summary(self) -> &'static str {
         match self {
             Self::GOverlay => "Graphical overlay manager for MangoHud and vkBasalt (CachyOS)",
-            Self::FaugusLauncher => "Lightweight Windows game launcher using UMU and Proton (CachyOS)",
-            Self::HeroicGamesLauncher => "Native launcher for Epic, GOG, and Amazon Games (CachyOS)",
+            Self::FaugusLauncher => {
+                "Lightweight Windows game launcher using UMU and Proton (CachyOS)"
+            }
+            Self::HeroicGamesLauncher => {
+                "Native launcher for Epic, GOG, and Amazon Games (CachyOS)"
+            }
             Self::Lutris => "Open gaming platform for Wine, Proton, and emulators (CachyOS)",
             Self::ProtonPlus => "Compatibility tool manager for Proton and Wine builds (CachyOS)",
         }
@@ -4419,9 +6986,7 @@ fn collect_cachyos_tree_entries(
     use std::os::unix::fs::PermissionsExt;
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("Failed to read directory {}: {e}", dir.display()))?;
-    let mut children: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .collect();
+    let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
     children.sort();
     for path in children {
         let meta = fs::symlink_metadata(&path)
@@ -4442,7 +7007,11 @@ fn collect_cachyos_tree_entries(
             collect_cachyos_tree_entries(base, &path, files, symlinks)?;
         } else if meta.is_file() {
             let raw_mode = meta.permissions().mode();
-            let mode = if (raw_mode & 0o111) != 0 { 0o755 } else { 0o644 };
+            let mode = if (raw_mode & 0o111) != 0 {
+                0o755
+            } else {
+                0o644
+            };
             files.push((rel, path, mode));
         }
     }
@@ -4523,9 +7092,352 @@ pub fn build_cachyos_curated_app_deb(
         .map_err(|e| format!("Failed to build {} .deb: {e}", app.deb_name()))
 }
 
-/// Unprivileged 1-click CachyOS curated app install flow: fetches tier-locked CachyOS repo indexes,
-/// downloads & GPG+SHA-256 verifies the package, repackages it into a local Debian `.deb`, and
-/// installs it via `HelperRequest::InstallLocalDeb`.
+fn check_local_deb_host_glibc_compat(
+    runner: &dyn CommandRunner,
+    deb_path: &Path,
+    profile: &DistroProfile,
+    staging_dir: &Path,
+) -> Result<(), String> {
+    let Some(host_glibc) = profile.abi.max_glibc_amd64 else {
+        return Ok(());
+    };
+    let inspect_dir = staging_dir.join("deb-abi-inspect");
+    let _ = fs::remove_dir_all(&inspect_dir);
+    ensure_private_dir_no_symlink(&inspect_dir, true)?;
+    let deb_str = deb_path
+        .to_str()
+        .ok_or_else(|| "Non-UTF-8 .deb path.".to_owned())?;
+    let dir_str = inspect_dir
+        .to_str()
+        .ok_or_else(|| "Non-UTF-8 inspect directory path.".to_owned())?;
+    let extract_cmd = Cmd::parsed(DPKG_DEB_BIN)
+        .args(["-x", "--", deb_str, dir_str])
+        .timeout(Duration::from_secs(60));
+    let Ok(out) = runner.run(&extract_cmd) else {
+        let _ = fs::remove_dir_all(&inspect_dir);
+        return Ok(());
+    };
+    if !out.success() {
+        let _ = fs::remove_dir_all(&inspect_dir);
+        return Ok(());
+    }
+    let res = match inspect_tree_elf64_max_glibc(&inspect_dir)? {
+        Some(req) if req > host_glibc => Err(format!(
+            "Refusing {}: requires GLIBC_{req}, which exceeds {} ({}) host GLIBC_{host_glibc}.",
+            deb_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("package.deb"),
+            profile.kind.display_name(),
+            profile.base.slug()
+        )),
+        _ => Ok(()),
+    };
+    let _ = fs::remove_dir_all(&inspect_dir);
+    res
+}
+
+fn install_github_vendor_deb_sync(
+    runner: &dyn CommandRunner,
+    profile: &DistroProfile,
+    spec: &CuratedGitHubUpdateSpec,
+    staging_dir: &Path,
+    respect_gate: bool,
+    on_progress: &mut dyn FnMut(String),
+) -> HelperRunOutcome {
+    if respect_gate {
+        let root = live_gate_root();
+        if !is_helper_verb_open(HelperVerb::InstallLocalDeb, &root) {
+            let msg = format!(
+                "{} install is ready, but privileged execution is currently in read-only mode ({}).",
+                spec.display_name,
+                gate_closed_message(HelperVerb::InstallLocalDeb)
+            );
+            return HelperRunOutcome {
+                verb: HelperVerb::InstallLocalDeb,
+                exit: HelperExitKind::GateClosed(msg.clone()),
+                events: Vec::new(),
+                stderr: msg,
+            };
+        }
+    }
+
+    on_progress(format!(
+        "Checking latest {} release on GitHub...",
+        spec.display_name
+    ));
+    let json = match fetch_github_release_json(runner, spec.releases_api_url, spec.allowed_hosts) {
+        Ok(j) => j,
+        Err(err) => return failed_helper_outcome(HelperVerb::InstallLocalDeb, err, Vec::new()),
+    };
+
+    let asset = match select_github_deb_asset(&json, spec.asset_match_patterns, spec.allowed_hosts)
+    {
+        Ok(a) => a,
+        Err(err) => return failed_helper_outcome(HelperVerb::InstallLocalDeb, err, Vec::new()),
+    };
+
+    on_progress(format!(
+        "Downloading {} {} ({})...",
+        spec.display_name, asset.tag_name, asset.asset_name
+    ));
+    let deb_path = staging_dir.join(&asset.asset_name);
+    let dl_cmd = match cachyos_mirror::curl_fetch_to_file_cmd(
+        &asset.download_url,
+        &deb_path,
+        spec.max_download_bytes,
+        LACT_DOWNLOAD_TIMEOUT,
+    ) {
+        Ok(c) => c,
+        Err(err) => return failed_helper_outcome(HelperVerb::InstallLocalDeb, err, Vec::new()),
+    };
+    let dl_out = match runner.run(&dl_cmd) {
+        Ok(o) => o,
+        Err(err) => {
+            return failed_helper_outcome(
+                HelperVerb::InstallLocalDeb,
+                format!("Could not start {} .deb download: {err}", spec.display_name),
+                Vec::new(),
+            );
+        }
+    };
+    if dl_out.timed_out || !dl_out.success() {
+        return failed_helper_outcome(
+            HelperVerb::InstallLocalDeb,
+            format!(
+                "Failed to download {} ({}): {}",
+                spec.display_name,
+                asset.asset_name,
+                dl_out.stderr_text().trim()
+            ),
+            Vec::new(),
+        );
+    }
+
+    if spec.check_host_glibc_elf
+        && let Err(err) = check_local_deb_host_glibc_compat(runner, &deb_path, profile, staging_dir)
+    {
+        return failed_helper_outcome(HelperVerb::InstallLocalDeb, err, Vec::new());
+    }
+
+    let (sha256, bytes) = match debbuild::sha256_file(&deb_path, spec.max_download_bytes) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return failed_helper_outcome(
+                HelperVerb::InstallLocalDeb,
+                format!(
+                    "Failed to hash downloaded {} .deb: {err}",
+                    spec.display_name
+                ),
+                Vec::new(),
+            );
+        }
+    };
+    if bytes == 0 {
+        return failed_helper_outcome(
+            HelperVerb::InstallLocalDeb,
+            format!(
+                "Downloaded {} package {} is empty.",
+                spec.display_name, asset.asset_name
+            ),
+            Vec::new(),
+        );
+    }
+    if let Err(err) = ensure_local_deb_mode_0644(&deb_path) {
+        return failed_helper_outcome(HelperVerb::InstallLocalDeb, err, Vec::new());
+    }
+
+    on_progress(format!(
+        "Installing SHA-256 verified {} {} ({})...",
+        spec.display_name, asset.tag_name, asset.asset_name
+    ));
+    let deb_req = HelperRequest::InstallLocalDeb {
+        deb_path,
+        sha256,
+        allow_mixed_archives: false,
+    };
+    run_helper_sync(runner, &deb_req, respect_gate)
+}
+
+/// Distro-aware PPA-free GitHub Releases installer for curated applications (`lact`, `mangohud`,
+/// `heroic`, `faugus-launcher`, `lutris`, `goverlay`).
+pub fn install_curated_github_app_sync(
+    runner: &dyn CommandRunner,
+    profile: &DistroProfile,
+    spec: &CuratedGitHubUpdateSpec,
+    staging_dir: &Path,
+    respect_gate: bool,
+    on_progress: &mut dyn FnMut(String),
+) -> HelperRunOutcome {
+    install_curated_github_app_with_progress(
+        runner,
+        profile,
+        spec,
+        staging_dir,
+        respect_gate,
+        None,
+        on_progress,
+    )
+}
+
+fn install_curated_github_app_with_progress(
+    runner: &dyn CommandRunner,
+    profile: &DistroProfile,
+    spec: &CuratedGitHubUpdateSpec,
+    staging_dir: &Path,
+    respect_gate: bool,
+    tx: Option<&Sender<ActionEvent>>,
+    on_progress: &mut dyn FnMut(String),
+) -> HelperRunOutcome {
+    let speed_watcher =
+        StagingSpeedWatcherGuard::start(staging_dir, &[".deb", ".tar.gz", ".tar.xz"], tx);
+    let out = match spec.id {
+        "lact" => install_curated_lact_for_distro_sync(
+            runner,
+            profile,
+            staging_dir,
+            respect_gate,
+            on_progress,
+        ),
+        "mangohud" => install_curated_mangohud_for_distro_sync(
+            runner,
+            profile,
+            CpuLevel::Baseline,
+            Path::new(DEFAULT_CACHYOS_KEYRING),
+            staging_dir,
+            respect_gate,
+            on_progress,
+        ),
+        _ => match spec.asset_kind {
+            CuratedGitHubAssetKind::VendorDeb => install_github_vendor_deb_sync(
+                runner,
+                profile,
+                spec,
+                staging_dir,
+                respect_gate,
+                on_progress,
+            ),
+            CuratedGitHubAssetKind::PrivateOptTarball => {
+                if let Some(apt_pkg) = spec.native_apt_pkg_name
+                    && apt_package_available(runner, apt_pkg)
+                {
+                    on_progress(format!(
+                        "Installing native APT package {apt_pkg} for {}...",
+                        spec.display_name
+                    ));
+                    let req = HelperRequest::Install {
+                        packages: vec![apt_pkg.to_owned()],
+                        allow_mixed_archives: false,
+                    };
+                    return run_helper_sync(runner, &req, respect_gate);
+                }
+
+                // Check if upstream release also attaches a .deb before refusing/guiding.
+                if let Ok(json) =
+                    fetch_github_release_json(runner, spec.releases_api_url, spec.allowed_hosts)
+                    && select_github_deb_asset(&json, &[".deb"], spec.allowed_hosts).is_ok()
+                {
+                    let deb_spec = CuratedGitHubUpdateSpec {
+                        asset_kind: CuratedGitHubAssetKind::VendorDeb,
+                        asset_match_patterns: &[".deb"],
+                        ..*spec
+                    };
+                    return install_github_vendor_deb_sync(
+                        runner,
+                        profile,
+                        &deb_spec,
+                        staging_dir,
+                        respect_gate,
+                        on_progress,
+                    );
+                }
+
+                let guidance = match spec.id {
+                    "lutris" => "Lutris has no official GitHub .deb in the latest release and native APT 'lutris' is unavailable; install via Flathub (`flatpak install --system flathub net.lutris.Lutris`).".to_owned(),
+                    "goverlay" => format!(
+                        "Refusing unverified binary repack of {} on {} ({}): native APT 'goverlay' is unavailable and host Qt6/glibc ABI must be respected.",
+                        spec.display_name,
+                        profile.kind.display_name(),
+                        profile.base.slug()
+                    ),
+                    _ => format!(
+                        "No compatible .deb or native APT package found for {}.",
+                        spec.display_name
+                    ),
+                };
+                failed_helper_outcome(HelperVerb::InstallLocalDeb, guidance, Vec::new())
+            }
+        },
+    };
+    if let Some(w) = speed_watcher {
+        w.finish();
+    }
+    out
+}
+
+/// Upgrades installed curated GitHub-delivered apps (such as LACT, MangoHud bundle, Heroic,
+/// Faugus Launcher, or Lutris) that have newer GitHub Releases available.
+pub fn upgrade_curated_github_apps_sync(
+    runner: &dyn CommandRunner,
+    profile: &DistroProfile,
+    updates: &[CuratedAppUpdateInfo],
+    respect_gate: bool,
+    on_progress: &mut dyn FnMut(String),
+) -> Option<HelperRunOutcome> {
+    upgrade_curated_github_apps_with_progress(
+        runner,
+        profile,
+        updates,
+        respect_gate,
+        None,
+        on_progress,
+    )
+}
+
+fn upgrade_curated_github_apps_with_progress(
+    runner: &dyn CommandRunner,
+    profile: &DistroProfile,
+    updates: &[CuratedAppUpdateInfo],
+    respect_gate: bool,
+    tx: Option<&Sender<ActionEvent>>,
+    on_progress: &mut dyn FnMut(String),
+) -> Option<HelperRunOutcome> {
+    let mut last_outcome = None;
+    for item in updates {
+        let Some(spec) = curated_apps::find_curated_github_update_spec(&item.id) else {
+            continue;
+        };
+        on_progress(format!(
+            "Updating {} from {} to {}...",
+            item.display_name, item.installed_version, item.available_version
+        ));
+        let out = match create_private_temp_staging(&format!("curated-upd-{}", item.id)) {
+            Ok(staging) => {
+                let res = install_curated_github_app_with_progress(
+                    runner,
+                    profile,
+                    spec,
+                    &staging,
+                    respect_gate,
+                    tx,
+                    on_progress,
+                );
+                let _ = fs::remove_dir_all(&staging);
+                res
+            }
+            Err(err) => failed_helper_outcome(HelperVerb::InstallLocalDeb, err, Vec::new()),
+        };
+        let failed = out.exit != HelperExitKind::Succeeded;
+        last_outcome = Some(out);
+        if failed {
+            break;
+        }
+    }
+    last_outcome
+}
+
+/// Unprivileged 1-click curated app install flow for the detected host distribution via
+/// [`install_curated_cachyos_app_for_distro_sync`].
 pub fn install_curated_cachyos_app_sync(
     runner: &dyn CommandRunner,
     app: CachyosCuratedApp,
@@ -4535,6 +7447,105 @@ pub fn install_curated_cachyos_app_sync(
     respect_gate: bool,
     on_progress: &mut dyn FnMut(String),
 ) -> HelperRunOutcome {
+    let profile = DistroProfile::detect(&SysRoot::real());
+    install_curated_cachyos_app_for_distro_sync(
+        runner,
+        &profile,
+        app,
+        cpu_level,
+        keyring_path,
+        staging_dir,
+        respect_gate,
+        on_progress,
+    )
+}
+
+/// Distro-aware curated desktop/gaming app install flow:
+/// * **Pure Debian Sid (`DebianBase::Sid`):** GPG+SHA-256 verified CachyOS repackaging.
+/// * **All other distros (Ubuntu, Mint, Pop!_OS, Debian 13/Testing, LMDE, MX, Devuan):**
+///   NEVER installs CachyOS Arch binary repacks! Routes:
+///   - `HeroicGamesLauncher` / `FaugusLauncher` / `Lutris` -> [`install_curated_github_app_sync`]
+///   - `ProtonPlus` -> Flathub `--system` Flatpak (`com.vysp3r.ProtonPlus`)
+///   - `GOverlay` -> native APT `goverlay` or clean refusal.
+#[allow(clippy::too_many_arguments)]
+pub fn install_curated_cachyos_app_for_distro_sync(
+    runner: &dyn CommandRunner,
+    profile: &DistroProfile,
+    app: CachyosCuratedApp,
+    cpu_level: CpuLevel,
+    keyring_path: &Path,
+    staging_dir: &Path,
+    respect_gate: bool,
+    on_progress: &mut dyn FnMut(String),
+) -> HelperRunOutcome {
+    if !profile.kind.is_pure_debian() || profile.base != DebianBase::Sid {
+        match app {
+            CachyosCuratedApp::HeroicGamesLauncher
+            | CachyosCuratedApp::FaugusLauncher
+            | CachyosCuratedApp::Lutris => {
+                if let Some(spec) = curated_apps::find_curated_github_update_spec(app.catalog_id())
+                {
+                    return install_curated_github_app_sync(
+                        runner,
+                        profile,
+                        spec,
+                        staging_dir,
+                        respect_gate,
+                        on_progress,
+                    );
+                }
+                return failed_helper_outcome(
+                    HelperVerb::InstallLocalDeb,
+                    format!(
+                        "No upstream GitHub delivery spec registered for {}.",
+                        app.catalog_id()
+                    ),
+                    Vec::new(),
+                );
+            }
+            CachyosCuratedApp::ProtonPlus => {
+                on_progress(
+                    "Installing ProtonPlus via Flathub (--system Flatpak com.vysp3r.ProtonPlus)..."
+                        .to_owned(),
+                );
+                return match run_flatpak_install(runner, "com.vysp3r.ProtonPlus") {
+                    Ok(_) => HelperRunOutcome {
+                        verb: HelperVerb::Install,
+                        exit: HelperExitKind::Succeeded,
+                        events: Vec::new(),
+                        stderr: String::new(),
+                    },
+                    Err(err) => failed_helper_outcome(
+                        HelperVerb::Install,
+                        format!(
+                            "ProtonPlus Flatpak (--system com.vysp3r.ProtonPlus) failed: {err}."
+                        ),
+                        Vec::new(),
+                    ),
+                };
+            }
+            CachyosCuratedApp::GOverlay => {
+                if apt_package_available(runner, "goverlay") {
+                    on_progress("Installing native APT package goverlay...".to_owned());
+                    let req = HelperRequest::Install {
+                        packages: vec!["goverlay".to_owned()],
+                        allow_mixed_archives: false,
+                    };
+                    return run_helper_sync(runner, &req, respect_gate);
+                }
+                return failed_helper_outcome(
+                    HelperVerb::InstallLocalDeb,
+                    format!(
+                        "Refusing CachyOS/Arch GOverlay binary repack outside pure Debian Sid ({} {}): host glibc/Qt6 ABI would be violated and native APT 'goverlay' is unavailable.",
+                        profile.kind.display_name(),
+                        profile.base.slug()
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
+    }
+
     if respect_gate {
         let root = live_gate_root();
         if !is_helper_verb_open(HelperVerb::InstallLocalDeb, &root) {
@@ -4624,10 +7635,14 @@ pub fn install_curated_cachyos_app_sync(
             Err(err) => return failed_helper_outcome(HelperVerb::InstallLocalDeb, err, Vec::new()),
         };
 
-    on_progress(format!("Installing SHA-256 verified {}...", app.display_name()));
+    on_progress(format!(
+        "Installing SHA-256 verified {}...",
+        app.display_name()
+    ));
     let deb_req = HelperRequest::InstallLocalDeb {
         deb_path: built.path,
         sha256: built.sha256,
+        allow_mixed_archives: false,
     };
     run_helper_sync(runner, &deb_req, respect_gate)
 }
@@ -4647,6 +7662,7 @@ pub fn validate_hyprland_barebones_packages(packages: &[String]) -> Result<(), S
     }
     let probe = HelperRequest::Install {
         packages: packages.to_vec(),
+        allow_mixed_archives: false,
     };
     helper::validate_request(&probe).map_err(|e| e.to_string())
 }
@@ -4668,6 +7684,7 @@ pub fn install_hyprland_barebones_sync(
     ));
     let req = HelperRequest::Install {
         packages: packages.to_vec(),
+        allow_mixed_archives: false,
     };
     run_helper_sync(runner, &req, respect_gate)
 }
@@ -4691,8 +7708,8 @@ pub fn build_norse_limine_bin_deb(
                 src_root.display()
             )
         })?;
-    let efi_bytes = fs::read(&efi_path)
-        .map_err(|e| format!("Failed to read {}: {e}", efi_path.display()))?;
+    let efi_bytes =
+        fs::read(&efi_path).map_err(|e| format!("Failed to read {}: {e}", efi_path.display()))?;
     if debian_update_core::limine::inspect_enrollment(&efi_bytes)
         != debian_update_core::limine::Enrollment::Unenrolled
     {
@@ -4712,8 +7729,8 @@ pub fn build_norse_limine_bin_deb(
                 src_root.display()
             )
         })?;
-    let cli_bytes = fs::read(&cli_path)
-        .map_err(|e| format!("Failed to read {}: {e}", cli_path.display()))?;
+    let cli_bytes =
+        fs::read(&cli_path).map_err(|e| format!("Failed to read {}: {e}", cli_path.display()))?;
     if cli_bytes.is_empty() {
         return Err("Compiled limine CLI binary is empty.".to_owned());
     }
@@ -4756,9 +7773,7 @@ pub fn build_norse_limine_bin_deb(
         .map_err(|e| e.to_string())?;
 
     ensure_private_dir_no_symlink(out_dir, true)?;
-    let deb_path = out_dir.join(format!(
-        "{LIMINE_BIN_PACKAGE_NAME}_{deb_ver}_amd64.deb"
-    ));
+    let deb_path = out_dir.join(format!("{LIMINE_BIN_PACKAGE_NAME}_{deb_ver}_amd64.deb"));
     spec.write_deb(runner, &deb_path, TarCompression::Zstd)
         .map_err(|e| format!("Failed to build {LIMINE_BIN_PACKAGE_NAME} .deb: {e}"))
 }
@@ -4830,9 +7845,7 @@ pub fn install_limine_binary_sync(
     if !actual_sha.eq_ignore_ascii_case(LIMINE_PINNED_SHA256) {
         return failed_helper_outcome(
             HelperVerb::InstallLocalDeb,
-            format!(
-                "Limine SHA-256 mismatch: expected {LIMINE_PINNED_SHA256}, got {actual_sha}."
-            ),
+            format!("Limine SHA-256 mismatch: expected {LIMINE_PINNED_SHA256}, got {actual_sha}."),
             Vec::new(),
         );
     }
@@ -4949,6 +7962,7 @@ pub fn install_limine_binary_sync(
     let req = HelperRequest::InstallLocalDeb {
         deb_path: built.path,
         sha256: built.sha256,
+        allow_mixed_archives: false,
     };
     run_helper_sync(runner, &req, respect_gate)
 }
@@ -5068,6 +8082,7 @@ pub enum ActionRequest {
     RunUnifiedUpdate {
         fingerprint_hex: String,
         include_flatpak: bool,
+        include_snap: bool,
         full_upgrade: bool,
         apt_has_updates: bool,
         apt_upgrades_debian_kernel: bool,
@@ -5078,22 +8093,101 @@ pub enum ActionRequest {
         installed_kernels: Vec<KernelRelease>,
         include_i386: bool,
         noctalia_update_version: Option<String>,
+        curated_app_updates: Vec<CuratedAppUpdateInfo>,
         update_limine_binary: bool,
         limine_deployed: bool,
         sdboot_deployed: bool,
+        /// Optional RustGuard-verified `(order_digest, safe_held_pkgs)` order to apply atomically
+        /// via `HelperRequest::InstallHeldSafe { with_upgrade: true, .. }` instead of plain `ApplyPlan`.
+        safe_held_order: Option<(String, Vec<String>)>,
+        /// Explicit user consent to pass `--allow-mixed-archives` on mixed-suite APT hosts.
+        allow_mixed_archives: bool,
+    },
+    /// Runs ONE joint fresh RustGuard zero-removal simulation combining the baseline safe upgrade
+    /// with `Verdict::CanInstallNow` held-back candidates to mint a digest-locked `UpdateOrder`.
+    PrepareUpdateOrder {
+        baseline_sim: Box<debian_update_core::apt::Simulation>,
+        held_judgements: Vec<debian_update_core::held::Judgement>,
+        auto_include_safe_held: bool,
+    },
+    /// Plans and installs a single `Verdict::CanInstallNow` held-back package via the 48th Polkit
+    /// verb `install-held-safe` (`removals == 0` locked).
+    PlanAndInstallHeldSafe {
+        package: String,
+        allow_mixed_archives: bool,
     },
     /// Probes CachyOS and Arch `multilib` mirrors in parallel, filters stale (>24h) mirrors,
     /// and returns ranked lists ordered fastest-first.
     RankMirrors { cpu_level: CpuLevel },
     /// Triggers a clean desktop session reboot via `/usr/bin/systemctl reboot` after user confirmation.
     RebootSystem,
-    /// Runs unprivileged read-only CUPS + Avahi/USB printer discovery on the background thread.
+    /// Runs unprivileged read-only CUPS + Avahi/USB printer discovery + IPP/SNMP telemetry.
     ScanPrinters,
+    /// Probes read-only IPP/SNMP telemetry, lifetime page count, and completed-job timestamps
+    /// for currently configured CUPS printers without running mDNS discovery.
+    ProbePrintersTelemetry(Vec<debian_update_core::printers::ConfiguredPrinter>),
+    /// Executes an unprivileged printer maintenance task (Epson ESC/P2 over TCP:9100, DeviceCMYK
+    /// purge page via CUPS, CUPS `#CUPS-COMMAND`, or HPLIP) and logs it to local history.
+    RunPrinterMaintenance {
+        printer_name: String,
+        printer_key: String,
+        lan_ipv4: Option<String>,
+        kind: PrinterMaintenanceKind,
+    },
+    /// Opens a validated local-network Embedded Web Server URL via `xdg-open`.
+    OpenPrinterWebPanel(String),
+    /// Discovers SANE/AirScan scanners and queries each scanner's supported options.
+    DiscoverScanners,
+    /// Captures one lossless page via `scanimage --format=png`.
+    ScanDocumentPage {
+        device_id: String,
+        caps: ScannerCapabilities,
+        mode: ScanColorMode,
+        dpi: u32,
+        source: ScanSource,
+    },
+    /// Exports one or more scanned pages to PNG, JPEG, or multi-page PDF.
+    SaveScannedDocument {
+        pages: Vec<ScanImage>,
+        format: ScanFormat,
+        dest_path: PathBuf,
+    },
     /// Checks GitHub Releases for a newer DebianUpdate release (honoring 6h cache unless `force`).
     CheckSelfUpdate { force: bool },
     /// Downloads & SHA-256 verifies a DebianUpdate `.deb` unprivileged, then installs it via
     /// `HelperRequest::InstallLocalDeb`.
     InstallSelfUpdate(SelfUpdateRelease),
+}
+
+/// Maintenance operation dispatched from the Printers -> Maintenance tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrinterMaintenanceKind {
+    EpsonNozzleCheck,
+    EpsonHeadClean(HeadCleanChannel),
+    CmykPurge { channels: PurgeChannels, copies: u8 },
+    CupsClean,
+    CupsSelfTest,
+    HplipClean,
+    HplipAlign,
+    HplipTestPage,
+}
+
+impl PrinterMaintenanceKind {
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::EpsonNozzleCheck => "Nozzle check".to_owned(),
+            Self::EpsonHeadClean(ch) => format!("Head cleaning ({})", ch.label()),
+            Self::CmykPurge { channels, copies } => {
+                format!("CMYK ink purge ({}, {copies}p)", channels.short_label())
+            }
+            Self::CupsClean => "CUPS head clean".to_owned(),
+            Self::CupsSelfTest => "Printer self-test".to_owned(),
+            Self::HplipClean => "HPLIP head clean".to_owned(),
+            Self::HplipAlign => "HPLIP alignment".to_owned(),
+            Self::HplipTestPage => "HPLIP test page".to_owned(),
+        }
+    }
 }
 
 /// Asynchronous event emitted by [`ActionRunner`] back to the UI thread.
@@ -5109,6 +8203,14 @@ pub enum ActionEvent {
         step: String,
         percent: u8,
         soft_ceiling: u8,
+    },
+    /// Non-terminal unified multi-stage progress update for `UpdatesView::Progress`.
+    UnifiedStageUpdate {
+        phase: Phase,
+        label: String,
+        detail: Option<String>,
+        percent: u8,
+        soft_ceiling: Option<u8>,
     },
     /// Terminal event when a privileged helper or staged bundle request finishes.
     HelperFinished(HelperRunOutcome),
@@ -5136,6 +8238,30 @@ pub enum ActionEvent {
     },
     /// Terminal event for background CUPS + Avahi/USB printer discovery scan.
     PrintersScanned(Box<debian_update_core::printers::PrintersReport>),
+    /// Terminal event for background IPP/SNMP printer telemetry & completed-job history refresh.
+    PrintersTelemetryUpdated {
+        telemetry: BTreeMap<String, PrinterTelemetry>,
+        log: Vec<MaintenanceLogEntry>,
+    },
+    /// Non-terminal progress update while a printer maintenance cycle (e.g. Epson head clean) runs.
+    PrinterMaintProgress {
+        printer_name: String,
+        message: String,
+        percent: u8,
+    },
+    /// Terminal event when a printer maintenance operation finishes.
+    PrinterMaintFinished {
+        printer_name: String,
+        action_label: String,
+        result: Result<String, String>,
+        log: Option<Vec<MaintenanceLogEntry>>,
+    },
+    /// Terminal event for SANE/AirScan scanner discovery + option probing.
+    ScannersDiscovered(Result<Vec<(DiscoveredScanner, ScannerCapabilities)>, String>),
+    /// Terminal event for single-page document scan capture.
+    ScanPageFinished(Result<ScanImage, String>),
+    /// Terminal event for saving scanned pages to PDF / JPEG / PNG.
+    ScanSaveFinished(Result<Vec<PathBuf>, String>),
     /// Terminal event for APT catalog search.
     AptSearchResults {
         query: String,
@@ -5200,6 +8326,8 @@ pub enum ActionEvent {
         version: String,
         outcome: HelperRunOutcome,
     },
+    /// Terminal event delivering a RustGuard digest-locked `UpdateOrder` for the 2.5 s window.
+    UpdateOrderPrepared(Box<debian_update_core::update_order::UpdateOrder>),
 }
 
 impl ActionEvent {
@@ -5210,8 +8338,167 @@ impl ActionEvent {
             ActionEvent::HelperProgress(_)
                 | ActionEvent::ProgressToast(_)
                 | ActionEvent::ModalProgress { .. }
+                | ActionEvent::UnifiedStageUpdate { .. }
         )
     }
+}
+
+/// Contiguous `[lo, hi]` percentage slices across `0..=99` for active stages in `RunUnifiedUpdate`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnifiedStageRanges {
+    pub step1_apt: Option<(u8, u8)>,
+    pub step2_cachyos: Option<(u8, u8)>,
+    pub step3_noctalia: Option<(u8, u8)>,
+    pub step3b_curated: Option<(u8, u8)>,
+    pub step4_5_bootloader: Option<(u8, u8)>,
+}
+
+/// Computes contiguous `[lo, hi]` percentage ranges across `0..=99` weighted across active stages:
+/// Step 1 (50), Step 2 (25), Step 3 (25), Step 3b (10), Step 4/5 (10).
+pub(crate) fn compute_unified_stage_ranges(
+    has_step1_apt: bool,
+    has_step2_cachyos: bool,
+    has_step3_noctalia: bool,
+    has_step3b_curated: bool,
+    has_step4_5_bootloader: bool,
+) -> UnifiedStageRanges {
+    let active = [
+        has_step1_apt.then_some(50u32),
+        has_step2_cachyos.then_some(25u32),
+        has_step3_noctalia.then_some(25u32),
+        has_step3b_curated.then_some(10u32),
+        has_step4_5_bootloader.then_some(10u32),
+    ];
+    let total_weight: u32 = active.iter().flatten().sum();
+    if total_weight == 0 {
+        return UnifiedStageRanges::default();
+    }
+    let active_count = active.iter().filter(|w| w.is_some()).count();
+    let mut seen_active = 0usize;
+    let mut cum_weight = 0u32;
+    let mut next_lo = 0u8;
+    let mut ranges = [None; 5];
+
+    for (idx, maybe_w) in active.into_iter().enumerate() {
+        let Some(w) = maybe_w else {
+            continue;
+        };
+        seen_active += 1;
+        cum_weight += w;
+        let hi = if seen_active == active_count {
+            99
+        } else {
+            ((cum_weight * 99) / total_weight).min(99) as u8
+        };
+        let lo = next_lo.min(hi);
+        ranges[idx] = Some((lo, hi));
+        next_lo = hi.min(99);
+    }
+
+    UnifiedStageRanges {
+        step1_apt: ranges[0],
+        step2_cachyos: ranges[1],
+        step3_noctalia: ranges[2],
+        step3b_curated: ranges[3],
+        step4_5_bootloader: ranges[4],
+    }
+}
+
+pub(crate) fn scale_stage_percent(range: (u8, u8), pct: u8) -> u8 {
+    let (lo, hi) = range;
+    let span = u16::from(hi.saturating_sub(lo));
+    let clamped_pct = u16::from(pct.min(100));
+    (u16::from(lo) + (clamped_pct * span) / 100).min(99) as u8
+}
+
+fn forward_scaled_stage_event(
+    tx: &Sender<ActionEvent>,
+    stage_range: (u8, u8),
+    modal_phase: Phase,
+    modal_label: &str,
+    ev: ActionEvent,
+) {
+    match ev {
+        ActionEvent::HelperProgress(progress_ev) => match progress_ev {
+            Event::RunFinished(_) => {}
+            Event::RunStarted if stage_range.0 > 0 => {}
+            Event::Progress { phase, percent } => {
+                let scaled = scale_stage_percent(stage_range, percent);
+                let _ = tx.send(ActionEvent::HelperProgress(Event::Progress {
+                    phase,
+                    percent: scaled,
+                }));
+            }
+            other => {
+                let _ = tx.send(ActionEvent::HelperProgress(other));
+            }
+        },
+        ActionEvent::ModalProgress {
+            step,
+            percent,
+            soft_ceiling,
+            ..
+        } => {
+            let scaled = scale_stage_percent(stage_range, percent);
+            let scaled_ceiling = scale_stage_percent(stage_range, soft_ceiling.max(percent));
+            let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                phase: modal_phase,
+                label: modal_label.to_owned(),
+                detail: Some(step),
+                percent: scaled,
+                soft_ceiling: Some(scaled_ceiling),
+            });
+        }
+        other => {
+            let _ = tx.send(other);
+        }
+    }
+}
+
+/// Runs a stage with a proxy [`Sender<ActionEvent>`] that linearly scales progress into
+/// `stage_range`, forwards [`Event::DownloadSpeed`] untouched, drops intermediate
+/// [`Event::RunFinished`], and converts [`ActionEvent::ModalProgress`] into
+/// [`ActionEvent::UnifiedStageUpdate`].
+fn run_stage_with_scaled_progress<F>(
+    tx: &Sender<ActionEvent>,
+    stage_range: (u8, u8),
+    modal_phase: Phase,
+    modal_label: &str,
+    f: F,
+) -> HelperRunOutcome
+where
+    F: FnOnce(&Sender<ActionEvent>) -> HelperRunOutcome,
+{
+    struct DropSender(Option<Sender<ActionEvent>>);
+    impl Drop for DropSender {
+        fn drop(&mut self) {
+            let _ = self.0.take();
+        }
+    }
+
+    let (proxy_tx, proxy_rx) = mpsc::channel::<ActionEvent>();
+    let guard = DropSender(Some(proxy_tx));
+    thread::scope(|s| {
+        s.spawn(move || {
+            while let Ok(ev) = proxy_rx.recv() {
+                forward_scaled_stage_event(tx, stage_range, modal_phase, modal_label, ev);
+            }
+        });
+        let outcome = match guard.0.as_ref() {
+            Some(sender) => f(sender),
+            None => HelperRunOutcome {
+                verb: HelperVerb::ApplyPlan,
+                exit: HelperExitKind::Failed {
+                    code: None,
+                    message: "Missing proxy progress channel.".to_owned(),
+                },
+                events: Vec::new(),
+                stderr: "Missing proxy progress channel.".to_owned(),
+            },
+        };
+        drop(guard);
+        outcome
+    })
 }
 
 /// Non-blocking background task dispatcher for `App`.
@@ -5426,7 +8713,7 @@ fn execute_request(
         } => {
             let modal_title = format!("Installing Hyprland + Noctalia v{noctalia_version}");
             let _ = tx.send(ActionEvent::ModalProgress {
-                title: modal_title.clone(),
+                title: modal_title,
                 step: "Preparing Hyprland + Noctalia setup...".to_owned(),
                 percent: 5,
                 soft_ceiling: 15,
@@ -5435,28 +8722,17 @@ fn execute_request(
             let outcome = match create_private_temp_staging("noctalia-build") {
                 Ok(staging) => {
                     let mut progress = |msg: String| {
-                        let (percent, soft_ceiling) = if msg.starts_with("Building Noctalia") {
-                            (25, 84)
-                        } else if msg.starts_with("Installing verified Noctalia") {
-                            (86, 97)
-                        } else {
-                            (10, 24)
-                        };
-                        let _ = tx.send(ActionEvent::ModalProgress {
-                            title: modal_title.clone(),
-                            step: msg.clone(),
-                            percent,
-                            soft_ceiling,
-                        });
                         let _ = tx.send(ActionEvent::ProgressToast(msg));
                     };
-                    let res = install_hyprland_and_noctalia_sync(
+                    let res = install_hyprland_and_noctalia_with_progress(
                         &runner,
                         &hyprland_packages,
                         &noctalia_version,
                         need_noctalia_build,
                         builder_script.as_deref(),
                         &staging,
+                        true,
+                        Some(tx),
                         true,
                         &mut progress,
                     );
@@ -5482,7 +8758,10 @@ fn execute_request(
                         "Installing {} minimal Debian Hyprland package(s) via APT...",
                         packages.len()
                     )));
-                    let helper_req = HelperRequest::Install { packages };
+                    let helper_req = HelperRequest::Install {
+                        packages,
+                        allow_mixed_archives: false,
+                    };
                     run_helper_streaming(&helper_req, tx, active_pid, cancel_flag)
                 }
                 Err(err) => failed_helper_outcome(HelperVerb::Install, err, Vec::new()),
@@ -5505,8 +8784,7 @@ fn execute_request(
         }
         ActionRequest::CheckLimineBlake2b => {
             let root = SysRoot::real();
-            let probe_policy =
-                debian_update_core::readonly_probes::load_from_root(&root);
+            let probe_policy = debian_update_core::readonly_probes::load_from_root(&root);
             let probe_ready = probe_policy
                 .is_enabled(debian_update_core::readonly_probes::ProbeCategory::BootloaderEsp)
                 && root
@@ -5801,8 +9079,9 @@ fn execute_request(
                 HelperExitKind::Succeeded => ActionEvent::RefindChecked {
                     cancelled: false,
                     ok: true,
-                    detail: "All rEFInd ESP assets, Btrfs driver, EAC hygiene, and signatures verified."
-                        .to_owned(),
+                    detail:
+                        "All rEFInd ESP assets, Btrfs driver, EAC hygiene, and signatures verified."
+                            .to_owned(),
                 },
                 HelperExitKind::PolkitDismissed => ActionEvent::RefindChecked {
                     cancelled: true,
@@ -6050,6 +9329,7 @@ fn execute_request(
         ActionRequest::RunUnifiedUpdate {
             fingerprint_hex,
             include_flatpak,
+            include_snap,
             full_upgrade,
             apt_has_updates,
             apt_upgrades_debian_kernel,
@@ -6060,26 +9340,72 @@ fn execute_request(
             installed_kernels,
             include_i386,
             noctalia_update_version,
+            curated_app_updates,
             update_limine_binary,
             limine_deployed,
             sdboot_deployed,
+            safe_held_order,
+            allow_mixed_archives,
         } => {
             let will_apply_cachyos_nvidia =
                 update_cachyos_nvidia || (cachyos_kernel_track.is_some() && !gpus.is_empty());
             let defer_nvidia_dkms = apt_upgrades_debian_kernel && will_apply_cachyos_nvidia;
 
-            let mut last_outcome: Option<HelperRunOutcome> = None;
+            let has_step1 =
+                apt_has_updates || safe_held_order.is_some() || include_flatpak || include_snap;
+            let has_step2 =
+                cpu_level.is_some() && (cachyos_kernel_track.is_some() || update_cachyos_nvidia);
+            let has_step3 = noctalia_update_version.is_some();
+            let has_step3b = !curated_app_updates.is_empty();
+            let has_step4 = update_limine_binary;
+            let has_step5 = sdboot_deployed && apt_has_updates;
+            let has_step4_5 = has_step4 || has_step5;
+            let ranges = compute_unified_stage_ranges(
+                has_step1,
+                has_step2,
+                has_step3,
+                has_step3b,
+                has_step4_5,
+            );
 
-            // Step 1a: APT via ApplyPlan (never running Flatpak as root; uses RustGuard DKMS defer
-            // when CachyOS NVIDIA follows).
-            if apt_has_updates {
-                let req = HelperRequest::ApplyPlan {
-                    fingerprint_hex,
-                    include_flatpak: false,
-                    defer_nvidia_dkms,
-                    full_upgrade,
+            let mut last_outcome: Option<HelperRunOutcome> = None;
+            let mut completed_stages = 0usize;
+
+            // Step 1: APT + Flatpak + Snap together in one privileged helper invocation via
+            // `InstallHeldSafe { with_upgrade: true, .. }` when safe held-back packages were
+            // locked in the RustGuard UpdateOrder, otherwise via `ApplyPlan`.
+            if has_step1 {
+                let r1 = ranges.step1_apt.unwrap_or((0, 99));
+                let req = if let Some((order_digest, packages)) = safe_held_order {
+                    HelperRequest::InstallHeldSafe {
+                        order_digest,
+                        with_upgrade: true,
+                        packages,
+                        allow_mixed_archives,
+                        include_flatpak,
+                        include_snap,
+                    }
+                } else {
+                    HelperRequest::ApplyPlan {
+                        fingerprint_hex,
+                        include_flatpak,
+                        include_snap,
+                        defer_nvidia_dkms,
+                        full_upgrade: if allow_mixed_archives {
+                            false
+                        } else {
+                            full_upgrade
+                        },
+                        allow_mixed_archives,
+                    }
                 };
-                let out = run_helper_streaming(&req, tx, active_pid, cancel_flag);
+                let out = run_stage_with_scaled_progress(
+                    tx,
+                    r1,
+                    Phase::Install,
+                    "Installing system updates",
+                    |proxy_tx| run_helper_streaming(&req, proxy_tx, active_pid, cancel_flag),
+                );
                 let ok = out.exit == HelperExitKind::Succeeded;
                 last_outcome = Some(out);
                 if !ok || cancel_flag.load(Ordering::Relaxed) {
@@ -6088,57 +9414,42 @@ fn execute_request(
                     }
                     return;
                 }
-            }
-
-            // Step 1b: Run Flatpak updates unprivileged right after APT succeeds.
-            if include_flatpak && !cancel_flag.load(Ordering::Relaxed) {
-                let _ = tx.send(ActionEvent::ProgressToast(
-                    "Updating system-wide Flatpak applications...".to_owned(),
-                ));
-                match run_flatpak_update_all(&runner) {
-                    Ok(_) => {
-                        if last_outcome.is_none() {
-                            last_outcome = Some(HelperRunOutcome {
-                                verb: HelperVerb::ApplyPlan,
-                                exit: HelperExitKind::Succeeded,
-                                events: Vec::new(),
-                                stderr: String::new(),
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        let failed = HelperRunOutcome {
-                            verb: HelperVerb::ApplyPlan,
-                            exit: HelperExitKind::Failed {
-                                code: None,
-                                message: format!("Flatpak update failed: {err}"),
-                            },
-                            events: last_outcome.map(|o| o.events).unwrap_or_default(),
-                            stderr: err,
-                        };
-                        let _ = tx.send(ActionEvent::HelperFinished(failed));
-                        return;
-                    }
-                }
+                completed_stages += 1;
             }
 
             // Step 2: CachyOS kernel + CachyOS NVIDIA Master in one atomic bundle (clears defer flag
             // and runs a single consolidated DKMS + MOK + initramfs pass for any Debian fallback).
             if let Some(level) = cpu_level {
+                let r2 = ranges.step2_cachyos.unwrap_or((0, 99));
                 if let Some(track) = cachyos_kernel_track {
-                    let _ = tx.send(ActionEvent::ProgressToast(format!(
-                        "Updating CachyOS {} kernel and NVIDIA driver atomically...",
-                        track.label()
-                    )));
+                    let stage_label = format!("Updating CachyOS {} kernel", track.label());
+                    let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                        phase: Phase::Install,
+                        label: stage_label.clone(),
+                        detail: Some("Staging CachyOS kernel and NVIDIA bundle...".to_owned()),
+                        percent: scale_stage_percent(r2, 5),
+                        soft_ceiling: Some(scale_stage_percent(r2, 15)),
+                    });
                     let out = match create_private_temp_staging("unified-cachyos-kernel") {
                         Ok(staging) => {
-                            let res = stage_and_apply_cachyos_kernel(
-                                &runner,
-                                level,
-                                track,
-                                Path::new(DEFAULT_CACHYOS_KEYRING),
-                                &staging,
-                                true,
+                            let res = run_stage_with_scaled_progress(
+                                tx,
+                                r2,
+                                Phase::Install,
+                                &stage_label,
+                                |proxy_tx| {
+                                    stage_and_apply_cachyos_kernel_with_progress(
+                                        &runner,
+                                        level,
+                                        track,
+                                        Path::new(DEFAULT_CACHYOS_KEYRING),
+                                        &staging,
+                                        true,
+                                        Some(proxy_tx),
+                                        Some(&active_pid),
+                                        Some(&cancel_flag),
+                                    )
+                                },
                             );
                             let _ = fs::remove_dir_all(&staging);
                             res
@@ -6155,28 +9466,47 @@ fn execute_request(
                     };
                     let ok = out.exit == HelperExitKind::Succeeded;
                     last_outcome = Some(out);
-                    if !ok {
+                    if !ok || cancel_flag.load(Ordering::Relaxed) {
                         if let Some(failed) = last_outcome {
                             let _ = tx.send(ActionEvent::HelperFinished(failed));
                         }
                         return;
                     }
+                    completed_stages += 1;
                 } else if update_cachyos_nvidia {
-                    let _ = tx.send(ActionEvent::ProgressToast(
-                        "Updating CachyOS NVIDIA Master driver bundle...".to_owned(),
-                    ));
+                    let stage_label = "Updating CachyOS NVIDIA driver".to_owned();
+                    let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                        phase: Phase::Install,
+                        label: stage_label.clone(),
+                        detail: Some(
+                            "Staging CachyOS NVIDIA Master driver bundle...".to_owned(),
+                        ),
+                        percent: scale_stage_percent(r2, 5),
+                        soft_ceiling: Some(scale_stage_percent(r2, 15)),
+                    });
                     let out = match create_private_temp_staging("unified-cachyos-nvidia") {
                         Ok(staging) => {
-                            let res = stage_and_apply_nvidia_bundle(
-                                &runner,
-                                level,
-                                &gpus,
-                                &installed_kernels,
-                                include_i386,
-                                false,
-                                Path::new(DEFAULT_CACHYOS_KEYRING),
-                                &staging,
-                                true,
+                            let res = run_stage_with_scaled_progress(
+                                tx,
+                                r2,
+                                Phase::Install,
+                                &stage_label,
+                                |proxy_tx| {
+                                    stage_and_apply_nvidia_bundle_with_progress(
+                                        &runner,
+                                        level,
+                                        &gpus,
+                                        &installed_kernels,
+                                        include_i386,
+                                        false,
+                                        Path::new(DEFAULT_CACHYOS_KEYRING),
+                                        &staging,
+                                        true,
+                                        Some(proxy_tx),
+                                        Some(&active_pid),
+                                        Some(&cancel_flag),
+                                    )
+                                },
                             );
                             let _ = fs::remove_dir_all(&staging);
                             res
@@ -6193,35 +9523,49 @@ fn execute_request(
                     };
                     let ok = out.exit == HelperExitKind::Succeeded;
                     last_outcome = Some(out);
-                    if !ok {
+                    if !ok || cancel_flag.load(Ordering::Relaxed) {
                         if let Some(failed) = last_outcome {
                             let _ = tx.send(ActionEvent::HelperFinished(failed));
                         }
                         return;
                     }
+                    completed_stages += 1;
                 }
             }
 
             // Step 3: Curated Noctalia v5 update (if installed and newer release tag available).
             if let Some(noc_ver) = noctalia_update_version {
-                let _ = tx.send(ActionEvent::ProgressToast(format!(
-                    "Updating Noctalia shell to v{noc_ver}..."
-                )));
+                let r3 = ranges.step3_noctalia.unwrap_or((0, 99));
+                let stage_label = format!("Updating Noctalia shell v{noc_ver}");
+                let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                    phase: Phase::Install,
+                    label: stage_label.clone(),
+                    detail: Some("Checking Noctalia v5 release package...".to_owned()),
+                    percent: scale_stage_percent(r3, 5),
+                    soft_ceiling: Some(scale_stage_percent(r3, 18)),
+                });
                 let builder_script = find_noctalia_builder_script();
                 let out = match create_private_temp_staging("unified-noctalia") {
                     Ok(staging) => {
-                        let mut progress = |msg: String| {
-                            let _ = tx.send(ActionEvent::ProgressToast(msg));
-                        };
-                        let res = install_hyprland_and_noctalia_sync(
-                            &runner,
-                            &[],
-                            &noc_ver,
-                            true,
-                            builder_script.as_deref(),
-                            &staging,
-                            true,
-                            &mut progress,
+                        let res = run_stage_with_scaled_progress(
+                            tx,
+                            r3,
+                            Phase::Install,
+                            &stage_label,
+                            |proxy_tx| {
+                                install_hyprland_and_noctalia_with_progress(
+                                    &runner,
+                                    &[],
+                                    &noc_ver,
+                                    true,
+                                    builder_script.as_deref(),
+                                    &staging,
+                                    true,
+                                    Some(proxy_tx),
+                                    true,
+                                    &mut |_| {},
+                                )
+                            },
                         );
                         let _ = fs::remove_dir_all(&staging);
                         res
@@ -6236,18 +9580,139 @@ fn execute_request(
                         stderr: err,
                     },
                 };
+                let ok = out.exit == HelperExitKind::Succeeded;
                 last_outcome = Some(out);
+                if !ok || cancel_flag.load(Ordering::Relaxed) {
+                    if let Some(failed) = last_outcome {
+                        let _ = tx.send(ActionEvent::HelperFinished(failed));
+                    }
+                    return;
+                }
+                let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                    phase: Phase::Install,
+                    label: stage_label,
+                    detail: Some("Noctalia shell updated.".to_owned()),
+                    percent: scale_stage_percent(r3, 100),
+                    soft_ceiling: None,
+                });
+                completed_stages += 1;
             }
 
+            // Step 3b: Auto-update installed GitHub-delivered curated apps (LACT, MangoHud bundle,
+            // Heroic, Faugus Launcher, Lutris bundle).
+            if !cancel_flag.load(Ordering::Relaxed)
+                && let Ok(installed_pkgs) = dpkg::installed(&runner)
+            {
+                let mut installed_versions = BTreeMap::new();
+                for pkg in installed_pkgs {
+                    if pkg.is_installed() && pkg.arch != "i386" {
+                        installed_versions.insert(pkg.name, pkg.version);
+                    }
+                }
+                let curated_updates = probe_curated_github_updates(&installed_versions);
+                let r3b = ranges.step3b_curated.unwrap_or((90, 99));
+                if !curated_updates.is_empty() {
+                    let stage_label = "Updating curated apps".to_owned();
+                    let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                        phase: Phase::Install,
+                        label: stage_label.clone(),
+                        detail: Some(format!(
+                            "Installing {} curated app update(s)...",
+                            curated_updates.len()
+                        )),
+                        percent: scale_stage_percent(r3b, 5),
+                        soft_ceiling: Some(scale_stage_percent(r3b, 25)),
+                    });
+                    let profile = DistroProfile::detect(&SysRoot::real());
+                    let total_items = curated_updates.len().max(1);
+                    let mut msg_count = 0usize;
+                    let mut progress = |msg: String| {
+                        msg_count += 1;
+                        let local_pct =
+                            ((msg_count * 85) / (total_items * 3).max(1)).clamp(10, 92) as u8;
+                        let local_ceil = (local_pct + 18).min(95);
+                        let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                            phase: Phase::Install,
+                            label: stage_label.clone(),
+                            detail: Some(msg),
+                            percent: scale_stage_percent(r3b, local_pct),
+                            soft_ceiling: Some(scale_stage_percent(r3b, local_ceil)),
+                        });
+                    };
+                    if let Some(out) = upgrade_curated_github_apps_with_progress(
+                        &runner,
+                        &profile,
+                        &curated_updates,
+                        true,
+                        Some(tx),
+                        &mut progress,
+                    ) {
+                        let ok = out.exit == HelperExitKind::Succeeded;
+                        last_outcome = Some(out);
+                        if !ok || cancel_flag.load(Ordering::Relaxed) {
+                            if let Some(failed) = last_outcome {
+                                let _ = tx.send(ActionEvent::HelperFinished(failed));
+                            }
+                            return;
+                        }
+                        let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                            phase: Phase::Install,
+                            label: stage_label,
+                            detail: Some("Curated app updates installed.".to_owned()),
+                            percent: scale_stage_percent(r3b, 100),
+                            soft_ceiling: None,
+                        });
+                        completed_stages += 1;
+                    }
+                } else if let Some(planned_r3b) = ranges.step3b_curated {
+                    let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                        phase: Phase::Install,
+                        label: "Updating curated apps".to_owned(),
+                        detail: None,
+                        percent: scale_stage_percent(planned_r3b, 100),
+                        soft_ceiling: None,
+                    });
+                }
+            }
+
+            let r45 = ranges.step4_5_bootloader.unwrap_or((90, 99));
+            let (r4, r5) = if has_step4 && has_step5 {
+                let mid = r45.0 + (r45.1.saturating_sub(r45.0)) / 2;
+                ((r45.0, mid), (mid, r45.1))
+            } else {
+                (r45, r45)
+            };
+
             // Step 4: Isolated Limine bootloader binary upgrade + automatic ESP reseal when deployed.
-            if update_limine_binary && !cancel_flag.load(Ordering::Relaxed) {
-                let _ = tx.send(ActionEvent::ProgressToast(format!(
-                    "Updating Limine bootloader to v{LIMINE_PINNED_VERSION}..."
-                )));
+            if has_step4 && !cancel_flag.load(Ordering::Relaxed) {
+                let (r4_bin, r4_seal) = if limine_deployed {
+                    let mid = r4.0 + (r4.1.saturating_sub(r4.0)) / 2;
+                    ((r4.0, mid), (mid, r4.1))
+                } else {
+                    (r4, r4)
+                };
+                let limine_label = format!("Updating Limine bootloader v{LIMINE_PINNED_VERSION}");
+                let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                    phase: Phase::Install,
+                    label: limine_label.clone(),
+                    detail: Some("Downloading & verifying Limine binary archive...".to_owned()),
+                    percent: scale_stage_percent(r4_bin, 10),
+                    soft_ceiling: Some(scale_stage_percent(r4_bin, 35)),
+                });
                 let out = match create_private_temp_staging("unified-limine-bin") {
                     Ok(staging) => {
+                        let mut step_idx = 0u8;
                         let mut progress = |msg: String| {
-                            let _ = tx.send(ActionEvent::ProgressToast(msg));
+                            step_idx = step_idx.saturating_add(1);
+                            let local_pct = (20u16 + u16::from(step_idx) * 20).min(90) as u8;
+                            let local_ceil = (local_pct + 18).min(95);
+                            let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                                phase: Phase::Install,
+                                label: limine_label.clone(),
+                                detail: Some(msg),
+                                percent: scale_stage_percent(r4_bin, local_pct),
+                                soft_ceiling: Some(scale_stage_percent(r4_bin, local_ceil)),
+                            });
                         };
                         let res =
                             install_limine_binary_sync(&runner, &staging, true, &mut progress);
@@ -6258,29 +9723,97 @@ fn execute_request(
                 };
                 let ok = out.exit == HelperExitKind::Succeeded;
                 last_outcome = Some(out);
-                if ok && limine_deployed && !cancel_flag.load(Ordering::Relaxed) {
-                    let _ = tx.send(ActionEvent::ProgressToast(
-                        "Resealing Limine EFI binary and BLAKE2b hashes on ESP...".to_owned(),
-                    ));
+                if !ok || cancel_flag.load(Ordering::Relaxed) {
+                    if let Some(failed) = last_outcome {
+                        let _ = tx.send(ActionEvent::HelperFinished(failed));
+                    }
+                    return;
+                }
+                let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                    phase: Phase::Install,
+                    label: limine_label,
+                    detail: Some("Limine binary updated.".to_owned()),
+                    percent: scale_stage_percent(r4_bin, 100),
+                    soft_ceiling: None,
+                });
+                if limine_deployed && !cancel_flag.load(Ordering::Relaxed) {
+                    let reseal_label = "Resealing Limine ESP hashes".to_owned();
+                    let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                        phase: Phase::Install,
+                        label: reseal_label.clone(),
+                        detail: Some(
+                            "Updating Limine EFI binary and BLAKE2b hashes on ESP...".to_owned(),
+                        ),
+                        percent: scale_stage_percent(r4_seal, 10),
+                        soft_ceiling: Some(scale_stage_percent(r4_seal, 85)),
+                    });
                     let commit_req = HelperRequest::LimineCommit {
                         kernel_version: None,
                     };
-                    let commit_out =
-                        run_helper_streaming(&commit_req, tx, active_pid, cancel_flag);
+                    let commit_out = run_stage_with_scaled_progress(
+                        tx,
+                        r4_seal,
+                        Phase::Install,
+                        &reseal_label,
+                        |proxy_tx| {
+                            run_helper_streaming(&commit_req, proxy_tx, active_pid, cancel_flag)
+                        },
+                    );
+                    let commit_ok = commit_out.exit == HelperExitKind::Succeeded;
                     last_outcome = Some(commit_out);
+                    if !commit_ok || cancel_flag.load(Ordering::Relaxed) {
+                        if let Some(failed) = last_outcome {
+                            let _ = tx.send(ActionEvent::HelperFinished(failed));
+                        }
+                        return;
+                    }
+                    let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                        phase: Phase::Install,
+                        label: reseal_label,
+                        detail: Some("Limine ESP hashes resealed.".to_owned()),
+                        percent: scale_stage_percent(r4_seal, 100),
+                        soft_ceiling: None,
+                    });
                 }
+                completed_stages += 1;
             }
 
             // Step 5: Sync unified systemd-boot Snapper entries & verify ESP after APT upgrades.
-            if sdboot_deployed && apt_has_updates && !cancel_flag.load(Ordering::Relaxed) {
-                let _ = tx.send(ActionEvent::ProgressToast(
-                    "Verifying unified systemd-boot ESP entries after update...".to_owned(),
-                ));
-                let check_out =
-                    run_helper_streaming(&HelperRequest::SdbootCheck, tx, active_pid, cancel_flag);
+            if has_step5 && !cancel_flag.load(Ordering::Relaxed) {
+                let sdboot_label = "Verifying systemd-boot ESP entries".to_owned();
+                let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                    phase: Phase::Install,
+                    label: sdboot_label.clone(),
+                    detail: Some("Checking signed systemd-boot EFI and BLS entries...".to_owned()),
+                    percent: scale_stage_percent(r5, 15),
+                    soft_ceiling: Some(scale_stage_percent(r5, 85)),
+                });
+                let check_out = run_stage_with_scaled_progress(
+                    tx,
+                    r5,
+                    Phase::Install,
+                    &sdboot_label,
+                    |proxy_tx| {
+                        run_helper_streaming(
+                            &HelperRequest::SdbootCheck,
+                            proxy_tx,
+                            active_pid,
+                            cancel_flag,
+                        )
+                    },
+                );
                 if check_out.exit != HelperExitKind::Succeeded {
-                    last_outcome = Some(check_out);
+                    let _ = tx.send(ActionEvent::HelperFinished(check_out));
+                    return;
                 }
+                let _ = tx.send(ActionEvent::UnifiedStageUpdate {
+                    phase: Phase::Install,
+                    label: sdboot_label,
+                    detail: Some("systemd-boot ESP entries verified.".to_owned()),
+                    percent: scale_stage_percent(r5, 100),
+                    soft_ceiling: None,
+                });
+                completed_stages += 1;
             }
 
             let final_outcome = last_outcome.unwrap_or_else(|| HelperRunOutcome {
@@ -6289,6 +9822,16 @@ fn execute_request(
                 events: Vec::new(),
                 stderr: String::new(),
             });
+            if final_outcome.exit == HelperExitKind::Succeeded
+                && !cancel_flag.load(Ordering::Relaxed)
+            {
+                let _ = tx.send(ActionEvent::HelperProgress(Event::RunFinished(Summary {
+                    end: End::Completed,
+                    done: completed_stages.max(1),
+                    failed: 0,
+                    skipped: 0,
+                })));
+            }
             let _ = tx.send(ActionEvent::HelperFinished(final_outcome));
         }
         ActionRequest::RebootSystem => {
@@ -6310,10 +9853,150 @@ fn execute_request(
             };
             let _ = tx.send(ActionEvent::RebootResult(res));
         }
+        ActionRequest::PrepareUpdateOrder {
+            baseline_sim,
+            held_judgements,
+            auto_include_safe_held,
+        } => {
+            let distro_kind =
+                debian_update_core::distro::DistroProfile::detect(&SysRoot::real()).kind;
+            let held_pkgs = debian_update_core::apt::held(&runner).unwrap_or_default();
+            let manual_pkgs = debian_update_core::apt::manual_packages(&runner).unwrap_or_default();
+            let order = debian_update_core::update_order::plan_update_order(
+                &runner,
+                distro_kind,
+                &baseline_sim,
+                &held_judgements,
+                &held_pkgs,
+                &manual_pkgs,
+                auto_include_safe_held,
+            );
+            let _ = tx.send(ActionEvent::UpdateOrderPrepared(Box::new(order)));
+        }
+        ActionRequest::PlanAndInstallHeldSafe {
+            package,
+            allow_mixed_archives,
+        } => {
+            if !is_helper_verb_open(HelperVerb::InstallHeldSafe, &live_gate_root()) {
+                let msg = gate_closed_message(HelperVerb::InstallHeldSafe);
+                let _ = tx.send(ActionEvent::HelperFinished(HelperRunOutcome {
+                    verb: HelperVerb::InstallHeldSafe,
+                    exit: HelperExitKind::GateClosed(msg.clone()),
+                    events: Vec::new(),
+                    stderr: msg,
+                }));
+                return;
+            }
+            let distro_kind =
+                debian_update_core::distro::DistroProfile::detect(&SysRoot::real()).kind;
+            let held_pkgs = debian_update_core::apt::held(&runner).unwrap_or_default();
+            let manual_pkgs = debian_update_core::apt::manual_packages(&runner).unwrap_or_default();
+            match debian_update_core::update_order::plan_install_held_safe_only(
+                &runner,
+                distro_kind,
+                &[package],
+                &held_pkgs,
+                &manual_pkgs,
+            ) {
+                Ok(order) => {
+                    let req = HelperRequest::InstallHeldSafe {
+                        order_digest: order.expected_digest.as_str().to_owned(),
+                        with_upgrade: false,
+                        packages: order.safe_held_pkgs,
+                        allow_mixed_archives,
+                        include_flatpak: false,
+                        include_snap: false,
+                    };
+                    let outcome = run_helper_streaming(&req, tx, active_pid, cancel_flag);
+                    let _ = tx.send(ActionEvent::HelperFinished(outcome));
+                }
+                Err(abort) => {
+                    let msg = abort.to_string();
+                    let _ = tx.send(ActionEvent::HelperFinished(HelperRunOutcome {
+                        verb: HelperVerb::InstallHeldSafe,
+                        exit: HelperExitKind::Failed {
+                            code: None,
+                            message: msg.clone(),
+                        },
+                        events: Vec::new(),
+                        stderr: msg,
+                    }));
+                }
+            }
+        }
         ActionRequest::ScanPrinters => {
             let root = SysRoot::real();
-            let report = debian_update_core::printers::inspect(&root, &runner);
+            let mut report = debian_update_core::printers::inspect(&root, &runner);
+            let hist_path = printer_maint::default_history_path();
+            let (telemetry, log) = printer_maint::probe_all_telemetry(
+                &report.configured,
+                &runner,
+                hist_path.as_deref(),
+            );
+            report.telemetry = telemetry;
+            report.maintenance_log = log;
             let _ = tx.send(ActionEvent::PrintersScanned(Box::new(report)));
+        }
+        ActionRequest::ProbePrintersTelemetry(configured) => {
+            let hist_path = printer_maint::default_history_path();
+            let (telemetry, log) =
+                printer_maint::probe_all_telemetry(&configured, &runner, hist_path.as_deref());
+            let _ = tx.send(ActionEvent::PrintersTelemetryUpdated { telemetry, log });
+        }
+        ActionRequest::RunPrinterMaintenance {
+            printer_name,
+            printer_key,
+            lan_ipv4,
+            kind,
+        } => {
+            run_printer_maintenance_task(
+                &runner,
+                &printer_name,
+                &printer_key,
+                lan_ipv4.as_deref(),
+                kind,
+                tx,
+            );
+        }
+        ActionRequest::OpenPrinterWebPanel(url) => {
+            if let Some(safe_url) = printer_maint::validate_local_ews_url(&url) {
+                let _ = Command::new(printer_maint::XDG_OPEN_BIN)
+                    .arg(&safe_url)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+        }
+        ActionRequest::DiscoverScanners => {
+            let res = scanner::discover_scanners(&runner).map(|list| {
+                list.into_iter()
+                    .map(|dev| {
+                        let caps = scanner::query_scanner_capabilities(&runner, &dev.device_id);
+                        (dev, caps)
+                    })
+                    .collect()
+            });
+            let _ = tx.send(ActionEvent::ScannersDiscovered(res));
+        }
+        ActionRequest::ScanDocumentPage {
+            device_id,
+            caps,
+            mode,
+            dpi,
+            source,
+        } => {
+            let res =
+                scanner::export::scan_single_page(&runner, &device_id, &caps, mode, dpi, source);
+            let _ = tx.send(ActionEvent::ScanPageFinished(res));
+        }
+        ActionRequest::SaveScannedDocument {
+            pages,
+            format,
+            dest_path,
+        } => {
+            let res = scanner::export::save_scanned_document(&pages, format, &dest_path, 88);
+            let _ = tx.send(ActionEvent::ScanSaveFinished(res));
         }
         ActionRequest::CheckSelfUpdate { force } => {
             let cache_path = self_update::default_cache_path();
@@ -6345,10 +10028,7 @@ fn execute_request(
             } else {
                 let _ = tx.send(ActionEvent::ModalProgress {
                     title: modal_title.clone(),
-                    step: format!(
-                        "Downloading and verifying {}...",
-                        release.deb_asset_name
-                    ),
+                    step: format!("Downloading and verifying {}...", release.deb_asset_name),
                     percent: 15,
                     soft_ceiling: 55,
                 });
@@ -6366,7 +10046,11 @@ fn execute_request(
                                     percent: 65,
                                     soft_ceiling: 96,
                                 });
-                                let req = HelperRequest::InstallLocalDeb { deb_path, sha256 };
+                                let req = HelperRequest::InstallLocalDeb {
+                                    deb_path,
+                                    sha256,
+                                    allow_mixed_archives: false,
+                                };
                                 run_helper_streaming(&req, tx, active_pid, cancel_flag)
                             }
                             Err(err) => failed_helper_outcome(
@@ -6378,13 +10062,171 @@ fn execute_request(
                         let _ = fs::remove_dir_all(&staging);
                         res
                     }
-                    Err(err) => {
-                        failed_helper_outcome(HelperVerb::InstallLocalDeb, err, Vec::new())
-                    }
+                    Err(err) => failed_helper_outcome(HelperVerb::InstallLocalDeb, err, Vec::new()),
                 }
             };
             let _ = tx.send(ActionEvent::SelfUpdateInstalled { version, outcome });
         }
+    }
+}
+
+fn run_printer_maintenance_task(
+    runner: &dyn CommandRunner,
+    printer_name: &str,
+    printer_key: &str,
+    lan_ipv4: Option<&str>,
+    kind: PrinterMaintenanceKind,
+    tx: &Sender<ActionEvent>,
+) {
+    let action_label = kind.label();
+    let parse_ip = || -> Result<std::net::Ipv4Addr, String> {
+        let raw = lan_ipv4.ok_or_else(|| "printer has no private LAN IPv4 address".to_owned())?;
+        raw.parse::<std::net::Ipv4Addr>()
+            .map_err(|_| format!("invalid printer IPv4 address: {raw}"))
+    };
+
+    let result: Result<String, String> = match kind {
+        PrinterMaintenanceKind::EpsonNozzleCheck => parse_ip().and_then(|ip| {
+            let _ = tx.send(ActionEvent::PrinterMaintProgress {
+                printer_name: printer_name.to_owned(),
+                message: "Sending Epson ESC/P2 nozzle check (with automatic page eject)..."
+                    .to_owned(),
+                percent: 35,
+            });
+            let payload = printer_maint::build_epson_nozzle_check_bytes();
+            printer_maint::send_raw_tcp_9100(ip, &payload)?;
+            let _ = tx.send(ActionEvent::PrinterMaintProgress {
+                printer_name: printer_name.to_owned(),
+                message: "Nozzle check command sent; printer is printing the test pattern."
+                    .to_owned(),
+                percent: 100,
+            });
+            Ok("Nozzle check sent via ESC/P2 (port 9100).".to_owned())
+        }),
+        PrinterMaintenanceKind::EpsonHeadClean(channel) => parse_ip().and_then(|ip| {
+            let _ = tx.send(ActionEvent::PrinterMaintProgress {
+                printer_name: printer_name.to_owned(),
+                message: format!("Starting Epson head cleaning ({})...", channel.label()),
+                percent: 15,
+            });
+            let payload = printer_maint::build_epson_head_clean_bytes(channel);
+            printer_maint::send_raw_tcp_9100(ip, &payload)?;
+            thread::sleep(Duration::from_secs(3));
+
+            let mut saw_cleaning = false;
+            for step in 0u8..84 {
+                if let Some(st) = printer_maint::poll_epson_live_status(ip) {
+                    if st.is_cleaning() {
+                        saw_cleaning = true;
+                        let pct = 20u8.saturating_add((step.saturating_mul(2)).min(75));
+                        let _ = tx.send(ActionEvent::PrinterMaintProgress {
+                            printer_name: printer_name.to_owned(),
+                            message:
+                                "Cleaning printhead (SNMP 0x07 Cleaning) -- no paper is fed..."
+                                    .to_owned(),
+                            percent: pct,
+                        });
+                    } else if saw_cleaning && st == printer_maint::EpsonLiveStatus::Idle {
+                        let _ = tx.send(ActionEvent::PrinterMaintProgress {
+                            printer_name: printer_name.to_owned(),
+                            message: "Printhead cleaning completed (Idle).".to_owned(),
+                            percent: 100,
+                        });
+                        return Ok("Head cleaning completed (SNMP 0x04 Idle).".to_owned());
+                    } else if st == printer_maint::EpsonLiveStatus::Error {
+                        return Err("Printer reported an error status during cleaning.".to_owned());
+                    } else if !saw_cleaning && step >= 4 {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2500));
+            }
+            Ok(if saw_cleaning {
+                "Head cleaning command ran; check the printer LEDs to confirm completion."
+                    .to_owned()
+            } else {
+                "Head cleaning command sent via ESC/P2 (port 9100).".to_owned()
+            })
+        }),
+        PrinterMaintenanceKind::CmykPurge { channels, copies } => {
+            let _ = tx.send(ActionEvent::PrinterMaintProgress {
+                printer_name: printer_name.to_owned(),
+                message: format!(
+                    "Generating DeviceCMYK purge PDF ({}, {copies} page(s))...",
+                    channels.short_label()
+                ),
+                percent: 40,
+            });
+            printer_maint::submit_cmyk_purge_page(runner, printer_name, channels, copies).map(
+                |job| {
+                    if job.is_empty() {
+                        format!(
+                            "CMYK purge page ({}, {copies} page(s)) queued.",
+                            channels.short_label()
+                        )
+                    } else {
+                        format!("CMYK purge page queued ({job}).")
+                    }
+                },
+            )
+        }
+        PrinterMaintenanceKind::CupsClean => {
+            printer_maint::submit_cups_command(runner, printer_name, "Clean all")
+        }
+        PrinterMaintenanceKind::CupsSelfTest => {
+            printer_maint::submit_cups_command(runner, printer_name, "PrintSelfTestPage")
+        }
+        PrinterMaintenanceKind::HplipClean => {
+            run_hplip_cmd(runner, printer_name, printer_maint::HP_CLEAN_BIN)
+        }
+        PrinterMaintenanceKind::HplipAlign => {
+            run_hplip_cmd(runner, printer_name, printer_maint::HP_ALIGN_BIN)
+        }
+        PrinterMaintenanceKind::HplipTestPage => {
+            run_hplip_cmd(runner, printer_name, printer_maint::HP_TESTPAGE_BIN)
+        }
+    };
+
+    let detail = match &result {
+        Ok(msg) => msg.clone(),
+        Err(err) => err.clone(),
+    };
+    let updated_log = printer_maint::default_history_path().and_then(|path| {
+        printer_maint::record_maintenance_event(
+            &path,
+            printer_key,
+            printer_name,
+            &action_label,
+            &detail,
+            result.is_ok(),
+        )
+        .ok()
+    });
+
+    let _ = tx.send(ActionEvent::PrinterMaintFinished {
+        printer_name: printer_name.to_owned(),
+        action_label,
+        result,
+        log: updated_log,
+    });
+}
+
+fn run_hplip_cmd(
+    runner: &dyn CommandRunner,
+    printer_name: &str,
+    binary: &str,
+) -> Result<String, String> {
+    let cmd = printer_maint::plan_hplip_command(printer_name, binary)?;
+    match runner.run(&cmd) {
+        Ok(out) if !out.timed_out && out.success() => Ok("HPLIP maintenance completed.".to_owned()),
+        Ok(out) if out.timed_out => Err("HPLIP maintenance command timed out.".to_owned()),
+        Ok(out) => Err(format!(
+            "HPLIP command failed: {}",
+            out.stderr_text().trim()
+        )),
+        Err(e) => Err(format!("failed to run HPLIP command: {e}")),
     }
 }
 
@@ -6413,12 +10255,14 @@ pub fn install_self_update_sync(
 
     match self_update::stage_verified_self_update_deb(runner, release, staging_dir) {
         Ok((deb_path, sha256)) => {
-            let req = HelperRequest::InstallLocalDeb { deb_path, sha256 };
+            let req = HelperRequest::InstallLocalDeb {
+                deb_path,
+                sha256,
+                allow_mixed_archives: false,
+            };
             run_helper_sync(runner, &req, respect_gate)
         }
-        Err(err) => {
-            failed_helper_outcome(HelperVerb::InstallLocalDeb, err.to_string(), Vec::new())
-        }
+        Err(err) => failed_helper_outcome(HelperVerb::InstallLocalDeb, err.to_string(), Vec::new()),
     }
 }
 
@@ -6499,6 +10343,7 @@ mod tests {
     fn pkexec_helper_cmd_validates_and_rejects_flag_smuggling() {
         let ok_req = HelperRequest::Install {
             packages: vec!["hyprland".to_owned()],
+            allow_mixed_archives: false,
         };
         let cmd = build_pkexec_helper_cmd(&ok_req).expect("valid helper request");
         assert_eq!(
@@ -6508,6 +10353,7 @@ mod tests {
 
         let bad_req = HelperRequest::Install {
             packages: vec!["--force-yes".to_owned()],
+            allow_mixed_archives: false,
         };
         assert!(build_pkexec_helper_cmd(&bad_req).is_err());
 
@@ -6941,7 +10787,11 @@ mod tests {
             if let Some(pos) = cmd.args.iter().position(|a| a == "--output")
                 && let Some(dest) = cmd.args.get(pos + 1)
             {
-                if cmd.args.iter().any(|a| a.ends_with("cachyos-znver4.db.sig")) {
+                if cmd
+                    .args
+                    .iter()
+                    .any(|a| a.ends_with("cachyos-znver4.db.sig"))
+                {
                     fs::write(dest, b"SIG-DB").expect("write mock sig");
                     return Ok(Output {
                         code: Some(0),
@@ -7114,7 +10964,8 @@ mod tests {
     #[test]
     fn noctalia_builder_cmd_and_hyprland_noctalia_one_flow_work_end_to_end() {
         let staging = temp_dir("noctalia-flow");
-        let script = find_noctalia_builder_script().expect("repo fallback finds build-noctalia-deb.sh");
+        let script =
+            find_noctalia_builder_script().expect("repo fallback finds build-noctalia-deb.sh");
 
         // Command builder validates version & supports both --fetch-release-tag and pinned --sha256.
         let fetch_cmd =
@@ -7179,22 +11030,103 @@ mod tests {
         );
         assert_eq!(outcome.exit, HelperExitKind::Succeeded);
         assert_eq!(outcome.verb, HelperVerb::InstallLocalDeb);
-        assert_eq!(progress_msgs.len(), 3);
+        assert!(progress_msgs.len() >= 3);
 
         let calls = seen_cmds.lock().expect("lock");
-        assert_eq!(calls.len(), 3, "expected APT install, bash builder, install-local-deb");
-        assert_eq!(calls[0][0], PKEXEC_BIN);
-        assert_eq!(calls[0][2], "install");
-        assert!(calls[0].contains(&"xwayland".to_owned()));
-        assert_eq!(calls[1][0], BASH_BIN);
-        assert!(calls[1].contains(&"--fetch-release-tag".to_owned()));
-        assert_eq!(calls[2][0], PKEXEC_BIN);
-        assert_eq!(calls[2][2], "install-local-deb");
-        assert!(calls[2].contains(&deb_path.display().to_string()));
+        let non_curl: Vec<&Vec<String>> = calls
+            .iter()
+            .filter(|c| c.first().map(String::as_str) != Some(CURL_BIN))
+            .collect();
+        assert_eq!(
+            non_curl.len(),
+            3,
+            "expected APT install, bash builder, install-local-deb (got {non_curl:?})"
+        );
+        assert_eq!(non_curl[0][0], PKEXEC_BIN);
+        assert_eq!(non_curl[0][2], "install");
+        assert!(non_curl[0].contains(&"xwayland".to_owned()));
+        assert_eq!(non_curl[1][0], BASH_BIN);
+        assert!(non_curl[1].contains(&"--fetch-release-tag".to_owned()));
+        assert_eq!(non_curl[2][0], PKEXEC_BIN);
+        assert_eq!(non_curl[2][2], "install-local-deb");
+        assert!(non_curl[2].contains(&deb_path.display().to_string()));
 
         // ProgressToast is non-terminal; HyprlandNoctaliaFinished is terminal.
         assert!(!ActionEvent::ProgressToast("step".to_owned()).is_terminal());
         assert!(ActionEvent::HyprlandNoctaliaFinished(outcome).is_terminal());
+
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn install_hyprland_noctalia_falls_back_to_live_dpkg_when_flag_is_false() {
+        let staging = create_private_temp_staging("noctalia-dpkg-fallback").expect("staging");
+        let script = staging.join("build-noctalia-deb.sh");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write script");
+        let deb_path = staging.join("noctalia_5.6.0-1~norse1_amd64.deb");
+        fs::write(&deb_path, b"fake-noctalia-deb-payload").expect("write deb");
+
+        let seen_cmds = std::sync::Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let seen_ref = std::sync::Arc::clone(&seen_cmds);
+        let deb_path_for_stub = deb_path.clone();
+
+        let runner = StubRunner(move |cmd: &Cmd| {
+            let argv = cmd.argv().to_vec();
+            seen_ref.lock().expect("lock").push(argv.clone());
+            if argv.first().map(String::as_str) == Some(debian_update_core::dpkg::DPKG_QUERY) {
+                return Ok(Output {
+                    code: Some(0),
+                    stdout: b"hyprland\t0.57.2+ds-1\tamd64\tii \thyprland\n".to_vec(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                });
+            }
+            if argv.first().map(String::as_str) == Some(BASH_BIN) {
+                let (sha, _) =
+                    debian_update_core::debbuild::sha256_file(&deb_path_for_stub, 1024 * 1024)
+                        .expect("hash built deb");
+                let out = format!(
+                    "DEBIAN_UPDATE_NOCTALIA_DEB={}\nDEBIAN_UPDATE_NOCTALIA_SHA256={}\n",
+                    deb_path_for_stub.display(),
+                    sha
+                );
+                return Ok(Output {
+                    code: Some(0),
+                    stdout: out.into_bytes(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                });
+            }
+            Ok(Output {
+                code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                timed_out: false,
+            })
+        });
+
+        let outcome = install_hyprland_and_noctalia_sync(
+            &runner,
+            &[],
+            "5.6.0",
+            false,
+            Some(&script),
+            &staging,
+            false,
+            &mut |_| {},
+        );
+        assert_eq!(outcome.exit, HelperExitKind::Succeeded);
+        let calls = seen_cmds.lock().expect("lock");
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.first().map(String::as_str) == Some(BASH_BIN))
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.get(2).map(String::as_str) == Some("install-local-deb"))
+        );
 
         let _ = fs::remove_dir_all(&staging);
     }
@@ -7461,24 +11393,36 @@ mod tests {
         // 1. SCX repackaging: packs /usr/bin/scx_* + systemd unit, rejects missing binaries.
         let empty_scx = root.join("scx-empty");
         fs::create_dir_all(empty_scx.join("usr/bin")).expect("mkdir");
-        assert!(build_scx_scheds_deb(&sys_runner, &empty_scx, "1.0.9-1", &root.join("out-empty")).is_err());
+        assert!(
+            build_scx_scheds_deb(&sys_runner, &empty_scx, "1.0.9-1", &root.join("out-empty"))
+                .is_err()
+        );
 
         let scx_tree = root.join("scx-tree");
         fs::create_dir_all(scx_tree.join("usr/bin")).expect("mkdir bin");
         fs::create_dir_all(scx_tree.join("usr/lib/systemd/system")).expect("mkdir unit");
         fs::create_dir_all(scx_tree.join("etc/default")).expect("mkdir default");
         fs::write(scx_tree.join("usr/bin/scx_lavd"), b"\x7fELFfake-scx-lavd").expect("write lavd");
-        fs::write(scx_tree.join("usr/bin/scx_bpfland"), b"\x7fELFfake-scx-bpfland").expect("write bpfland");
+        fs::write(
+            scx_tree.join("usr/bin/scx_bpfland"),
+            b"\x7fELFfake-scx-bpfland",
+        )
+        .expect("write bpfland");
         fs::write(scx_tree.join("usr/bin/unrelated_tool"), b"ignore-me").expect("write unrelated");
         fs::write(
             scx_tree.join("usr/lib/systemd/system/scx.service"),
             b"[Unit]\nDescription=SCX\n",
         )
         .expect("write unit");
-        fs::write(scx_tree.join("etc/default/scx"), b"SCX_SCHEDULER=scx_lavd\n").expect("write cfg");
+        fs::write(
+            scx_tree.join("etc/default/scx"),
+            b"SCX_SCHEDULER=scx_lavd\n",
+        )
+        .expect("write cfg");
 
-        let scx_deb = build_scx_scheds_deb(&sys_runner, &scx_tree, "1.0.9-1", &root.join("scx-out"))
-            .expect("build scx-scheds-norse deb");
+        let scx_deb =
+            build_scx_scheds_deb(&sys_runner, &scx_tree, "1.0.9-1", &root.join("scx-out"))
+                .expect("build scx-scheds-norse deb");
         assert!(scx_deb.path.is_file());
         assert_eq!(scx_deb.sha256.len(), 64);
         assert!(
@@ -7604,11 +11548,8 @@ mod tests {
         // 3. Hyprland barebones validation rejects empty, Noctalia, and flag smuggling.
         assert!(validate_hyprland_barebones_packages(&[]).is_err());
         assert!(
-            validate_hyprland_barebones_packages(&[
-                "hyprland".to_owned(),
-                "noctalia".to_owned()
-            ])
-            .is_err()
+            validate_hyprland_barebones_packages(&["hyprland".to_owned(), "noctalia".to_owned()])
+                .is_err()
         );
         assert!(validate_hyprland_barebones_packages(&["--force-yes".to_owned()]).is_err());
 
@@ -7711,7 +11652,10 @@ mod tests {
                     .permissions()
                     .mode()
                     & 0o777;
-                assert_eq!(mode, 0o644, "staged .deb must be 0644 before helper verification");
+                assert_eq!(
+                    mode, 0o644,
+                    "staged .deb must be 0644 before helper verification"
+                );
                 let sha_idx = cmd
                     .args
                     .iter()
@@ -7754,7 +11698,11 @@ mod tests {
             }
             if cmd.program == DPKG_DEB_BIN {
                 let field = cmd.args.get(2).map(String::as_str).unwrap_or("");
-                let val = if field == "Package" { "wrong-pkg\n" } else { "amd64\n" };
+                let val = if field == "Package" {
+                    "wrong-pkg\n"
+                } else {
+                    "amd64\n"
+                };
                 return Ok(Output {
                     code: Some(0),
                     stdout: val.as_bytes().to_vec(),
@@ -7762,11 +11710,19 @@ mod tests {
                     timed_out: false,
                 });
             }
-            panic!("must not invoke helper when metadata mismatches: {}", cmd.program);
+            panic!(
+                "must not invoke helper when metadata mismatches: {}",
+                cmd.program
+            );
         });
-        let bad_out = install_curated_epic_games_sync(&bad_meta_runner, &staging, false, &mut |_| {});
+        let bad_out =
+            install_curated_epic_games_sync(&bad_meta_runner, &staging, false, &mut |_| {});
         assert!(matches!(bad_out.exit, HelperExitKind::Failed { .. }));
-        assert!(bad_out.stderr.contains("Unexpected Epic Games Launcher .deb metadata"));
+        assert!(
+            bad_out
+                .stderr
+                .contains("Unexpected Epic Games Launcher .deb metadata")
+        );
 
         // 3. Refuses symlink .deb paths during inspection.
         let sym_path = staging.join("symlink-epic.deb");
@@ -7812,23 +11768,41 @@ mod tests {
             b"#!/bin/sh\nMANGOHUD_LIB_NAME=\"/usr/\\$LIB/mangohud/libMangoHud_shim.so\"\n",
         )
         .expect("write mangohud");
-        fs::write(root_64.join("usr/bin/mangoapp"), b"\x7fELFfake-mangoapp").expect("write mangoapp");
+        fs::write(root_64.join("usr/bin/mangoapp"), b"\x7fELFfake-mangoapp")
+            .expect("write mangoapp");
         fs::write(root_64.join("usr/bin/mangohudctl"), b"\x7fELFfake-ctl").expect("write ctl");
         fs::write(root_64.join("usr/bin/mangoplot"), b"#!/usr/bin/python3\n").expect("write plot");
-        fs::write(root_64.join("usr/lib/mangohud/libMangoHud.so"), b"\x7fELF64").expect("write so64");
-        fs::write(root_64.join("usr/lib/mangohud/libMangoHud_shim.so"), b"\x7fELF64shim")
-            .expect("write shim64");
+        fs::write(
+            root_64.join("usr/lib/mangohud/libMangoHud.so"),
+            b"\x7fELF64",
+        )
+        .expect("write so64");
+        fs::write(
+            root_64.join("usr/lib/mangohud/libMangoHud_shim.so"),
+            b"\x7fELF64shim",
+        )
+        .expect("write shim64");
         fs::write(
             root_64.join("usr/share/vulkan/implicit_layer.d/MangoHud.x86_64.json"),
             r#"{"layer":{"library_path":"/usr/lib/mangohud/libMangoHud.so"}}"#,
         )
         .expect("write vk64");
-        fs::write(root_64.join("usr/share/doc/mangohud/MangoHud.conf.example"), b"fps\n")
-            .expect("write doc");
+        fs::write(
+            root_64.join("usr/share/doc/mangohud/MangoHud.conf.example"),
+            b"fps\n",
+        )
+        .expect("write doc");
 
-        fs::write(root_32.join("usr/lib32/mangohud/libMangoHud.so"), b"\x7fELF32").expect("write so32");
-        fs::write(root_32.join("usr/lib32/mangohud/libMangoHud_shim.so"), b"\x7fELF32shim")
-            .expect("write shim32");
+        fs::write(
+            root_32.join("usr/lib32/mangohud/libMangoHud.so"),
+            b"\x7fELF32",
+        )
+        .expect("write so32");
+        fs::write(
+            root_32.join("usr/lib32/mangohud/libMangoHud_shim.so"),
+            b"\x7fELF32shim",
+        )
+        .expect("write shim32");
         fs::write(
             root_32.join("usr/share/vulkan/implicit_layer.d/MangoHud.x86.json"),
             r#"{"layer":{"library_path":"/usr/lib32/mangohud/libMangoHud.so"}}"#,
@@ -7945,7 +11919,10 @@ mod tests {
 
         // Unified update probe detects older norse-limine-bin automatically.
         let mut installed = std::collections::BTreeMap::new();
-        installed.insert(LIMINE_BIN_PACKAGE_NAME.to_owned(), "12.10.0-1~norse1".to_owned());
+        installed.insert(
+            LIMINE_BIN_PACKAGE_NAME.to_owned(),
+            "12.10.0-1~norse1".to_owned(),
+        );
         let extras = probe_unified_update_extras(&sys_runner, None, &[], &installed, &[], None);
         assert_eq!(
             extras.limine_binary_update.as_deref(),
@@ -8030,8 +12007,782 @@ mod tests {
         let bad_outcome = install_self_update_sync(&bad_runner, &release, &staging, false);
         assert!(matches!(bad_outcome.exit, HelperExitKind::Failed { .. }));
         let bad_calls = bad_runner.seen.lock().expect("lock");
-        assert_eq!(bad_calls.len(), 1, "must never invoke pkexec on SHA-256 mismatch");
+        assert_eq!(
+            bad_calls.len(),
+            1,
+            "must never invoke pkexec on SHA-256 mismatch"
+        );
         assert_eq!(bad_calls[0].0, self_update::CURL_BIN);
+
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn lact_asset_selection_for_distro_handles_ubuntu_24_26_and_debian_13() {
+        let root = temp_dir("lact-distro-detect");
+        let mk_profile = |name: &str, os_rel: &str| {
+            let dir = root.join(name);
+            fs::create_dir_all(dir.join("etc")).expect("mkdir etc");
+            fs::write(dir.join("etc/os-release"), os_rel).expect("write os-release");
+            DistroProfile::detect(&SysRoot::at(&dir))
+        };
+
+        let json_multi = r#"{
+            "tag_name": "v0.8.0",
+            "assets": [
+                {"name": "lact-0.8.0-0.amd64.debian-13.deb", "browser_download_url": "https://github.com/ilya-zlobintsev/LACT/releases/download/v0.8.0/lact-0.8.0-0.amd64.debian-13.deb"},
+                {"name": "lact-0.8.0-0.amd64.ubuntu-2404.deb", "browser_download_url": "https://github.com/ilya-zlobintsev/LACT/releases/download/v0.8.0/lact-0.8.0-0.amd64.ubuntu-2404.deb"},
+                {"name": "lact-0.8.0-0.amd64.ubuntu-2604.deb", "browser_download_url": "https://github.com/ilya-zlobintsev/LACT/releases/download/v0.8.0/lact-0.8.0-0.amd64.ubuntu-2604.deb"}
+            ]
+        }"#;
+
+        let u24 = mk_profile(
+            "u24",
+            "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n",
+        );
+        let u2604 = mk_profile(
+            "u2604",
+            "ID=ubuntu\nVERSION_ID=\"26.04\"\nVERSION_CODENAME=resolute\n",
+        );
+        let u2610 = mk_profile(
+            "u2610",
+            "ID=ubuntu\nVERSION_ID=\"26.10\"\nVERSION_CODENAME=stonking\n",
+        );
+        let deb13 = mk_profile(
+            "deb13",
+            "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\n",
+        );
+
+        assert_eq!(
+            select_lact_amd64_asset_for_distro(json_multi, &u24)
+                .expect("u24")
+                .asset_name,
+            "lact-0.8.0-0.amd64.ubuntu-2404.deb"
+        );
+        assert_eq!(
+            select_lact_amd64_asset_for_distro(json_multi, &u2604)
+                .expect("u2604")
+                .asset_name,
+            "lact-0.8.0-0.amd64.ubuntu-2604.deb"
+        );
+        assert_eq!(
+            select_lact_amd64_asset_for_distro(json_multi, &u2610)
+                .expect("u2610")
+                .asset_name,
+            "lact-0.8.0-0.amd64.ubuntu-2604.deb"
+        );
+        assert_eq!(
+            select_lact_amd64_asset_for_distro(json_multi, &deb13)
+                .expect("deb13")
+                .asset_name,
+            "lact-0.8.0-0.amd64.debian-13.deb"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hyprland_configs_for_distro_conf_omits_lua_and_suite_cmd_works() {
+        let files = render_hyprland_user_configs_for_distro(
+            &GpuProfile::Amd,
+            &[],
+            DistroKind::Ubuntu,
+            HyprConfigStyle::Conf,
+        )
+        .expect("render conf");
+        assert!(
+            !files.iter().any(|f| f.rel_path.ends_with(".lua")),
+            "Conf mode must not emit .lua files"
+        );
+        let conf = files
+            .iter()
+            .find(|f| f.rel_path == "hypr/hyprland.conf")
+            .expect("hyprland.conf");
+        assert!(conf.content.contains("debian-update-cursor.conf"));
+        assert!(conf.content.contains("hyprctl setcursor"));
+        let fastfetch = files
+            .iter()
+            .find(|f| f.rel_path == "fastfetch/config.jsonc")
+            .expect("fastfetch");
+        assert!(fastfetch.content.contains("38;2;233;84;32"));
+        assert!(!fastfetch.content.contains("debian-logo"));
+        let noctalia = files
+            .iter()
+            .find(|f| f.rel_path == "noctalia/config.toml")
+            .expect("noctalia");
+        assert!(noctalia.content.contains("debian-update-ubuntu.svg"));
+        assert!(!noctalia.content.contains("debian-logo"));
+
+        let kubuntu_files = render_hyprland_user_configs_for_distro(
+            &GpuProfile::Amd,
+            &["org.kde.konsole".to_owned(), "kitty".to_owned()],
+            DistroKind::Kubuntu,
+            HyprConfigStyle::Conf,
+        )
+        .expect("render kubuntu conf");
+        let kubuntu_noctalia = kubuntu_files
+            .iter()
+            .find(|f| f.rel_path == "noctalia/config.toml")
+            .expect("kubuntu noctalia");
+        assert!(kubuntu_noctalia.content.contains("org.kde.konsole"));
+        assert!(kubuntu_noctalia.content.contains("kubuntu"));
+
+        assert_eq!(
+            missing_noctalia_build_packages(|cmd| cmd == "curl"),
+            vec!["mmdebstrap", "uidmap"]
+        );
+        assert!(missing_noctalia_build_packages(|_| true).is_empty());
+
+        let staging = temp_dir("noctalia-suite-cmd");
+        let script = staging.join("build-noctalia-deb.sh");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write script");
+        let cmd =
+            build_noctalia_deb_cmd_for_suite(&script, "5.6.0", &staging, None, Some("resolute"))
+                .expect("suite cmd");
+        assert!(cmd.args.windows(2).any(|w| w == ["--suite", "resolute"]));
+        assert!(
+            build_noctalia_deb_cmd_for_suite(&script, "5.6.0", &staging, None, Some("--evil"))
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn stage_c1_distro_guards_block_system76_and_cachyos_outside_sid() {
+        let staging = temp_dir("c1-guards");
+        let pop_root = staging.join("pop-root");
+        fs::create_dir_all(pop_root.join("etc")).expect("mkdir etc");
+        fs::create_dir_all(pop_root.join("var/lib/dpkg")).expect("mkdir dpkg");
+        fs::write(
+            pop_root.join("etc/os-release"),
+            "ID=pop\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n",
+        )
+        .expect("write os-release");
+        fs::write(
+            pop_root.join("var/lib/dpkg/status"),
+            "Package: system76-scheduler\nStatus: install ok installed\nVersion: 2.0.0-1\n\n",
+        )
+        .expect("write dpkg status");
+        let pop_profile = DistroProfile::detect(&SysRoot::at(&pop_root));
+        assert!(pop_profile.system76_scheduler_present);
+
+        let panic_runner = StubRunner(|cmd: &Cmd| {
+            panic!(
+                "must refuse before running commands: {} {:?}",
+                cmd.program, cmd.args
+            );
+        });
+        let scx_out = install_curated_scx_for_distro_sync(
+            &panic_runner,
+            &SysRoot::at(&pop_root),
+            &pop_profile,
+            CpuLevel::V3,
+            Path::new(DEFAULT_CACHYOS_KEYRING),
+            &staging,
+            false,
+            &mut |_| {},
+        );
+        assert!(matches!(scx_out.exit, HelperExitKind::Failed { .. }));
+        assert!(scx_out.stderr.contains("system76-scheduler-conflict"));
+
+        let ananicy_out = install_curated_ananicy_for_distro_sync(
+            &panic_runner,
+            &pop_profile,
+            CpuLevel::V3,
+            Path::new(DEFAULT_CACHYOS_KEYRING),
+            &staging,
+            false,
+            &mut |_| {},
+        );
+        assert!(matches!(ananicy_out.exit, HelperExitKind::Failed { .. }));
+        assert!(ananicy_out.stderr.contains("system76-scheduler-conflict"));
+
+        // Non-Sid ProtonPlus routes to Flathub --system Flatpak, never CachyOS mirrors.
+        let flatpak_runner = StubRunner(|cmd: &Cmd| {
+            assert_eq!(cmd.program, "/usr/bin/flatpak");
+            assert!(cmd.args.contains(&"com.vysp3r.ProtonPlus".to_owned()));
+            Ok(Output {
+                code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                timed_out: false,
+            })
+        });
+        let pp_out = install_curated_cachyos_app_for_distro_sync(
+            &flatpak_runner,
+            &pop_profile,
+            CachyosCuratedApp::ProtonPlus,
+            CpuLevel::V3,
+            Path::new(DEFAULT_CACHYOS_KEYRING),
+            &staging,
+            false,
+            &mut |_| {},
+        );
+        assert_eq!(pp_out.exit, HelperExitKind::Succeeded);
+
+        // Non-Sid MangoHud falls back cleanly to native APT when GitHub release fetch is offline.
+        let mh_fallback_runner = StubRunner(|cmd: &Cmd| {
+            if cmd.program == CURL_BIN {
+                return Ok(Output {
+                    code: Some(6),
+                    stdout: Vec::new(),
+                    stderr: b"offline".to_vec(),
+                    timed_out: false,
+                });
+            }
+            if cmd.program == APT_CACHE_BIN {
+                return Ok(Output {
+                    code: Some(0),
+                    stdout: b"Package: mangohud\nVersion: 0.7.2-1\n".to_vec(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                });
+            }
+            if cmd.program == DPKG_BIN {
+                return Ok(Output {
+                    code: Some(0),
+                    stdout: b"i386\n".to_vec(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                });
+            }
+            if cmd.program == PKEXEC_BIN {
+                assert!(cmd.args.contains(&"install".to_owned()));
+                assert!(cmd.args.contains(&"mangohud".to_owned()));
+                assert!(cmd.args.contains(&"mangohud:i386".to_owned()));
+                return Ok(Output {
+                    code: Some(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                });
+            }
+            panic!("unexpected command: {} {:?}", cmd.program, cmd.args);
+        });
+        let mh_out = install_curated_mangohud_for_distro_sync(
+            &mh_fallback_runner,
+            &pop_profile,
+            CpuLevel::V3,
+            Path::new(DEFAULT_CACHYOS_KEYRING),
+            &staging,
+            false,
+            &mut |_| {},
+        );
+        assert_eq!(mh_out.exit, HelperExitKind::Succeeded);
+        assert_eq!(mh_out.verb, HelperVerb::Install);
+
+        // Probe curated GitHub updates detects newer LACT + Heroic via stub runner and populates UnifiedUpdateExtras::count().
+        let mut installed = BTreeMap::new();
+        installed.insert("lact".to_owned(), "0.7.4-0".to_owned());
+        installed.insert("heroic".to_owned(), "2.15.2".to_owned());
+        let cache_file = staging.join("gh-cache.json");
+        let gh_runner = StubRunner(|cmd: &Cmd| {
+            assert_eq!(cmd.program, CURL_BIN);
+            let url = cmd.args.last().map(String::as_str).unwrap_or("");
+            let tag = if url.contains("LACT") {
+                "v0.8.0"
+            } else {
+                "v2.16.1"
+            };
+            Ok(Output {
+                code: Some(0),
+                stdout: format!("{{\"tag_name\":\"{tag}\"}}").into_bytes(),
+                stderr: Vec::new(),
+                timed_out: false,
+            })
+        });
+        let found =
+            probe_curated_github_updates_with_runner(&gh_runner, &installed, Some(&cache_file));
+        assert_eq!(found.len(), 2);
+        let extras = UnifiedUpdateExtras {
+            curated_app_updates: found,
+            ..UnifiedUpdateExtras::default()
+        };
+        assert_eq!(extras.count(), 2);
+
+        // Noble IsolatedOptBundle installs host universe plumbing and invokes noble opt builder.
+        let noble_root = staging.join("noble-root");
+        fs::create_dir_all(noble_root.join("etc")).expect("mkdir etc");
+        fs::write(
+            noble_root.join("etc/os-release"),
+            "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n",
+        )
+        .expect("write noble os-release");
+        let noble_profile = DistroProfile::detect(&SysRoot::at(&noble_root));
+        let noble_stage = staging.join("noble-stage");
+        fs::create_dir_all(&noble_stage).expect("mkdir noble-stage");
+        let noble_deb =
+            noble_stage.join("norse-hyprland-noctalia_0.57.2+noctalia5.6.0-1~noble1_amd64.deb");
+        let noble_deb_stub = noble_deb.clone();
+        let noble_runner = StubRunner(move |cmd: &Cmd| {
+            if cmd.program == BASH_BIN {
+                assert!(
+                    cmd.args
+                        .iter()
+                        .any(|a| a.contains("build-noble-hyprland-noctalia-opt.sh"))
+                );
+                fs::write(&noble_deb_stub, b"!<arch>\nnoble-opt-deb").expect("write noble deb");
+                let sha = debbuild::sha256_bytes(b"!<arch>\nnoble-opt-deb");
+                return Ok(Output {
+                    code: Some(0),
+                    stdout: format!(
+                        "DEBIAN_UPDATE_NOBLE_HYPRLAND_DEB={}\nDEBIAN_UPDATE_NOBLE_HYPRLAND_SHA256={sha}\n",
+                        noble_deb_stub.display()
+                    )
+                    .into_bytes(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                });
+            }
+            if cmd.program == PKEXEC_BIN {
+                return Ok(Output {
+                    code: Some(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                });
+            }
+            panic!(
+                "unexpected command on Noble flow: {} {:?}",
+                cmd.program, cmd.args
+            );
+        });
+        let noble_out = install_hyprland_and_noctalia_for_distro_sync(
+            &noble_runner,
+            &noble_profile,
+            &["hyprland".to_owned()],
+            "5.6.0",
+            true,
+            None,
+            &noble_stage,
+            false,
+            &mut |_| {},
+        );
+        assert_eq!(noble_out.exit, HelperExitKind::Succeeded);
+        assert_eq!(noble_out.verb, HelperVerb::InstallLocalDeb);
+
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn filter_installed_kernels_for_cachyos_nvidia_suite_excludes_superseded_same_track_keeps_stock()
+    {
+        let installed = vec![
+            KernelRelease::parse("7.3.7-2-cachyos-bore").expect("old bore"),
+            KernelRelease::parse("7.3.8+deb14-amd64").expect("stock debian"),
+            KernelRelease::parse("6.18.2-2-cachyos-lts").expect("other cachyos track"),
+        ];
+        let filtered = filter_installed_kernels_for_cachyos_nvidia_suite(
+            installed,
+            CachyOsTrack::Bore,
+            "7.3.8-1",
+            Some("7.3.8-1-cachyos-bore"),
+        );
+        let rels: Vec<&str> = filtered.iter().map(|k| k.release.as_str()).collect();
+        assert_eq!(rels, vec!["7.3.8+deb14-amd64", "6.18.2-2-cachyos-lts"]);
+
+        // When only old BORE + Debian stock are present, planning on the filtered list must
+        // keep `needs_dkms == true` for Debian stock while never requesting `7.3.7-2-cachyos-bore`.
+        let only_bore_and_stock = filter_installed_kernels_for_cachyos_nvidia_suite(
+            vec![
+                KernelRelease::parse("7.3.7-2-cachyos-bore").expect("old bore"),
+                KernelRelease::parse("7.3.8+deb14-amd64").expect("stock debian"),
+            ],
+            CachyOsTrack::Bore,
+            "7.3.8-1",
+            Some("7.3.8-1-cachyos-bore"),
+        );
+        let gpu = PciNvidiaGpu {
+            slot: "0000:01:00.0".to_owned(),
+            device_id: 0x2684,
+            generation: debian_update_core::nvidia::NvidiaGeneration::ModernOpen,
+        };
+        let nv_plan = nvidia::plan_approved_nvidia_suite(
+            &[gpu],
+            CpuLevel::V3,
+            "620.0.0",
+            &only_bore_and_stock,
+            false,
+            false,
+        )
+        .expect("nvidia plan");
+        assert!(nv_plan.needs_dkms);
+        assert_eq!(nv_plan.kernel_targets.len(), 1);
+        assert_eq!(
+            nv_plan.kernel_targets[0].kernel_release,
+            "7.3.8+deb14-amd64"
+        );
+    }
+
+    #[test]
+    fn compute_unified_stage_ranges_and_proxy_scaling() {
+        let single = compute_unified_stage_ranges(true, false, false, false, false);
+        assert_eq!(single.step1_apt, Some((0, 99)));
+        assert_eq!(single.step2_cachyos, None);
+
+        let four = compute_unified_stage_ranges(true, true, true, false, true);
+        let s1 = four.step1_apt.expect("s1");
+        let s2 = four.step2_cachyos.expect("s2");
+        let s3 = four.step3_noctalia.expect("s3");
+        let s45 = four.step4_5_bootloader.expect("s45");
+        assert_eq!(s1.0, 0);
+        assert_eq!(s1.1, s2.0);
+        assert_eq!(s2.1, s3.0);
+        assert_eq!(s3.1, s45.0);
+        assert_eq!(s45.1, 99);
+        assert!(s1.0 < s1.1 && s2.0 < s2.1 && s3.0 < s3.1 && s45.0 < s45.1);
+
+        let (tx, rx) = mpsc::channel();
+        let out = run_stage_with_scaled_progress(
+            &tx,
+            (20, 60),
+            Phase::Install,
+            "Updating CachyOS BORE kernel",
+            |proxy_tx| {
+                let _ = proxy_tx.send(ActionEvent::HelperProgress(Event::RunStarted));
+                let _ = proxy_tx.send(ActionEvent::HelperProgress(Event::DownloadSpeed {
+                    bytes_per_sec: 42_800_000,
+                    final_rate: false,
+                }));
+                let _ = proxy_tx.send(ActionEvent::HelperProgress(Event::Progress {
+                    phase: Phase::Download,
+                    percent: 50,
+                }));
+                let _ = proxy_tx.send(ActionEvent::ModalProgress {
+                    title: "CachyOS".to_owned(),
+                    step: "Staging kernel...".to_owned(),
+                    percent: 50,
+                    soft_ceiling: 70,
+                });
+                let _ = proxy_tx.send(ActionEvent::HelperProgress(Event::Progress {
+                    phase: Phase::Install,
+                    percent: 100,
+                }));
+                let _ = proxy_tx.send(ActionEvent::HelperProgress(Event::RunFinished(Summary {
+                    end: End::Completed,
+                    done: 1,
+                    failed: 0,
+                    skipped: 0,
+                })));
+                HelperRunOutcome {
+                    verb: HelperVerb::ApplyPlan,
+                    exit: HelperExitKind::Succeeded,
+                    events: Vec::new(),
+                    stderr: String::new(),
+                }
+            },
+        );
+        assert_eq!(out.exit, HelperExitKind::Succeeded);
+
+        let forwarded: Vec<ActionEvent> = rx.try_iter().collect();
+        assert!(
+            !forwarded
+                .iter()
+                .any(|e| matches!(e, ActionEvent::HelperProgress(Event::RunFinished(_)))),
+            "intermediate RunFinished must be dropped"
+        );
+        assert!(
+            !forwarded
+                .iter()
+                .any(|e| matches!(e, ActionEvent::HelperProgress(Event::RunStarted))),
+            "RunStarted on non-zero stage range must be dropped"
+        );
+        assert!(forwarded.iter().any(|e| matches!(
+            e,
+            ActionEvent::HelperProgress(Event::DownloadSpeed {
+                bytes_per_sec: 42_800_000,
+                final_rate: false
+            })
+        )));
+        assert!(forwarded.iter().any(|e| matches!(
+            e,
+            ActionEvent::HelperProgress(Event::Progress {
+                phase: Phase::Download,
+                percent: 40
+            })
+        )));
+        assert!(forwarded.iter().any(|e| matches!(
+            e,
+            ActionEvent::HelperProgress(Event::Progress {
+                phase: Phase::Install,
+                percent: 60
+            })
+        )));
+        assert!(forwarded.iter().any(|e| matches!(
+            e,
+            ActionEvent::UnifiedStageUpdate {
+                phase: Phase::Install,
+                percent: 40,
+                soft_ceiling: Some(48),
+                detail: Some(d),
+                ..
+            } if d == "Staging kernel..."
+        )));
+        assert!(!ActionEvent::UnifiedStageUpdate {
+            phase: Phase::Install,
+            label: "x".to_owned(),
+            detail: None,
+            percent: 50,
+            soft_ceiling: Some(70),
+        }
+        .is_terminal());
+    }
+
+    #[test]
+    fn parse_ninja_compile_progress_parses_valid_prefixes_only() {
+        assert_eq!(parse_ninja_compile_progress("[42/185] Compiling C++ object foo.o"), Some((42, 185)));
+        assert_eq!(parse_ninja_compile_progress("  [1/1] Linking target noctalia"), Some((1, 1)));
+        assert_eq!(parse_ninja_compile_progress("[0/10] Generating header"), Some((0, 10)));
+        assert_eq!(parse_ninja_compile_progress("[11/10] bogus"), None);
+        assert_eq!(parse_ninja_compile_progress("[1/0] zero total"), None);
+        assert_eq!(parse_ninja_compile_progress("I: installing packages"), None);
+        assert_eq!(parse_ninja_compile_progress("Compiling [4/10] mid-line"), None);
+    }
+
+    #[test]
+    fn pkg_noctalia_fast_path_merges_and_falls_back_cleanly() {
+        let staging = temp_dir("pkg-noctalia-fast");
+        let trixie_root = staging.join("trixie-root");
+        fs::create_dir_all(trixie_root.join("etc")).expect("mkdir etc");
+        fs::write(
+            trixie_root.join("etc/os-release"),
+            "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\n",
+        )
+        .expect("write os-release");
+        let trixie_profile = DistroProfile::detect(&SysRoot::at(&trixie_root));
+
+        let deb1_bytes = b"synthetic-noctalia-deb-payload-1";
+        let deb2_bytes = b"synthetic-noctalia-data-deb-payload-2";
+        let deb3_bytes = b"synthetic-fonts-noctalia-tabler-payload-3";
+        let sha1 = debbuild::sha256_bytes(deb1_bytes);
+        let sha2 = debbuild::sha256_bytes(deb2_bytes);
+        let sha3 = debbuild::sha256_bytes(deb3_bytes);
+
+        let packages_body = format!(
+            "Package: noctalia\n\
+             Version: 5.7.0-1\n\
+             Architecture: amd64\n\
+             Size: {}\n\
+             SHA256: {sha1}\n\
+             Filename: pool/main/n/noctalia/noctalia_5.7.0-1_amd64.deb\n\
+             Depends: libc6 (>= 2.38), noctalia-data (= 5.7.0-1), fonts-noctalia-tabler\n\
+             Recommends: xdg-desktop-portal-hyprland\n\n\
+             Package: noctalia-data\n\
+             Version: 5.7.0-1\n\
+             Architecture: all\n\
+             Size: {}\n\
+             SHA256: {sha2}\n\
+             Filename: pool/main/n/noctalia/noctalia-data_5.7.0-1_all.deb\n\n\
+             Package: fonts-noctalia-tabler\n\
+             Version: 5.7.0-1\n\
+             Architecture: all\n\
+             Size: {}\n\
+             SHA256: {sha3}\n\
+             Filename: pool/main/n/noctalia/fonts-noctalia-tabler_5.7.0-1_all.deb\n\n",
+            deb1_bytes.len(),
+            deb2_bytes.len(),
+            deb3_bytes.len(),
+        );
+        let packages_sha = debbuild::sha256_bytes(packages_body.as_bytes());
+        let inrelease_body = format!(
+            "Origin: Noctalia\n\
+             Suite: trixie\n\
+             SHA256:\n \
+             {packages_sha} {} Packages\n",
+            packages_body.len()
+        );
+
+        let merged_deb_bytes = b"merged-noctalia-deb-archive";
+        let captured_control = std::sync::Arc::new(Mutex::new(String::new()));
+        let captured_control_ref = std::sync::Arc::clone(&captured_control);
+        let seen_cmds = std::sync::Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let seen_ref = std::sync::Arc::clone(&seen_cmds);
+
+        let runner = StubRunner(move |cmd: &Cmd| {
+            let argv = cmd.argv();
+            seen_ref.lock().expect("lock").push(argv.clone());
+            if cmd.program == CURL_BIN {
+                let out_idx = argv.iter().position(|a| a == "--output").expect("--output");
+                let out_path = Path::new(&argv[out_idx + 1]);
+                let url = argv.last().expect("url");
+                if url.ends_with("/InRelease") {
+                    fs::write(out_path, inrelease_body.as_bytes()).expect("write InRelease");
+                } else if url.ends_with("/Packages") {
+                    fs::write(out_path, packages_body.as_bytes()).expect("write Packages");
+                } else if url.ends_with("noctalia_5.7.0-1_amd64.deb") {
+                    fs::write(out_path, deb1_bytes).expect("write deb1");
+                } else if url.ends_with("noctalia-data_5.7.0-1_all.deb") {
+                    fs::write(out_path, deb2_bytes).expect("write deb2");
+                } else if url.ends_with("fonts-noctalia-tabler_5.7.0-1_all.deb") {
+                    fs::write(out_path, deb3_bytes).expect("write deb3");
+                } else {
+                    panic!("unexpected curl url: {url}");
+                }
+                return Ok(Output {
+                    code: Some(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                });
+            }
+            if cmd.program == DPKG_DEB_BIN {
+                if argv.get(1).map(String::as_str) == Some("-x") {
+                    let root = Path::new(argv.last().expect("root"));
+                    fs::create_dir_all(root.join("usr/bin")).expect("mkdir usr/bin");
+                    return Ok(Output {
+                        code: Some(0),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        timed_out: false,
+                    });
+                }
+                if argv.get(1).map(String::as_str) == Some("--root-owner-group") {
+                    let root = Path::new(&argv[4]);
+                    let out_deb = Path::new(&argv[5]);
+                    let ctrl = fs::read_to_string(root.join("DEBIAN/control")).expect("read control");
+                    *captured_control_ref.lock().expect("lock") = ctrl;
+                    fs::write(out_deb, merged_deb_bytes).expect("write merged deb");
+                    return Ok(Output {
+                        code: Some(0),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        timed_out: false,
+                    });
+                }
+            }
+            Ok(Output {
+                code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                timed_out: false,
+            })
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let out = install_hyprland_and_noctalia_for_distro_with_progress(
+            &runner,
+            &trixie_profile,
+            &[],
+            "5.7.0",
+            true,
+            None,
+            &staging,
+            false,
+            Some(&tx),
+            false,
+            &mut |_| {},
+        );
+        assert_eq!(out.exit, HelperExitKind::Succeeded);
+        let ctrl = captured_control.lock().expect("lock").clone();
+        assert!(ctrl.contains("Package: noctalia\n"));
+        assert!(ctrl.contains("Version: 5.7.0-1~norse1\n"));
+        assert!(ctrl.contains("Provides: notification-daemon\n"));
+        assert!(ctrl.contains("Recommends: xdg-desktop-portal-hyprland\n"));
+        assert!(!ctrl.contains("noctalia-data"));
+        assert!(!ctrl.contains("fonts-noctalia-tabler"));
+        assert!(ctrl.contains("libc6 (>= 2.38)"));
+
+        let cmds = seen_cmds.lock().expect("lock");
+        assert!(
+            !cmds.iter().any(|c| c.first().map(String::as_str) == Some(BASH_BIN)),
+            "fast pkg.noctalia.dev path must skip mmdebstrap builder"
+        );
+        let events: Vec<ActionEvent> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ActionEvent::HelperProgress(Event::DownloadSpeed { final_rate: false, .. })
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ActionEvent::HelperProgress(Event::DownloadSpeed { final_rate: true, .. })
+        )));
+
+        // Fallback test: when pkg.noctalia.dev does not yet publish requested version, falls back
+        // cleanly to build-noctalia-deb.sh.
+        let script = staging.join("build-noctalia-deb.sh");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write script");
+        let fallback_deb = staging.join("noctalia_5.9.0-1~norse1_amd64.deb");
+        let fallback_deb_ref = fallback_deb.clone();
+        let fallback_runner = StubRunner(move |cmd: &Cmd| {
+            if cmd.program == CURL_BIN {
+                return Ok(Output {
+                    code: Some(22),
+                    stdout: Vec::new(),
+                    stderr: b"404 Not Found".to_vec(),
+                    timed_out: false,
+                });
+            }
+            if cmd.program == BASH_BIN {
+                fs::write(&fallback_deb_ref, b"fallback-deb").expect("write fallback deb");
+                let (sha, _) =
+                    debbuild::sha256_file(&fallback_deb_ref, 1024 * 1024).expect("hash");
+                let out = format!(
+                    "DEBIAN_UPDATE_NOCTALIA_DEB={}\nDEBIAN_UPDATE_NOCTALIA_SHA256={}\n",
+                    fallback_deb_ref.display(),
+                    sha
+                );
+                return Ok(Output {
+                    code: Some(0),
+                    stdout: out.into_bytes(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                });
+            }
+            Ok(Output {
+                code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                timed_out: false,
+            })
+        });
+        let mut fallback_msgs = Vec::new();
+        let fb_out = install_hyprland_and_noctalia_for_distro_sync(
+            &fallback_runner,
+            &trixie_profile,
+            &[],
+            "5.9.0",
+            true,
+            Some(&script),
+            &staging,
+            false,
+            &mut |m| fallback_msgs.push(m),
+        );
+        assert_eq!(fb_out.exit, HelperExitKind::Succeeded);
+        assert!(fallback_msgs.iter().any(|m| m.contains("falling back to sandboxed mmdebstrap")));
+
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn staging_download_speed_watcher_tracks_extensions_and_ignores_unpacked_trees() {
+        let staging = temp_dir("speed-watcher");
+        fs::create_dir_all(staging.join("src")).expect("mkdir src");
+        fs::write(staging.join("src/ignored.pkg.tar.zst"), vec![0u8; 4096]).expect("write ignored");
+        assert_eq!(sum_staging_download_bytes(&staging, &[".pkg.tar.zst"], 0), 0);
+
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_staging_download_speed_watcher(
+            &staging,
+            &[".pkg.tar.zst"],
+            tx,
+            Arc::clone(&stop),
+        )
+        .expect("watcher handle");
+
+        fs::write(staging.join("linux-cachyos.pkg.tar.zst"), vec![1u8; 65536]).expect("write pkg");
+        thread::sleep(Duration::from_millis(450));
+        stop.store(true, Ordering::Relaxed);
+        handle.join().expect("join watcher");
+
+        let events: Vec<ActionEvent> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ActionEvent::HelperProgress(Event::DownloadSpeed { final_rate: false, .. })
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ActionEvent::HelperProgress(Event::DownloadSpeed { final_rate: true, .. })
+        )));
 
         let _ = fs::remove_dir_all(&staging);
     }

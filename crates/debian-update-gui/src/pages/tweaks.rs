@@ -9,6 +9,8 @@
 
 use std::collections::BTreeSet;
 
+use debian_update_core::distro::DistroProfile;
+use debian_update_core::shield::{self, ShieldVerdict};
 use debian_update_core::tweaks::{
     TWEAKS_SYSTEM_WRITE_OPEN, TweakId, TweakScope, TweakState, TweakStatus,
 };
@@ -60,22 +62,39 @@ pub fn show_tweaks_page(
     statuses: &[TweakStatus],
     state: &mut TweaksPageState,
 ) -> TweaksPageAction {
+    show_tweaks_page_with_profile(ui, statuses, state, None)
+}
+
+/// Renders the read-only Tweaks page with optional [`DistroProfile`] RustGuard gating.
+pub fn show_tweaks_page_with_profile(
+    ui: &mut Ui,
+    statuses: &[TweakStatus],
+    state: &mut TweaksPageState,
+    profile: Option<&DistroProfile>,
+) -> TweaksPageAction {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let t = theme::tokens_of(ui);
     let mut action = TweaksPageAction::None;
 
     head(
         ui,
-        "Tweaks",
-        Some("Small settings that make games, audio, and shutdown smoother."),
+        i18n.get(Key::GUI_TWEAKS_TITLE),
+        Some(i18n.get(Key::GUI_TWEAKS_SUB)),
         |ui| {
-            let refresh =
-                widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small);
+            let refresh = widgets::button(
+                ui,
+                i18n.get(Key::GUI_COMMON_REFRESH),
+                Some(Icon::Restart),
+                Kind::Ghost,
+                Size::Small,
+            );
             help_card::attach(
                 &refresh,
                 &HelpCardSpec {
                     title: "Refresh tweak status".to_owned(),
                     plain_summary: "Re-reads user and system drop-in files to check which tweaks are applied, external, or outdated.".to_owned(),
-                    badges: vec!["Read-only".to_owned()],
+                    badges: vec![i18n.get(Key::GUI_COMMON_READ_ONLY).to_owned()],
                     tech_detail: None,
                     related_command: None,
                 },
@@ -89,7 +108,7 @@ pub fn show_tweaks_page(
     body(ui, "tweaks-page", |ui| {
         if statuses.is_empty() {
             widgets::notice(ui, Tone::Info, Icon::Tweaks, |ui| {
-                widgets::label(ui, "No tweak entries were loaded.", Txt::Body, t.text_muted);
+                widgets::label(ui, i18n.get(Key::GUI_TWEAKS_EMPTY), Txt::Body, t.text_muted);
             });
             return;
         }
@@ -104,18 +123,22 @@ pub fn show_tweaks_page(
             .collect();
 
         if !user_tweaks.is_empty() {
-            widgets::section_cap(ui, "User settings", true);
+            widgets::section_cap(ui, i18n.get(Key::GUI_TWEAKS_USER_CAP), true);
             for status in &user_tweaks {
-                if let Some(a) = show_tweak_card(ui, status, state, &t) {
+                if let Some(a) = show_tweak_card(ui, status, state, profile, &t) {
                     action = a;
                 }
             }
         }
 
         if !system_tweaks.is_empty() {
-            widgets::section_cap(ui, "System settings", user_tweaks.is_empty());
+            widgets::section_cap(
+                ui,
+                i18n.get(Key::GUI_TWEAKS_SYSTEM_CAP),
+                user_tweaks.is_empty(),
+            );
             for status in system_tweaks {
-                if let Some(a) = show_tweak_card(ui, status, state, &t) {
+                if let Some(a) = show_tweak_card(ui, status, state, profile, &t) {
                     action = a;
                 }
             }
@@ -125,14 +148,47 @@ pub fn show_tweaks_page(
     action
 }
 
-fn noteworthy_badge(state: &TweakState) -> Option<(&'static str, Tone, Option<Icon>)> {
-    match state {
+fn is_platform_unavailable_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("relies on systemd")
+        || lower.contains("not installed")
+        || lower.contains("not available")
+        || lower.contains("not supported")
+        || lower.contains("ntsync")
+        || lower.contains("kernel")
+        || lower.contains("blocked")
+}
+
+fn shield_blocked_reason(profile: Option<&DistroProfile>, id: TweakId) -> Option<String> {
+    let p = profile?;
+    match shield::allows_tweak(p, id) {
+        ShieldVerdict::Hide { reason } | ShieldVerdict::HardBlock { reason, .. } => Some(reason),
+        ShieldVerdict::Allow | ShieldVerdict::AllowWithNote { .. } | ShieldVerdict::WarnGate { .. } => {
+            None
+        }
+    }
+}
+
+fn noteworthy_badge(
+    status: &TweakStatus,
+    shield_reason: Option<&str>,
+) -> Option<(&'static str, Tone, Option<Icon>)> {
+    if shield_reason.is_some() {
+        return Some(("Unavailable", Tone::Neutral, None));
+    }
+    match &status.state {
         TweakState::Applied => Some(("Applied", Tone::Ok, Some(Icon::Check))),
         TweakState::ActiveExternally { .. } => Some(("Active (existing)", Tone::Ok, Some(Icon::Check))),
         TweakState::NotApplied => None,
         TweakState::ModifiedByUsOutdated => Some(("Outdated", Tone::Warn, None)),
         TweakState::UnmanagedConflict => Some(("Conflict", Tone::Bad, Some(Icon::Bug))),
-        TweakState::Unreadable(_) => Some(("Unreadable", Tone::Bad, Some(Icon::Bug))),
+        TweakState::Unreadable(reason) => {
+            if is_platform_unavailable_reason(reason) {
+                Some(("Unavailable", Tone::Neutral, None))
+            } else {
+                Some(("Unreadable", Tone::Bad, Some(Icon::Bug)))
+            }
+        }
     }
 }
 
@@ -154,20 +210,28 @@ fn show_tweak_card(
     ui: &mut Ui,
     status: &TweakStatus,
     state: &mut TweaksPageState,
+    profile: Option<&DistroProfile>,
     t: &Tokens,
 ) -> Option<TweaksPageAction> {
     let mut triggered = None;
-    let badge = noteworthy_badge(&status.state);
+    let blocked_reason = shield_blocked_reason(profile, status.spec.id);
+    let badge = noteworthy_badge(status, blocked_reason.as_deref());
     let system_gated = status.spec.scope == TweakScope::System && !TWEAKS_SYSTEM_WRITE_OPEN;
     let is_conflict = matches!(status.state, TweakState::UnmanagedConflict);
-    let is_unreadable = matches!(status.state, TweakState::Unreadable(_));
+    let is_unreadable = !status.is_available();
+    let is_platform_unavailable = blocked_reason.is_some()
+        || matches!(&status.state, TweakState::Unreadable(r) if is_platform_unavailable_reason(r));
 
     let can_apply = !system_gated
+        && blocked_reason.is_none()
+        && status.is_available()
         && matches!(
             status.state,
             TweakState::NotApplied | TweakState::ModifiedByUsOutdated
         );
     let can_revert = !system_gated
+        && blocked_reason.is_none()
+        && status.is_available()
         && matches!(
             status.state,
             TweakState::Applied | TweakState::ModifiedByUsOutdated
@@ -176,10 +240,18 @@ fn show_tweak_card(
     let is_external = matches!(status.state, TweakState::ActiveExternally { .. });
     let is_applied = matches!(status.state, TweakState::Applied);
     let is_not_applied = matches!(status.state, TweakState::NotApplied);
-    let apply_disabled_tip = if is_conflict {
+    let apply_disabled_tip = if let Some(reason) = blocked_reason.as_deref() {
+        reason
+    } else if is_conflict {
         "Unmanaged conflict: we never overwrite files without our management marker."
     } else if is_external {
         "Already active via your existing system configuration - DebianUpdate leaves it untouched."
+    } else if is_platform_unavailable {
+        if let TweakState::Unreadable(r) = &status.state {
+            r.as_str()
+        } else {
+            "Not available on this kernel or init system."
+        }
     } else if is_unreadable {
         "Target path could not be safely inspected."
     } else if is_applied {
@@ -190,10 +262,18 @@ fn show_tweak_card(
         "This setting cannot be applied right now."
     };
 
-    let revert_disabled_tip = if is_conflict {
+    let revert_disabled_tip = if let Some(reason) = blocked_reason.as_deref() {
+        reason
+    } else if is_conflict {
         "Unmanaged conflict: we never delete files without our management marker."
     } else if is_external {
         "Managed outside DebianUpdate - edit or remove your existing config file directly."
+    } else if is_platform_unavailable {
+        if let TweakState::Unreadable(r) = &status.state {
+            r.as_str()
+        } else {
+            "Not available on this kernel or init system."
+        }
     } else if is_unreadable {
         "Target path could not be safely inspected."
     } else if is_not_applied {
@@ -204,11 +284,15 @@ fn show_tweak_card(
         "This setting cannot be reverted right now."
     };
 
-    let tile_tone = match status.state {
-        TweakState::Applied | TweakState::ActiveExternally { .. } => Tone::Ok,
-        TweakState::ModifiedByUsOutdated => Tone::Warn,
-        TweakState::UnmanagedConflict | TweakState::Unreadable(_) => Tone::Bad,
-        TweakState::NotApplied => Tone::Neutral,
+    let tile_tone = if is_platform_unavailable {
+        Tone::Neutral
+    } else {
+        match status.state {
+            TweakState::Applied | TweakState::ActiveExternally { .. } => Tone::Ok,
+            TweakState::ModifiedByUsOutdated => Tone::Warn,
+            TweakState::UnmanagedConflict | TweakState::Unreadable(_) => Tone::Bad,
+            TweakState::NotApplied => Tone::Neutral,
+        }
     };
 
     let scope_badge = match status.spec.scope {
@@ -274,12 +358,15 @@ fn show_tweak_card(
                         });
                     });
                 });
+                let apply_lbl = crate::tr(ui, debian_update_i18n::Key::GUI_COMMON_APPLY);
+                let revert_lbl = crate::tr(ui, debian_update_i18n::Key::GUI_COMMON_REVERT);
+                let details_lbl = crate::tr(ui, debian_update_i18n::Key::GUI_COMMON_DETAILS);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = space::SM;
                     ui.add_enabled_ui(can_apply, |ui| {
                         let resp = widgets::button(
                             ui,
-                            "Apply",
+                            apply_lbl,
                             apply_icon,
                             if can_apply { Kind::Normal } else { Kind::Ghost },
                             Size::Small,
@@ -291,22 +378,30 @@ fn show_tweak_card(
                         }
                     });
                     ui.add_enabled_ui(can_revert, |ui| {
-                        let resp =
-                            widgets::button(ui, "Revert", revert_icon, Kind::Ghost, Size::Small)
-                                .on_disabled_hover_text(revert_disabled_tip);
+                        let resp = widgets::button(
+                            ui,
+                            revert_lbl,
+                            revert_icon,
+                            Kind::Ghost,
+                            Size::Small,
+                        )
+                        .on_disabled_hover_text(revert_disabled_tip);
                         help_card::attach(&resp, &revert_help);
                         if resp.clicked() {
                             triggered = Some(TweaksPageAction::Revert(status.spec.id));
                         }
                     });
                     let open = state.is_expanded(status.spec.id);
-                    let exp = widgets::expander(ui, "Details", open);
+                    let exp = widgets::expander(ui, details_lbl, open);
                     help_card::attach(&exp, &details_help);
                     if exp.clicked() {
                         state.toggle(status.spec.id);
                     }
                 });
             } else {
+                let apply_lbl = crate::tr(ui, debian_update_i18n::Key::GUI_COMMON_APPLY);
+                let revert_lbl = crate::tr(ui, debian_update_i18n::Key::GUI_COMMON_REVERT);
+                let details_lbl = crate::tr(ui, debian_update_i18n::Key::GUI_COMMON_DETAILS);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = space::LG;
                     widgets::tile(ui, tweak_icon(status.spec.id), tile_tone, false, size::TILE);
@@ -315,16 +410,21 @@ fn show_tweak_card(
                         ui.spacing_mut().item_spacing.x = space::MD;
 
                         let open = state.is_expanded(status.spec.id);
-                        let exp = widgets::expander(ui, "Details", open);
+                        let exp = widgets::expander(ui, details_lbl, open);
                         help_card::attach(&exp, &details_help);
                         if exp.clicked() {
                             state.toggle(status.spec.id);
                         }
 
                         ui.add_enabled_ui(can_revert, |ui| {
-                            let resp =
-                                widgets::button(ui, "Revert", revert_icon, Kind::Ghost, Size::Small)
-                                    .on_disabled_hover_text(revert_disabled_tip);
+                            let resp = widgets::button(
+                                ui,
+                                revert_lbl,
+                                revert_icon,
+                                Kind::Ghost,
+                                Size::Small,
+                            )
+                            .on_disabled_hover_text(revert_disabled_tip);
                             help_card::attach(&resp, &revert_help);
                             if resp.clicked() {
                                 triggered = Some(TweaksPageAction::Revert(status.spec.id));
@@ -334,7 +434,7 @@ fn show_tweak_card(
                         ui.add_enabled_ui(can_apply, |ui| {
                             let resp = widgets::button(
                                 ui,
-                                "Apply",
+                                apply_lbl,
                                 apply_icon,
                                 if can_apply {
                                     Kind::Normal
@@ -361,7 +461,9 @@ fn show_tweak_card(
                 });
             }
 
-            if let TweakState::ActiveExternally { source } = &status.state {
+            if let Some(reason) = blocked_reason.as_deref() {
+                widgets::label(ui, reason, Txt::Small, t.text_muted);
+            } else if let TweakState::ActiveExternally { source } = &status.state {
                 widgets::label(
                     ui,
                     format!("Detected active via {source}"),
@@ -378,14 +480,18 @@ fn show_tweak_card(
                     );
                 });
             } else if let TweakState::Unreadable(reason) = &status.state {
-                widgets::notice(ui, Tone::Bad, Icon::Bug, |ui| {
-                    widgets::label(
-                        ui,
-                        format!("Cannot inspect target file: {reason}"),
-                        Txt::Small,
-                        t.text,
-                    );
-                });
+                if is_platform_unavailable {
+                    widgets::label(ui, reason, Txt::Small, t.text_muted);
+                } else {
+                    widgets::notice(ui, Tone::Bad, Icon::Bug, |ui| {
+                        widgets::label(
+                            ui,
+                            format!("Cannot inspect target file: {reason}"),
+                            Txt::Small,
+                            t.text,
+                        );
+                    });
+                }
             }
 
             if state.is_expanded(status.spec.id) {
@@ -729,6 +835,39 @@ mod tests {
         assert!(
             src.is_ascii(),
             "pages/tweaks.rs must stay strictly ASCII for UI glyphs"
+        );
+    }
+
+    #[test]
+    fn non_systemd_host_disables_systemd_tweaks_calmly() {
+        use debian_update_core::sysroot::SysRoot;
+        use debian_update_core::testkit::TempDir;
+
+        let tmp = TempDir::new("tweaks-sysvinit").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+        std::fs::create_dir_all(root.path("/etc")).expect("mkdir");
+        std::fs::write(
+            root.path("/etc/os-release"),
+            "ID=devuan\nVERSION_ID=\"6\"\nVERSION_CODENAME=excalibur\nPRETTY_NAME=\"Devuan GNU/Linux 6 (excalibur)\"\n",
+        )
+        .expect("os-release");
+        let profile = DistroProfile::detect(&root);
+        assert!(!profile.init.is_systemd());
+
+        let statuses = vec![make_status(TweakId::FastBootShutdown, TweakState::NotApplied)];
+        let mut state = TweaksPageState::default();
+        let mut h = Harness::builder()
+            .with_size([900.0, 600.0])
+            .build_ui(move |ui| {
+                let _ = show_tweaks_page_with_profile(ui, &statuses, &mut state, Some(&profile));
+            });
+        h.run();
+        assert_all_controls_named(&h);
+        assert!(h.query_by_role_and_label(Role::Label, "Unavailable").is_some());
+        assert!(
+            h.get_by_role_and_label(Role::Button, "Apply")
+                .accesskit_node()
+                .is_disabled()
         );
     }
 }

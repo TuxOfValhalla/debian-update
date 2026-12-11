@@ -29,7 +29,7 @@ glow = ["eframe/glow"]
 accesskit = ["eframe/accesskit"]
 
 [dependencies]
-debian-update-core.workspace = true
+debian-update-core = { workspace = true, features = ["scanner-export"] }
 debian-update-i18n.workspace = true
 serde_json.workspace = true
 # The family's toolkit and feature set (Norse HyprSettings HS/Cargo.toml:57-62, plus x11 as in

@@ -2,11 +2,13 @@
 //! nothing and changes nothing. Settings and language persist via `config.json` (preserving
 //! unknown tray keys), and live page models are loaded read-only through `debian-update-core`.
 
-use debian_update_gui::{App, config, measure, theme};
-use debian_update_i18n::{I18n, Key};
+use debian_update_core::distro::DistroProfile;
+use debian_update_core::sysroot::SysRoot;
+use debian_update_gui::{App, crisp, measure, theme};
 use eframe::egui;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Instant;
 
 fn main() -> eframe::Result {
@@ -15,18 +17,18 @@ fn main() -> eframe::Result {
     if !measuring {
         ensure_tray_running();
     }
-    let gui_cfg = config::default_config_path()
-        .as_deref()
-        .map(config::load_config)
-        .unwrap_or_default();
-    let i18n = I18n::detect(gui_cfg.language_override.as_deref());
-    let title = i18n.get(Key::GUI_APP_NAME);
+    let distro_kind = DistroProfile::detect(&SysRoot::real()).kind;
+    let title = crisp::distro_wordmark_name(distro_kind);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_app_id("debian-update-gui")
+        .with_inner_size([theme::size::WINDOW_W, theme::size::WINDOW_H])
+        .with_min_inner_size([theme::size::WINDOW_MIN_W, theme::size::WINDOW_MIN_H]);
+    if let Some(icon) = crisp::distro_window_icon(distro_kind) {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_app_id("debian-update-gui")
-            .with_inner_size([theme::size::WINDOW_W, theme::size::WINDOW_H])
-            .with_min_inner_size([theme::size::WINDOW_MIN_W, theme::size::WINDOW_MIN_H]),
+        viewport,
         renderer: renderer(),
         ..Default::default()
     };

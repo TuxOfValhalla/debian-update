@@ -46,17 +46,24 @@ const CATEGORY_ORDER: [DoctorCategory; 6] = [
 
 /// Renders the read-only Doctor health check page.
 pub fn show_doctor_page(ui: &mut Ui, report: &DoctorReport) -> DoctorPageAction {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let t = theme::tokens_of(ui);
     let mut action = DoctorPageAction::None;
 
     head(
         ui,
-        "Doctor",
-        Some("A health check of this computer. Nothing is changed by looking."),
+        i18n.get(Key::GUI_DOCTOR_TITLE),
+        Some(i18n.get(Key::GUI_DOCTOR_SUB)),
         |ui| {
             // Right-to-left layout: first button added appears rightmost.
-            let refresh =
-                widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small);
+            let refresh = widgets::button(
+                ui,
+                i18n.get(Key::GUI_COMMON_REFRESH),
+                Some(Icon::Restart),
+                Kind::Ghost,
+                Size::Small,
+            );
             help_card::attach(
                 &refresh,
                 &HelpCardSpec {
@@ -64,7 +71,7 @@ pub fn show_doctor_page(ui: &mut Ui, report: &DoctorReport) -> DoctorPageAction 
                     plain_summary:
                         "Runs all read-only system and desktop checks again without making changes."
                             .to_owned(),
-                    badges: vec!["Read-only".to_owned()],
+                    badges: vec![i18n.get(Key::GUI_COMMON_READ_ONLY).to_owned()],
                     tech_detail: None,
                     related_command: None,
                 },
@@ -74,7 +81,7 @@ pub fn show_doctor_page(ui: &mut Ui, report: &DoctorReport) -> DoctorPageAction 
             }
             let copy = widgets::button(
                 ui,
-                "Copy report",
+                i18n.get(Key::GUI_FAILED_COPY_REPORT),
                 Some(Icon::File),
                 Kind::Normal,
                 Size::Small,
@@ -96,7 +103,7 @@ pub fn show_doctor_page(ui: &mut Ui, report: &DoctorReport) -> DoctorPageAction 
             }
             let ask = widgets::button(
                 ui,
-                "Ask agent",
+                i18n.get(Key::GUI_FAILURE_ASK_AGENT),
                 Some(Icon::Doctor),
                 Kind::Normal,
                 Size::Small,
@@ -106,7 +113,7 @@ pub fn show_doctor_page(ui: &mut Ui, report: &DoctorReport) -> DoctorPageAction 
                 &HelpCardSpec {
                     title: "Ask diagnostic assistant".to_owned(),
                     plain_summary: "Opens read-only diagnostic guidance. Nothing on your computer is changed without your approval.".to_owned(),
-                    badges: vec!["Read-only".to_owned()],
+                    badges: vec![i18n.get(Key::GUI_COMMON_READ_ONLY).to_owned()],
                     tech_detail: Some(
                         "Shares the structured Doctor findings with the read-only assistant.".to_owned(),
                     ),
@@ -126,7 +133,7 @@ pub fn show_doctor_page(ui: &mut Ui, report: &DoctorReport) -> DoctorPageAction 
             widgets::notice(ui, Tone::Ok, Icon::Ok, |ui| {
                 widgets::label(
                     ui,
-                    "No diagnostic checks have reported any issues.",
+                    i18n.get(Key::GUI_DOCTOR_NO_ISSUES),
                     Txt::Body,
                     t.text,
                 );
@@ -144,7 +151,7 @@ pub fn show_doctor_page(ui: &mut Ui, report: &DoctorReport) -> DoctorPageAction 
             if items.is_empty() {
                 continue;
             }
-            widgets::section_cap(ui, category_title(category), first_section);
+            widgets::section_cap(ui, category_title_i18n(ui, category), first_section);
             first_section = false;
 
             let mut issues = Vec::new();
@@ -173,6 +180,19 @@ pub fn show_doctor_page(ui: &mut Ui, report: &DoctorReport) -> DoctorPageAction 
     action
 }
 
+fn category_title_i18n(ui: &Ui, category: DoctorCategory) -> &'static str {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
+    match category {
+        DoctorCategory::Packages => i18n.get(Key::GUI_DOCTOR_CAT_PACKAGES),
+        DoctorCategory::Desktop => i18n.get(Key::GUI_DOCTOR_CAT_DESKTOP),
+        DoctorCategory::Hardware => i18n.get(Key::GUI_DOCTOR_CAT_HARDWARE),
+        DoctorCategory::Privileges => i18n.get(Key::GUI_DOCTOR_CAT_PRIVILEGES),
+        DoctorCategory::Boot => i18n.get(Key::GUI_DOCTOR_CAT_BOOT),
+        DoctorCategory::Services => i18n.get(Key::GUI_DOCTOR_CAT_SERVICES),
+    }
+}
+
 fn category_title(category: DoctorCategory) -> &'static str {
     match category {
         DoctorCategory::Packages => "Packages",
@@ -184,34 +204,38 @@ fn category_title(category: DoctorCategory) -> &'static str {
     }
 }
 
-fn status_badge(status: CheckStatus) -> (&'static str, Tone, Option<Icon>) {
+fn status_badge(ui: &Ui, status: CheckStatus) -> (&'static str, Tone, Option<Icon>) {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     match status {
-        CheckStatus::Ok => ("Ok", Tone::Ok, Some(Icon::Check)),
-        CheckStatus::Info => ("Info", Tone::Info, Some(Icon::Info)),
-        CheckStatus::Unknown => ("Unknown", Tone::Neutral, None),
-        CheckStatus::Warn => ("Warn", Tone::Warn, None),
-        CheckStatus::Problem => ("Problem", Tone::Bad, Some(Icon::Bug)),
+        CheckStatus::Ok => (i18n.get(Key::GUI_DOCTOR_BADGE_OK), Tone::Ok, Some(Icon::Check)),
+        CheckStatus::Info => (i18n.get(Key::GUI_DOCTOR_BADGE_INFO), Tone::Info, Some(Icon::Info)),
+        CheckStatus::Unknown => (i18n.get(Key::GUI_DOCTOR_BADGE_UNKNOWN), Tone::Neutral, None),
+        CheckStatus::Warn => (i18n.get(Key::GUI_DOCTOR_BADGE_WARN), Tone::Warn, None),
+        CheckStatus::Problem => (i18n.get(Key::GUI_DOCTOR_BADGE_PROBLEM), Tone::Bad, Some(Icon::Bug)),
     }
 }
 
 fn show_overall_summary(ui: &mut Ui, report: &DoctorReport, t: &Tokens) {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let (tone, icon, headline) = match report.overall {
-        CheckStatus::Ok => (Tone::Ok, Icon::Ok, "Everything checked looks healthy."),
-        CheckStatus::Info => (
-            Tone::Info,
-            Icon::Info,
-            "Healthy, with informational notes to review.",
-        ),
+        CheckStatus::Ok => (Tone::Ok, Icon::Ok, i18n.get(Key::GUI_DOCTOR_OVERALL_OK)),
+        CheckStatus::Info => (Tone::Info, Icon::Info, i18n.get(Key::GUI_DOCTOR_OVERALL_INFO)),
         CheckStatus::Unknown => (
             Tone::Neutral,
             Icon::Info,
-            "Some checks could not be completed.",
+            i18n.get(Key::GUI_DOCTOR_OVERALL_UNKNOWN),
         ),
-        CheckStatus::Warn => (Tone::Warn, Icon::Doctor, "Some items need your attention."),
+        CheckStatus::Warn => (
+            Tone::Warn,
+            Icon::Doctor,
+            i18n.get(Key::GUI_DOCTOR_OVERALL_WARN),
+        ),
         CheckStatus::Problem => (
             Tone::Bad,
             Icon::Bug,
-            "Problems were found that should be repaired.",
+            i18n.get(Key::GUI_DOCTOR_OVERALL_PROBLEM),
         ),
     };
 
@@ -227,7 +251,14 @@ fn show_overall_summary(ui: &mut Ui, report: &DoctorReport, t: &Tokens) {
         .filter(|f| f.status == CheckStatus::Warn)
         .count();
 
-    let count_line = format!("Checked {total} items ({problems} problems, {warnings} warnings).");
+    let count_line = i18n.fmt(
+        Key::GUI_DOCTOR_COUNT_LINE,
+        &[
+            ("total", &total),
+            ("problems", &problems),
+            ("warnings", &warnings),
+        ],
+    );
 
     widgets::notice(ui, tone, icon, |ui| {
         ui.spacing_mut().item_spacing.y = space::XS;
@@ -240,7 +271,7 @@ fn show_compact_findings(ui: &mut Ui, findings: &[&DoctorFinding], t: &Tokens) {
     widgets::list(ui, false, |ui| {
         for (idx, finding) in findings.iter().enumerate() {
             ui.push_id(("doctor-compact", idx, &finding.id), |ui| {
-                let (badge_text, badge_tone, badge_icon) = status_badge(finding.status);
+                let (badge_text, badge_tone, badge_icon) = status_badge(ui, finding.status);
                 let lead_icon = match finding.status {
                     CheckStatus::Ok => Icon::Ok,
                     _ => Icon::Info,
@@ -348,6 +379,8 @@ fn finding_help_spec(finding: &DoctorFinding, title: &str) -> HelpCardSpec {
 }
 
 fn show_finding_card(ui: &mut Ui, finding: &DoctorFinding, t: &Tokens) -> Option<DoctorPageAction> {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let mut triggered = None;
     let title = finding_title(finding);
     let help = finding_help_spec(finding, &title);
@@ -356,7 +389,7 @@ fn show_finding_card(ui: &mut Ui, finding: &DoctorFinding, t: &Tokens) -> Option
         widgets::card(ui, widgets::pad(), radius::LG, |ui| {
             ui.spacing_mut().item_spacing.y = space::SM;
 
-            let (badge_text, badge_tone, badge_icon) = status_badge(finding.status);
+            let (badge_text, badge_tone, badge_icon) = status_badge(ui, finding.status);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = space::MD;
                 widgets::label_line(ui, &title, Txt::Title, t.text);
@@ -374,7 +407,7 @@ fn show_finding_card(ui: &mut Ui, finding: &DoctorFinding, t: &Tokens) -> Option
                     .ctx()
                     .data(|d| d.get_temp::<bool>(open_key))
                     .unwrap_or(false);
-                let exp = widgets::expander(ui, "Technical details", open);
+                let exp = widgets::expander(ui, i18n.get(Key::GUI_HELP_CARD_TECH_DETAILS), open);
                 help_card::attach(&exp, &help);
                 if exp.clicked() {
                     open = !open;
@@ -391,7 +424,7 @@ fn show_finding_card(ui: &mut Ui, finding: &DoctorFinding, t: &Tokens) -> Option
                             ui.spacing_mut().item_spacing.y = space::XS;
                             widgets::label(
                                 ui,
-                                format!("Check ID: {}", finding.id),
+                                i18n.fmt(Key::GUI_DOCTOR_CHECK_ID, &[("id", &finding.id)]),
                                 Txt::Mono,
                                 t.text_muted,
                             );
@@ -401,7 +434,10 @@ fn show_finding_card(ui: &mut Ui, finding: &DoctorFinding, t: &Tokens) -> Option
                             if let Some(suggestion) = &finding.suggestion {
                                 widgets::label(
                                     ui,
-                                    format!("Suggested action: {suggestion}"),
+                                    i18n.fmt(
+                                        Key::GUI_DOCTOR_SUGGESTED_ACTION,
+                                        &[("action", suggestion)],
+                                    ),
                                     Txt::Mono,
                                     t.text_muted,
                                 );
@@ -418,13 +454,13 @@ fn show_finding_card(ui: &mut Ui, finding: &DoctorFinding, t: &Tokens) -> Option
                         if finding.needs_root {
                             widgets::badge(
                                 ui,
-                                "Administrator required",
+                                i18n.get(Key::GUI_DOCTOR_ADMIN_REQUIRED),
                                 Tone::Warn,
                                 Some(Icon::Lock),
                             );
                             let btn = widgets::button(
                                 ui,
-                                "Run fix (needs administrator)",
+                                i18n.get(Key::GUI_DOCTOR_RUN_FIX_ADMIN),
                                 Some(Icon::Lock),
                                 Kind::Normal,
                                 Size::Small,
@@ -439,13 +475,13 @@ fn show_finding_card(ui: &mut Ui, finding: &DoctorFinding, t: &Tokens) -> Option
                         } else {
                             widgets::badge(
                                 ui,
-                                "No administrator needed",
+                                i18n.get(Key::GUI_DOCTOR_NO_ADMIN_NEEDED),
                                 Tone::Ok,
                                 Some(Icon::Check),
                             );
                             let btn = widgets::button(
                                 ui,
-                                "Run fix (no administrator needed)",
+                                i18n.get(Key::GUI_DOCTOR_RUN_FIX_USER),
                                 Some(Icon::Restart),
                                 Kind::Normal,
                                 Size::Small,
@@ -461,7 +497,12 @@ fn show_finding_card(ui: &mut Ui, finding: &DoctorFinding, t: &Tokens) -> Option
                     });
                 } else {
                     if finding.needs_root {
-                        widgets::badge(ui, "Administrator required", Tone::Warn, Some(Icon::Lock));
+                        widgets::badge(
+                            ui,
+                            i18n.get(Key::GUI_DOCTOR_ADMIN_REQUIRED),
+                            Tone::Warn,
+                            Some(Icon::Lock),
+                        );
                     }
                     widgets::label(ui, suggestion, Txt::Small, t.text_muted);
                 }

@@ -84,7 +84,7 @@ mmdebstrap chroot with dpkg-shlibdeps and Footprint Guard verification.
 Options:
   --version <5.x.y>     Pinned Noctalia v5 release version (default: 5.6.0)
   --arch <arch>         Target Debian architecture (default: amd64)
-  --suite <suite>       Debian chroot suite: sid or testing (default: sid)
+  --suite <suite>       Target suite: sid, testing, forky, trixie, resolute, or stonking (default: sid)
   --sha256 <64-hex>     Pinned SHA-256 hex digest of the GitHub release tag tarball
   --fetch-release-tag   Allow building a validated GitHub v5.x release tag over HTTPS without a pre-supplied --sha256
   --output-dir <dir>    Output directory for the built .deb (default: ./dist)
@@ -109,9 +109,9 @@ validate_inputs() {
     esac
 
     case "${NOCTALIA_SUITE}" in
-        sid|testing) ;;
+        sid|testing|forky|trixie|resolute|stonking) ;;
         *)
-            printf 'Error: unsupported Debian suite "%s" (expected sid or testing).\n' \
+            printf 'Error: unsupported suite "%s" (expected sid, testing, forky, trixie, resolute, or stonking).\n' \
                 "${NOCTALIA_SUITE}" >&2
             exit 1
             ;;
@@ -151,6 +151,10 @@ print_plan() {
     local deps_csv
     deps_csv="$(join_by_comma "${NOCTALIA_BUILD_DEPS[@]}")"
     local sha_display="${NOCTALIA_SHA256:-<required-64-hex-sha256>}"
+    local components_display=""
+    case "${NOCTALIA_SUITE}" in
+        resolute|stonking) components_display=" --components=main,universe" ;;
+    esac
 
     cat <<EOF
 Noctalia v5 Sandboxed Chroot Build Plan (D52/D54)
@@ -166,8 +170,8 @@ Max Tarball:    67108864 bytes (64 MiB)
 
 Build Stages:
   1. Download pinned GitHub release tag tarball over HTTPS and verify SHA-256 via sha256sum --check.
-  2. Create isolated rootless Debian chroot:
-     mmdebstrap --mode=unshare --variant=minbase --arch=${NOCTALIA_ARCH} --include=${deps_csv} ${NOCTALIA_SUITE} <workdir>/chroot
+  2. Create isolated rootless chroot:
+     mmdebstrap --mode=unshare --variant=minbase --arch=${NOCTALIA_ARCH}${components_display} --include=${deps_csv} ${NOCTALIA_SUITE} <workdir>/chroot
   3. Configure and compile Noctalia v5 (C++23/Luau) inside the chroot:
      meson setup build --prefix=/usr --buildtype=release -Dsystem_libraries=false -Dtests=disabled
      ninja -C build
@@ -302,11 +306,19 @@ run_build() {
         exit 1
     fi
 
+    local -a mmdebstrap_extra_args=()
+    case "${NOCTALIA_SUITE}" in
+        resolute|stonking)
+            mmdebstrap_extra_args+=("--components=main,universe")
+            ;;
+    esac
+
     # Run the entire build, staging, dpkg-shlibdeps, and smoke check inside a single rootless
     # mmdebstrap unshare session targeting /dev/null so subuid ownership stays completely self-
     # contained, avoids 0700 host-dir permission errors, and cleans up the chroot automatically.
     mmdebstrap --mode=unshare --variant=minbase \
         --arch="${NOCTALIA_ARCH}" \
+        "${mmdebstrap_extra_args[@]}" \
         --include="${deps_csv}" \
         --customize-hook='mkdir -p "$1/build/src" "$1/build/stage" "$1/build/debian"' \
         --customize-hook="sync-in ${src_root} /build/src" \

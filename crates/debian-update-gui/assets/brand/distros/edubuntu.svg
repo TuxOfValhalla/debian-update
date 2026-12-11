@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Edubuntu">
+  <title>Edubuntu</title>
+  <circle cx="24" cy="24" r="21" fill="#C62828"/>
+  <g fill="#FFFFFF">
+    <circle cx="24" cy="14.5" r="3"/>
+    <circle cx="15.5" cy="19.5" r="2.5"/>
+    <circle cx="32.5" cy="19.5" r="2.5"/>
+    <path d="M18.8 29.8c0-3.2 2.3-5.6 5.2-5.6s5.2 2.4 5.2 5.6v3.4h-10.4v-3.4z"/>
+    <path d="M11.6 31.2c0-2.5 1.7-4.4 3.9-4.4 1 0 1.9.4 2.6 1-.5 1-.8 2.2-.8 3.4v2h-5.7v-2z"/>
+    <path d="M30.7 31.2c0-1.2-.3-2.4-.8-3.4.7-.6 1.6-1 2.6-1 2.2 0 3.9 1.9 3.9 4.4v2h-5.7v-2z"/>
+  </g>
+</svg>

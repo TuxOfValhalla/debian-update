@@ -11,6 +11,7 @@
 //! * Core systemd services in [`PROTECTED_CORE_UNITS`] are flagged so callers never offer to mask
 //!   them.
 
+use crate::distro::{self, InitKind};
 use crate::runner::{Cmd, CommandRunner};
 use crate::sysroot::SysRoot;
 use std::collections::{HashMap, HashSet};
@@ -84,6 +85,15 @@ pub const PROTECTED_CORE_UNITS: &[&str] = &[
     "gdm3.service",
     "lightdm.service",
     "greetd.service",
+    "cosmic-greeter.service",
+    "system76-power.service",
+    "system76-scheduler.service",
+    "apparmor.service",
+    "ufw.service",
+    "snapd.service",
+    "snapd.socket",
+    "unattended-upgrades.service",
+    "fwupd.service",
     "getty@tty1.service",
 ];
 
@@ -250,6 +260,22 @@ impl FirewallStatus {
         }
         vec![22]
     }
+
+    fn detected_non_systemd_init(&self) -> Option<InitKind> {
+        let marker = "Init system: ";
+        let idx = self.detail.find(marker)?;
+        let rest = &self.detail[idx + marker.len()..];
+        let slug = rest.split_whitespace().next()?;
+        if !rest.contains("(non-systemd)") {
+            return None;
+        }
+        match slug {
+            "sysvinit" => Some(InitKind::SysVinit),
+            "openrc" => Some(InitKind::OpenRc),
+            "runit" => Some(InitKind::Runit),
+            _ => None,
+        }
+    }
 }
 
 /// Pure firewall change plan returned by [`plan_firewall_profile`].
@@ -282,6 +308,12 @@ pub enum FirewallPlan {
 /// optionally queries read-only `ufw status` or `nft list ruleset` via `runner`.
 pub fn inspect_firewall(root: &SysRoot, runner: &dyn CommandRunner) -> FirewallStatus {
     let mut notes = Vec::new();
+    if !distro::effective_systemd(root) {
+        notes.push(format!(
+            "Init system: {} (non-systemd).",
+            distro::detect_init_kind(root).slug()
+        ));
+    }
     let ssh_detected = detect_ssh(root, &mut notes);
 
     // 1. Check UFW configuration under SysRoot.
@@ -367,7 +399,18 @@ pub fn inspect_firewall(root: &SysRoot, runner: &dyn CommandRunner) -> FirewallS
 /// `status.ssh_detected` is `true`, and returns [`FirewallPlan::GateClosedPreview`] while
 /// [`FIREWALL_WRITE_OPEN`] is `false`.
 pub fn plan_firewall_profile(status: &FirewallStatus, profile: FirewallProfile) -> FirewallPlan {
-    plan_firewall_profile_with_gate(status, profile, FIREWALL_WRITE_OPEN)
+    let init = status.detected_non_systemd_init().unwrap_or(InitKind::Systemd);
+    plan_firewall_profile_with_gate(status, profile, FIREWALL_WRITE_OPEN, init)
+}
+
+/// Plans applying `profile` given a read-only [`FirewallStatus`] and explicit [`InitKind`].
+#[must_use]
+pub fn plan_firewall_profile_for_init(
+    status: &FirewallStatus,
+    profile: FirewallProfile,
+    init: InitKind,
+) -> FirewallPlan {
+    plan_firewall_profile_with_gate(status, profile, FIREWALL_WRITE_OPEN, init)
 }
 
 /// Builds a UI preview plan for `profile` when unprivileged inspection could not read root-only
@@ -381,10 +424,21 @@ pub fn plan_firewall_profile_preview(
     status: &FirewallStatus,
     profile: FirewallProfile,
 ) -> FirewallPlan {
+    let init = status.detected_non_systemd_init().unwrap_or(InitKind::Systemd);
+    plan_firewall_profile_preview_for_init(status, profile, init)
+}
+
+/// Init-aware variant of [`plan_firewall_profile_preview`].
+#[must_use]
+pub fn plan_firewall_profile_preview_for_init(
+    status: &FirewallStatus,
+    profile: FirewallProfile,
+    init: InitKind,
+) -> FirewallPlan {
     if status.is_rules_permission_denied() {
         let mut synthetic = status.clone();
         synthetic.unmanaged_rules_present = false;
-        let mut plan = plan_firewall_profile_with_gate(&synthetic, profile, false);
+        let mut plan = plan_firewall_profile_with_gate(&synthetic, profile, false, init);
         if let FirewallPlan::GateClosedPreview { warnings, .. } = &mut plan {
             warnings.push(
                 "Administrator verification checks /etc/ufw/user*.rules before applying and refuses if custom rules exist."
@@ -393,13 +447,14 @@ pub fn plan_firewall_profile_preview(
         }
         return plan;
     }
-    plan_firewall_profile(status, profile)
+    plan_firewall_profile_for_init(status, profile, init)
 }
 
 fn plan_firewall_profile_with_gate(
     status: &FirewallStatus,
     profile: FirewallProfile,
     write_open: bool,
+    init: InitKind,
 ) -> FirewallPlan {
     if status.unmanaged_rules_present {
         return FirewallPlan::BlockedUnmanagedRules;
@@ -410,7 +465,7 @@ fn plan_firewall_profile_with_gate(
     let mut warnings = Vec::new();
     let commands = match status.backend {
         FirewallBackend::Ufw => build_ufw_commands(profile, &ssh_ports),
-        FirewallBackend::Nftables => build_nftables_commands(profile, &ssh_ports),
+        FirewallBackend::Nftables => build_nftables_commands(profile, &ssh_ports, init),
         FirewallBackend::NoneDetected => {
             warnings.push(
                 "No firewall backend was detected; install ufw or nftables before applying a profile."
@@ -458,7 +513,11 @@ fn build_ufw_commands(profile: FirewallProfile, ssh_ports: &[u16]) -> Vec<String
     cmds
 }
 
-fn build_nftables_commands(profile: FirewallProfile, ssh_ports: &[u16]) -> Vec<String> {
+fn build_nftables_commands(
+    profile: FirewallProfile,
+    ssh_ports: &[u16],
+    init: InitKind,
+) -> Vec<String> {
     let mut cmds = vec![format!(
         "# Write managed ruleset ({MARKER_LINE}) to {NFTABLES_CONF} with default input policy drop and output policy accept"
     )];
@@ -474,7 +533,23 @@ fn build_nftables_commands(profile: FirewallProfile, ssh_ports: &[u16]) -> Vec<S
     }
     cmds.push(format!("{NFT_BIN} -c -f {NFTABLES_CONF}"));
     cmds.push(format!("{NFT_BIN} -f {NFTABLES_CONF}"));
-    cmds.push(format!("{SYSTEMCTL_BIN} enable --now nftables.service"));
+    match init {
+        InitKind::SysVinit => {
+            cmds.push("update-rc.d nftables defaults".to_owned());
+            cmds.push("service nftables restart".to_owned());
+        }
+        InitKind::OpenRc => {
+            cmds.push("rc-update add nftables default".to_owned());
+            cmds.push("rc-service nftables restart".to_owned());
+        }
+        InitKind::Runit => {
+            cmds.push("ln -sfn /etc/sv/nftables /etc/service/nftables".to_owned());
+            cmds.push("sv restart nftables".to_owned());
+        }
+        InitKind::Systemd | InitKind::Other => {
+            cmds.push(format!("{SYSTEMCTL_BIN} enable --now nftables.service"));
+        }
+    }
     cmds
 }
 
@@ -868,6 +943,12 @@ pub fn inspect_failed_services(runner: &dyn CommandRunner) -> Result<Vec<FailedS
     if !out.success() {
         let stderr = out.stderr_text();
         let msg = stderr.trim();
+        if msg
+            .to_ascii_lowercase()
+            .contains("not been booted with systemd")
+        {
+            return Ok(Vec::new());
+        }
         return Err(if msg.is_empty() {
             format!("systemctl --failed exited with code {:?}", out.code)
         } else {
@@ -889,6 +970,18 @@ pub fn inspect_failed_services(runner: &dyn CommandRunner) -> Result<Vec<FailedS
     }
 
     Ok(services)
+}
+
+/// [`SysRoot`]-aware variant of [`inspect_failed_services`] that skips `systemctl` cleanly on
+/// non-systemd hosts (`SysVinit`, `OpenRC`, `Runit`).
+pub fn inspect_failed_services_for_root(
+    root: &SysRoot,
+    runner: &dyn CommandRunner,
+) -> Result<Vec<FailedService>, String> {
+    if !distro::effective_systemd(root) {
+        return Ok(Vec::new());
+    }
+    inspect_failed_services(runner)
 }
 
 fn parse_failed_unit_line(line: &str) -> Option<FailedService> {
@@ -1322,7 +1415,12 @@ mod tests {
         }
 
         // Verify the explicit closed-gate preview path still warns about FIREWALL_WRITE_OPEN.
-        let closed_preview = plan_firewall_profile_with_gate(&status, FirewallProfile::Public, false);
+        let closed_preview = plan_firewall_profile_with_gate(
+            &status,
+            FirewallProfile::Public,
+            false,
+            InitKind::Systemd,
+        );
         match closed_preview {
             FirewallPlan::GateClosedPreview {
                 commands,
@@ -1337,7 +1435,12 @@ mod tests {
         }
 
         // Verify the gate-open helper produces Ready with SSH preserved.
-        let ready = plan_firewall_profile_with_gate(&status, FirewallProfile::Home, true);
+        let ready = plan_firewall_profile_with_gate(
+            &status,
+            FirewallProfile::Home,
+            true,
+            InitKind::Systemd,
+        );
         match ready {
             FirewallPlan::Ready {
                 commands,
@@ -1675,6 +1778,100 @@ render:x:992:
         assert!(
             render.user_is_member,
             "primary GID must resolve past malformed /etc/passwd lines"
+        );
+    }
+
+    #[test]
+    fn protected_core_units_include_ubuntu_mint_pop_services() {
+        for unit in [
+            "apparmor.service",
+            "ufw.service",
+            "snapd.service",
+            "snapd.socket",
+            "system76-scheduler.service",
+            "unattended-upgrades.service",
+            "fwupd.service",
+        ] {
+            assert!(
+                PROTECTED_CORE_UNITS.contains(&unit),
+                "PROTECTED_CORE_UNITS missing {unit}"
+            );
+            assert!(is_protected_core_unit(unit));
+        }
+    }
+
+    #[test]
+    fn non_systemd_nftables_commands_and_failed_services_skip_systemctl() {
+        let tmp = TempDir::new("sysadmin-non-systemd").expect("tempdir");
+        let root = SysRoot::at(tmp.path());
+        write_file(&root, "/etc/inittab", "id:2:initdefault:\n");
+        write_file(
+            &root,
+            NFTABLES_CONF,
+            "#!/usr/sbin/nft -f\nflush ruleset\ntable inet filter {\n}\n",
+        );
+
+        let runner = FakeRunner::default().not_installed("nft");
+        let status = inspect_firewall(&root, &runner);
+        assert_eq!(status.backend, FirewallBackend::Nftables);
+
+        match plan_firewall_profile(&status, FirewallProfile::Public) {
+            FirewallPlan::Ready { commands, .. } => {
+                assert!(
+                    !commands.iter().any(|c| c.contains("systemctl")),
+                    "SysVinit nftables plan must not invoke systemctl: {commands:?}"
+                );
+                assert!(commands.iter().any(|c| c.contains("update-rc.d nftables")));
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        for (init, expected_cmd) in [
+            (InitKind::OpenRc, "rc-update add nftables default"),
+            (InitKind::Runit, "sv restart nftables"),
+        ] {
+            match plan_firewall_profile_for_init(&status, FirewallProfile::Home, init) {
+                FirewallPlan::Ready { commands, .. } => {
+                    assert!(
+                        !commands.iter().any(|c| c.contains("systemctl")),
+                        "{init:?} must not emit systemctl: {commands:?}"
+                    );
+                    assert!(
+                        commands.iter().any(|c| c.contains(expected_cmd)),
+                        "expected {expected_cmd} in {commands:?}"
+                    );
+                }
+                other => panic!("expected Ready for {init:?}, got {other:?}"),
+            }
+        }
+
+        // inspect_failed_services_for_root skips systemctl on non-systemd roots.
+        let failed_runner = FakeRunner::default();
+        let failed = inspect_failed_services_for_root(&root, &failed_runner)
+            .expect("non-systemd failed services");
+        assert!(failed.is_empty());
+        assert_eq!(failed_runner.calls_to("systemctl").len(), 0);
+
+        // inspect_failed_services also handles systemd's "not been booted with systemd" gracefully.
+        let non_sd_runner = FakeRunner::default().on(
+            &[
+                "systemctl",
+                "--failed",
+                "--plain",
+                "--no-legend",
+                "--no-pager",
+            ],
+            make_fixture(
+                "not_systemd",
+                1,
+                "",
+                "System has not been booted with systemd as init system (PID 1). Can't operate.\n",
+            ),
+        );
+        assert!(
+            inspect_failed_services(&non_sd_runner)
+                .expect("graceful empty")
+                .is_empty()
         );
     }
 }

@@ -863,6 +863,16 @@ pub fn encode(e: &Event) -> Value {
                 ("action", pkg_action(action)),
             ],
         ),
+        Event::DownloadSpeed {
+            bytes_per_sec,
+            final_rate,
+        } => (
+            "download_speed",
+            vec![
+                ("bytes_per_sec", Value::from(*bytes_per_sec)),
+                ("final_rate", Value::from(*final_rate)),
+            ],
+        ),
     };
     let mut o = Map::new();
     o.insert("v".into(), Value::from(VERSION));
@@ -936,6 +946,10 @@ pub fn decode(v: &Value) -> Result<Event, JsonError> {
         "package_action" => Event::PackageAction {
             package: text(o, "package")?,
             action: pkg_action_from(get(o, "action")?)?,
+        },
+        "download_speed" => Event::DownloadSpeed {
+            bytes_per_sec: int(o, "bytes_per_sec")?,
+            final_rate: flag(o, "final_rate")?,
         },
         k => return Err(unknown("event", k)),
     })
@@ -1297,6 +1311,14 @@ mod tests {
                 action,
             });
         }
+        v.push(Event::DownloadSpeed {
+            bytes_per_sec: 12_400_000,
+            final_rate: false,
+        });
+        v.push(Event::DownloadSpeed {
+            bytes_per_sec: 0,
+            final_rate: true,
+        });
         v
     }
 
@@ -1322,10 +1344,11 @@ mod tests {
             Event::RunFinished(_) => "run_finished",
             Event::Progress { .. } => "progress",
             Event::PackageAction { .. } => "package_action",
+            Event::DownloadSpeed { .. } => "download_speed",
         }
     }
 
-    const EVENT_KINDS: usize = 19;
+    const EVENT_KINDS: usize = 20;
 
     #[test]
     fn every_sample_round_trips_and_every_event_kind_is_sampled() {
@@ -1504,6 +1527,13 @@ mod tests {
                 if let PkgAction::Other(w) = action {
                     *w = g.text();
                 }
+            }
+            Event::DownloadSpeed {
+                bytes_per_sec,
+                final_rate,
+            } => {
+                *bytes_per_sec = g.number();
+                *final_rate = g.below(2) == 0;
             }
             _ => {}
         }

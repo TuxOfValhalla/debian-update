@@ -9,6 +9,10 @@ case "${1:-}" in
         if command -v pkill >/dev/null 2>&1; then
             pkill -x debian-update-tray >/dev/null 2>&1 || true
         fi
+        if command -v update-alternatives >/dev/null 2>&1; then
+            update-alternatives --remove-all debian-update-app-png >/dev/null 2>&1 || true
+            update-alternatives --remove-all debian-update-app-svg >/dev/null 2>&1 || true
+        fi
         ;;
     upgrade|failed-upgrade)
         ;;

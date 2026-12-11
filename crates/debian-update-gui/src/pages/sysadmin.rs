@@ -14,6 +14,7 @@
 //! inside Doctor tabs or containers, return [`SysadminPageAction`] intent values, and
 //! never execute shell commands. Every colour comes from [`theme::Tokens`].
 
+use debian_update_core::distro::DistroProfile;
 use debian_update_core::multilib::{
     GpuMultilibKind, MultilibReport, MultilibState, recommended_multilib_packages,
 };
@@ -86,11 +87,15 @@ pub enum SysadminPageAction {
 
 // ------------------------------------------------------------------ firewall
 
-fn backend_badge(backend: FirewallBackend) -> (&'static str, Tone, Option<Icon>) {
+fn backend_badge(ui: &Ui, backend: FirewallBackend) -> (&'static str, Tone, Option<Icon>) {
     match backend {
         FirewallBackend::Ufw => ("ufw", Tone::Neutral, Some(Icon::Shield)),
         FirewallBackend::Nftables => ("nftables", Tone::Neutral, Some(Icon::Shield)),
-        FirewallBackend::NoneDetected => ("None", Tone::Neutral, None),
+        FirewallBackend::NoneDetected => (
+            crate::tr(ui, debian_update_i18n::Key::GUI_SYS_FW_BACKEND_NONE),
+            Tone::Neutral,
+            None,
+        ),
     }
 }
 
@@ -148,6 +153,18 @@ pub fn show_firewall_view(
     status: &FirewallStatus,
     selected_profile: FirewallProfile,
 ) -> SysadminPageAction {
+    show_firewall_view_for_distro(ui, status, selected_profile, None)
+}
+
+/// Renders the Firewall status and profile preview view with [`DistroProfile`] awareness.
+pub fn show_firewall_view_for_distro(
+    ui: &mut Ui,
+    status: &FirewallStatus,
+    selected_profile: FirewallProfile,
+    profile: Option<&DistroProfile>,
+) -> SysadminPageAction {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let t = theme::tokens_of(ui);
     let mut action = SysadminPageAction::None;
 
@@ -155,19 +172,19 @@ pub fn show_firewall_view(
 
     let rules_perm_denied = status.is_rules_permission_denied();
     let ssh_ports = status.ssh_ports();
+    let is_non_debian = profile.is_some_and(|p| !p.kind.is_pure_debian());
 
     if rules_perm_denied {
         widgets::notice(ui, Tone::Info, Icon::Lock, |ui| {
             ui.spacing_mut().item_spacing.y = space::XS;
+            widgets::label(ui, i18n.get(Key::GUI_SYS_FW_PERM_TITLE), Txt::Title, t.text);
             widgets::label(
                 ui,
-                "Firewall rules require administrator read access",
-                Txt::Title,
-                t.text,
-            );
-            widgets::label(
-                ui,
-                "Debian restricts /etc/ufw/user.rules to root (0640). Profile previews remain available below, and administrator verification checks for custom rules before any change is applied.",
+                if is_non_debian {
+                    i18n.get(Key::GUI_SYS_FW_PERM_DISTRO)
+                } else {
+                    i18n.get(Key::GUI_SYS_FW_PERM_DEBIAN)
+                },
                 Txt::Body,
                 t.text,
             );
@@ -175,10 +192,15 @@ pub fn show_firewall_view(
     } else if status.unmanaged_rules_present {
         widgets::notice(ui, Tone::Warn, Icon::Bug, |ui| {
             ui.spacing_mut().item_spacing.y = space::XS;
-            widgets::label(ui, "Unmanaged firewall rules detected", Txt::Title, t.text);
             widgets::label(
                 ui,
-                "Existing firewall rules not created by debian-update are present. Unmanaged user rules are never overwritten automatically.",
+                i18n.get(Key::GUI_SYS_FW_UNMANAGED_TITLE),
+                Txt::Title,
+                t.text,
+            );
+            widgets::label(
+                ui,
+                i18n.get(Key::GUI_SYS_FW_UNMANAGED_BODY),
                 Txt::Body,
                 t.text,
             );
@@ -187,33 +209,58 @@ pub fn show_firewall_view(
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::MD;
-        widgets::label_line(ui, "Firewall status", Txt::Title, t.text);
-        if widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small).clicked() {
+        widgets::label_line(ui, i18n.get(Key::GUI_SYS_FW_STATUS_TITLE), Txt::Title, t.text);
+        if widgets::button(
+            ui,
+            i18n.get(Key::GUI_COMMON_REFRESH),
+            Some(Icon::Restart),
+            Kind::Ghost,
+            Size::Small,
+        )
+        .clicked()
+        {
             action = SysadminPageAction::Refresh;
         }
     });
 
     show_firewall_status_card(ui, status, &t);
 
+    if let Some(p) = profile
+        && !p.init.is_systemd()
+    {
+        widgets::label(
+            ui,
+            format!(
+                "Non-systemd init ({}) active: firewall rules are managed directly through ufw / nftables without systemd units.",
+                p.init.slug()
+            ),
+            Txt::Small,
+            t.text_muted,
+        );
+    }
+
     if status.ssh_detected {
         let port_desc = format_ssh_ports_label(&ssh_ports);
         widgets::notice(ui, Tone::Info, Icon::Shield, |ui| {
             widgets::label(
                 ui,
-                format!(
-                    "SSH server detected: every planned firewall profile keeps incoming SSH access ({port_desc}) open to prevent remote lockout."
-                ),
+                i18n.fmt(Key::GUI_SYS_FW_SSH_NOTICE, &[("ports", &port_desc)]),
                 Txt::Body,
                 t.text,
             );
         });
     }
 
-    widgets::section_cap(ui, "Safe firewall profiles", false);
+    widgets::section_cap(ui, i18n.get(Key::GUI_SYS_FW_PROFILES_CAP), false);
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = space::XS;
-        let home_tab = widgets::tab(ui, "Home", None, selected_profile == FirewallProfile::Home);
+        let home_tab = widgets::tab(
+            ui,
+            i18n.get(Key::GUI_SYS_FW_TAB_HOME),
+            None,
+            selected_profile == FirewallProfile::Home,
+        );
         help_card::attach(
             &home_tab,
             &firewall_profile_help(FirewallProfile::Home, &ssh_ports),
@@ -223,7 +270,7 @@ pub fn show_firewall_view(
         }
         let public_tab = widgets::tab(
             ui,
-            "Public",
+            i18n.get(Key::GUI_SYS_FW_TAB_PUBLIC),
             None,
             selected_profile == FirewallProfile::Public,
         );
@@ -247,7 +294,9 @@ pub fn show_firewall_view(
 }
 
 fn show_firewall_status_card(ui: &mut Ui, status: &FirewallStatus, t: &Tokens) {
-    let (backend_label, backend_tone, backend_icon) = backend_badge(status.backend);
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
+    let (backend_label, backend_tone, backend_icon) = backend_badge(ui, status.backend);
     let tile_tone = if status.unmanaged_rules_present && !status.is_rules_permission_denied() {
         Tone::Warn
     } else {
@@ -264,15 +313,30 @@ fn show_firewall_status_card(ui: &mut Ui, status: &FirewallStatus, t: &Tokens) {
                 ui.spacing_mut().item_spacing.y = space::SM;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = space::MD;
-                    widgets::label_line(ui, "Detected backend", Txt::Title, t.text);
+                    widgets::label_line(
+                        ui,
+                        i18n.get(Key::GUI_SYS_FW_BACKEND_TITLE),
+                        Txt::Title,
+                        t.text,
+                    );
                     widgets::badge(ui, backend_label, backend_tone, backend_icon);
                     if status.active {
-                        widgets::badge(ui, "Active", Tone::Ok, Some(Icon::Check));
+                        widgets::badge(
+                            ui,
+                            i18n.get(Key::GUI_COMMON_ACTIVE),
+                            Tone::Ok,
+                            Some(Icon::Check),
+                        );
                     } else {
-                        widgets::badge(ui, "Inactive", Tone::Warn, None);
+                        widgets::badge(ui, i18n.get(Key::GUI_COMMON_INACTIVE), Tone::Warn, None);
                     }
                     if status.ssh_detected {
-                        widgets::badge(ui, "SSH preserved", Tone::Info, Some(Icon::Shield));
+                        widgets::badge(
+                            ui,
+                            i18n.get(Key::GUI_SYS_FW_SSH_PRESERVED),
+                            Tone::Info,
+                            Some(Icon::Shield),
+                        );
                     }
                 });
 
@@ -290,14 +354,16 @@ fn show_profile_description_card(
     ssh_ports: &[u16],
     t: &Tokens,
 ) {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let (title, summary) = match profile {
         FirewallProfile::Home => (
-            "Home profile",
-            "For trusted local networks: blocks unsolicited incoming traffic, allows outgoing traffic, and permits local device discovery (mDNS).",
+            i18n.get(Key::GUI_SYS_FW_HOME_TITLE),
+            i18n.get(Key::GUI_SYS_FW_HOME_DESC),
         ),
         FirewallProfile::Public => (
-            "Public profile",
-            "For untrusted networks: blocks all unsolicited incoming traffic (keeping SSH open when detected) and allows outgoing traffic.",
+            i18n.get(Key::GUI_SYS_FW_PUBLIC_TITLE),
+            i18n.get(Key::GUI_SYS_FW_PUBLIC_DESC),
         ),
     };
 
@@ -318,10 +384,12 @@ fn show_firewall_plan(
     plan: &FirewallPlan,
     t: &Tokens,
 ) -> Option<FirewallProfile> {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let mut apply = None;
     let apply_label = match profile {
-        FirewallProfile::Home => "Apply Home profile",
-        FirewallProfile::Public => "Apply Public profile",
+        FirewallProfile::Home => i18n.get(Key::GUI_SYS_FW_APPLY_HOME),
+        FirewallProfile::Public => i18n.get(Key::GUI_SYS_FW_APPLY_PUBLIC),
     };
 
     match plan {
@@ -329,7 +397,7 @@ fn show_firewall_plan(
             widgets::notice(ui, Tone::Warn, Icon::Bug, |ui| {
                 widgets::label(
                     ui,
-                    "Profile preview is blocked because unmanaged firewall rules are present. Inspect or back up your custom rules before managing them here.",
+                    i18n.get(Key::GUI_SYS_FW_PLAN_BLOCKED),
                     Txt::Body,
                     t.text,
                 );
@@ -356,12 +424,22 @@ fn show_firewall_plan(
                 ui.spacing_mut().item_spacing.y = space::SM;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = space::MD;
-                    widgets::label_line(ui, "Profile plan", Txt::Label, t.text);
+                    widgets::label_line(ui, i18n.get(Key::GUI_SYS_FW_PLAN_TITLE), Txt::Label, t.text);
                     if is_preview {
-                        widgets::badge(ui, "Preview", Tone::Neutral, None);
+                        widgets::badge(
+                            ui,
+                            i18n.get(Key::GUI_SYS_FW_PREVIEW_BADGE),
+                            Tone::Neutral,
+                            None,
+                        );
                     }
                     if *preserves_ssh {
-                        widgets::badge(ui, "Preserves SSH", Tone::Info, Some(Icon::Check));
+                        widgets::badge(
+                            ui,
+                            i18n.get(Key::GUI_SYS_FW_PRESERVES_SSH),
+                            Tone::Info,
+                            Some(Icon::Check),
+                        );
                     }
                 });
 
@@ -381,7 +459,8 @@ fn show_firewall_plan(
                 };
                 widgets::label(ui, plain_plan, Txt::Body, t.text_muted);
 
-                if widgets::expander(ui, "Technical preview", tech_open).clicked() {
+                if widgets::expander(ui, i18n.get(Key::GUI_SYS_FW_TECH_PREVIEW), tech_open).clicked()
+                {
                     toggle_expander(ui, tech_id, tech_open);
                 }
                 if tech_open {
@@ -441,6 +520,17 @@ fn show_command_well(ui: &mut Ui, commands: &[String], t: &Tokens) {
 
 /// Renders the Failed System Services view.
 pub fn show_services_view(ui: &mut Ui, failed: &[FailedService]) -> SysadminPageAction {
+    show_services_view_for_distro(ui, failed, None)
+}
+
+/// Renders the System Services view with [`DistroProfile`] init-system awareness.
+pub fn show_services_view_for_distro(
+    ui: &mut Ui,
+    failed: &[FailedService],
+    profile: Option<&DistroProfile>,
+) -> SysadminPageAction {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let t = theme::tokens_of(ui);
     let mut action = SysadminPageAction::None;
 
@@ -448,15 +538,48 @@ pub fn show_services_view(ui: &mut Ui, failed: &[FailedService]) -> SysadminPage
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::MD;
-        widgets::label_line(ui, "Failed system services", Txt::Title, t.text);
-        if widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small).clicked() {
+        widgets::label_line(ui, i18n.get(Key::GUI_SYS_SVC_TITLE), Txt::Title, t.text);
+        if widgets::button(
+            ui,
+            i18n.get(Key::GUI_COMMON_REFRESH),
+            Some(Icon::Restart),
+            Kind::Ghost,
+            Size::Small,
+        )
+        .clicked()
+        {
             action = SysadminPageAction::Refresh;
         }
     });
 
+    if let Some(p) = profile
+        && !p.init.is_systemd()
+    {
+        widgets::card(ui, widgets::pad(), radius::LG, |ui| {
+            ui.spacing_mut().item_spacing.y = space::XS;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = space::MD;
+                widgets::label_line(
+                    ui,
+                    &format!("{} init active (non-systemd)", p.init.slug()),
+                    Txt::Title,
+                    t.text,
+                );
+                widgets::badge(ui, p.init.slug(), Tone::Neutral, None);
+            });
+            widgets::label(
+                ui,
+                "Services on this host are managed by SysVinit / OpenRC (/etc/init.d and service --status-all). systemd failed-unit probing is not used.",
+                Txt::Body,
+                t.text_muted,
+            );
+        });
+        return action;
+    }
+
     if failed.is_empty() {
         widgets::notice(ui, Tone::Ok, Icon::Ok, |ui| {
-            widgets::label(ui, "No failed system services detected.", Txt::Body, t.text);
+            widgets::label(ui, i18n.get(Key::GUI_SYS_SVC_EMPTY), Txt::Body, t.text);
         });
         return action;
     }
@@ -472,9 +595,19 @@ pub fn show_services_view(ui: &mut Ui, failed: &[FailedService]) -> SysadminPage
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = space::MD;
                     widgets::label_line(ui, &svc.unit, Txt::Title, t.text);
-                    widgets::badge(ui, "Failed", Tone::Bad, Some(Icon::Bug));
+                    widgets::badge(
+                        ui,
+                        i18n.get(Key::GUI_TX_STATUS_FAILED),
+                        Tone::Bad,
+                        Some(Icon::Bug),
+                    );
                     if svc.is_protected_core {
-                        let prot = widgets::badge(ui, "Protected core", Tone::Warn, None);
+                        let prot = widgets::badge(
+                            ui,
+                            i18n.get(Key::GUI_HUB_SERVICES_BADGE),
+                            Tone::Warn,
+                            None,
+                        );
                         help_card::attach(
                             &prot,
                             &help_spec(
@@ -502,7 +635,9 @@ pub fn show_services_view(ui: &mut Ui, failed: &[FailedService]) -> SysadminPage
                 };
                 widgets::label(ui, summary, Txt::Body, t.text);
 
-                if widgets::expander(ui, "Unit details", details_open).clicked() {
+                if widgets::expander(ui, i18n.get(Key::GUI_SYS_SVC_UNIT_DETAILS), details_open)
+                    .clicked()
+                {
                     toggle_expander(ui, details_id, details_open);
                 }
                 if details_open {
@@ -534,7 +669,7 @@ pub fn show_services_view(ui: &mut Ui, failed: &[FailedService]) -> SysadminPage
                 ui.add_space(space::XS);
                 let inspect = widgets::button(
                     ui,
-                    "Inspect unit",
+                    i18n.get(Key::GUI_SYS_SVC_INSPECT_BTN),
                     Some(Icon::Search),
                     Kind::Normal,
                     Size::Small,
@@ -575,20 +710,16 @@ fn group_icon(group: HardwareGroup) -> Icon {
     }
 }
 
-fn group_plain_summary(group: HardwareGroup) -> &'static str {
+fn group_plain_summary(ui: &Ui, group: HardwareGroup) -> &'static str {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     match group {
-        HardwareGroup::Sudo => {
-            "Administrator access to install updates and change system settings."
-        }
-        HardwareGroup::Dialout => {
-            "Access to serial ports and USB-to-serial adapters (such as microcontrollers)."
-        }
-        HardwareGroup::Lpadmin => "Add, configure, and manage local and network printers.",
-        HardwareGroup::Video => "Direct access to cameras, capture devices, and display hardware.",
-        HardwareGroup::Render => "Direct access to GPU hardware acceleration and compute.",
-        HardwareGroup::Plugdev => {
-            "Access to removable USB devices such as phones, flashers, and security keys."
-        }
+        HardwareGroup::Sudo => i18n.get(Key::GUI_SYS_GRP_SUDO_DESC),
+        HardwareGroup::Dialout => i18n.get(Key::GUI_SYS_GRP_DIALOUT_DESC),
+        HardwareGroup::Lpadmin => i18n.get(Key::GUI_SYS_GRP_LPADMIN_DESC),
+        HardwareGroup::Video => i18n.get(Key::GUI_SYS_GRP_VIDEO_DESC),
+        HardwareGroup::Render => i18n.get(Key::GUI_SYS_GRP_RENDER_DESC),
+        HardwareGroup::Plugdev => i18n.get(Key::GUI_SYS_GRP_PLUGDEV_DESC),
     }
 }
 
@@ -671,6 +802,8 @@ pub fn show_groups_view(
     username: &str,
     groups: &[GroupMembership],
 ) -> SysadminPageAction {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let t = theme::tokens_of(ui);
     let mut action = SysadminPageAction::None;
     let can_manage_user = is_manageable_unix_username(username);
@@ -681,23 +814,26 @@ pub fn show_groups_view(
         ui.spacing_mut().item_spacing.x = space::MD;
         widgets::label_line(
             ui,
-            format!("Hardware and administrator groups ({username})"),
+            i18n.fmt(Key::GUI_SYS_GRP_TITLE, &[("user", &username)]),
             Txt::Title,
             t.text,
         );
-        if widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small).clicked() {
+        if widgets::button(
+            ui,
+            i18n.get(Key::GUI_COMMON_REFRESH),
+            Some(Icon::Restart),
+            Kind::Ghost,
+            Size::Small,
+        )
+        .clicked()
+        {
             action = SysadminPageAction::Refresh;
         }
     });
 
     if groups.is_empty() {
         widgets::notice(ui, Tone::Info, Icon::Info, |ui| {
-            widgets::label(
-                ui,
-                "No hardware or administrator group membership data is available.",
-                Txt::Body,
-                t.text_muted,
-            );
+            widgets::label(ui, i18n.get(Key::GUI_SYS_GRP_EMPTY), Txt::Body, t.text_muted);
         });
         return action;
     }
@@ -706,11 +842,11 @@ pub fn show_groups_view(
         for (idx, item) in groups.iter().enumerate() {
             ui.push_id(("hardware-group-row", item.name), |ui| {
                 let (badge_label, badge_tone, badge_icon) = if !item.present_on_system {
-                    ("Group absent", Tone::Neutral, None)
+                    (i18n.get(Key::GUI_SYS_GRP_ABSENT), Tone::Neutral, None)
                 } else if item.user_is_member {
-                    ("Member", Tone::Ok, Some(Icon::Check))
+                    (i18n.get(Key::GUI_SYS_GRP_MEMBER), Tone::Ok, Some(Icon::Check))
                 } else {
-                    ("Not member", Tone::Warn, None)
+                    (i18n.get(Key::GUI_SYS_GRP_NOT_MEMBER), Tone::Warn, None)
                 };
 
                 widgets::row(
@@ -724,7 +860,7 @@ pub fn show_groups_view(
                         widgets::title_sub(
                             ui,
                             item.name,
-                            Some(group_plain_summary(item.group)),
+                            Some(group_plain_summary(ui, item.group)),
                             &t,
                         );
                     },
@@ -739,7 +875,10 @@ pub fn show_groups_view(
                             );
                             if item.present_on_system && can_manage_user {
                                 if !item.user_is_member {
-                                    let label = format!("Add to {}", item.name);
+                                    let label = i18n.fmt(
+                                        Key::GUI_SYS_GRP_ADD_BTN,
+                                        &[("group", &item.name)],
+                                    );
                                     let resp = widgets::button(
                                         ui,
                                         &label,
@@ -759,7 +898,10 @@ pub fn show_groups_view(
                                         };
                                     }
                                 } else if item.group != HardwareGroup::Sudo {
-                                    let label = format!("Remove from {}", item.name);
+                                    let label = i18n.fmt(
+                                        Key::GUI_SYS_GRP_REMOVE_BTN,
+                                        &[("group", &item.name)],
+                                    );
                                     let resp =
                                         widgets::button(ui, &label, None, Kind::Ghost, Size::Small);
                                     help_card::attach(
@@ -787,16 +929,22 @@ pub fn show_groups_view(
 
 // ------------------------------------------------------------------ multilib (32-bit i386)
 
-fn multilib_state_badge(state: MultilibState) -> (&'static str, Tone, Option<Icon>) {
+fn multilib_state_badge(ui: &Ui, state: MultilibState) -> (&'static str, Tone, Option<Icon>) {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     match state {
-        MultilibState::Ready => ("Ready", Tone::Ok, Some(Icon::Check)),
-        MultilibState::ArchEnabledMissingLibs => {
-            ("Missing 32-bit libs", Tone::Warn, Some(Icon::Info))
-        }
-        MultilibState::ArchEnabledNeedsIndexUpdate => {
-            ("APT index needed", Tone::Warn, Some(Icon::Info))
-        }
-        MultilibState::Disabled => ("i386 disabled", Tone::Warn, None),
+        MultilibState::Ready => (i18n.get(Key::GUI_COMMON_READY), Tone::Ok, Some(Icon::Check)),
+        MultilibState::ArchEnabledMissingLibs => (
+            i18n.get(Key::GUI_SYS_ML_MISSING_LIBS),
+            Tone::Warn,
+            Some(Icon::Info),
+        ),
+        MultilibState::ArchEnabledNeedsIndexUpdate => (
+            i18n.get(Key::GUI_SYS_ML_APT_NEEDED),
+            Tone::Warn,
+            Some(Icon::Info),
+        ),
+        MultilibState::Disabled => (i18n.get(Key::GUI_SYS_ML_DISABLED), Tone::Warn, None),
     }
 }
 
@@ -814,6 +962,18 @@ pub fn show_multilib_view(
     report: &MultilibReport,
     include_gaming_extras: bool,
 ) -> SysadminPageAction {
+    show_multilib_view_for_distro(ui, report, include_gaming_extras, false)
+}
+
+/// Renders the 32-bit (`i386`) Multilib readiness and setup view with Ubuntu-family vs Debian archive labels.
+pub fn show_multilib_view_for_distro(
+    ui: &mut Ui,
+    report: &MultilibReport,
+    include_gaming_extras: bool,
+    is_ubuntu_family: bool,
+) -> SysadminPageAction {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let t = theme::tokens_of(ui);
     let mut action = SysadminPageAction::None;
 
@@ -821,13 +981,21 @@ pub fn show_multilib_view(
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::MD;
-        widgets::label_line(ui, "32-bit (i386) multilib", Txt::Title, t.text);
-        if widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small).clicked() {
+        widgets::label_line(ui, i18n.get(Key::GUI_SYS_ML_TITLE), Txt::Title, t.text);
+        if widgets::button(
+            ui,
+            i18n.get(Key::GUI_COMMON_REFRESH),
+            Some(Icon::Restart),
+            Kind::Ghost,
+            Size::Small,
+        )
+        .clicked()
+        {
             action = SysadminPageAction::Refresh;
         }
     });
 
-    let (state_label, state_tone, state_icon) = multilib_state_badge(report.state);
+    let (state_label, state_tone, state_icon) = multilib_state_badge(ui, report.state);
     let tile_tone = match report.state {
         MultilibState::Ready => Tone::Neutral,
         MultilibState::ArchEnabledMissingLibs
@@ -865,12 +1033,22 @@ pub fn show_multilib_view(
                 ui.spacing_mut().item_spacing.y = space::XS;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = space::MD;
-                    widgets::label_line(ui, "32-bit app support", Txt::Title, t.text);
+                    widgets::label_line(
+                        ui,
+                        i18n.get(Key::GUI_SYS_ML_CARD_TITLE),
+                        Txt::Title,
+                        t.text,
+                    );
                     widgets::badge(ui, state_label, state_tone, state_icon);
                     if report.i386_enabled {
-                        widgets::badge(ui, "i386 enabled", Tone::Ok, Some(Icon::Check));
+                        widgets::badge(
+                            ui,
+                            i18n.get(Key::GUI_SYS_ML_I386_ON),
+                            Tone::Ok,
+                            Some(Icon::Check),
+                        );
                     } else {
-                        widgets::badge(ui, "i386 not enabled", Tone::Warn, None);
+                        widgets::badge(ui, i18n.get(Key::GUI_SYS_ML_I386_OFF), Tone::Warn, None);
                     }
                     widgets::badge(
                         ui,
@@ -881,16 +1059,17 @@ pub fn show_multilib_view(
                 });
 
                 let summary = if report.state == MultilibState::Ready && missing.is_empty() {
-                    "Your system is ready to run 32-bit apps and games such as Steam.".to_owned()
+                    i18n.get(Key::GUI_SYS_ML_READY_DESC).to_owned()
                 } else if !report.i386_enabled {
-                    "Turn on 32-bit (i386) support and install the matching graphics libraries to run Steam and older 32-bit apps.".to_owned()
+                    i18n.get(Key::GUI_SYS_ML_OFF_DESC).to_owned()
                 } else if !report.has_i386_apt_lists {
-                    "32-bit support is turned on, but package lists need a refresh before 32-bit libraries can be installed.".to_owned()
+                    i18n.get(Key::GUI_SYS_ML_INDEX_DESC).to_owned()
                 } else {
-                    format!(
-                        "{} of {} recommended 32-bit runtime libraries still need to be installed.",
-                        missing.len(),
-                        recommended.len()
+                    let missing_n = missing.len();
+                    let total_n = recommended.len();
+                    i18n.fmt(
+                        Key::GUI_SYS_ML_MISSING_DESC,
+                        &[("missing", &missing_n), ("total", &total_n)],
                     )
                 };
                 widgets::label(ui, summary, Txt::Body, t.text_muted);
@@ -898,11 +1077,11 @@ pub fn show_multilib_view(
         });
 
         let mut extras = include_gaming_extras;
-        let extras_resp = ui.checkbox(&mut extras, "Include gaming extras");
+        let extras_resp = ui.checkbox(&mut extras, i18n.get(Key::GUI_SYS_ML_GAMING_EXTRAS));
         help_card::attach(
             &extras_resp,
             &help_spec(
-                "Include gaming extras",
+                i18n.get(Key::GUI_SYS_ML_GAMING_EXTRAS),
                 "Also installs optional 32-bit performance overlay and audio plugins that many Steam and Wine games use.",
                 &["Gaming", "Optional"],
                 Some(
@@ -922,9 +1101,10 @@ pub fn show_multilib_view(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = space::MD;
             ui.add_enabled_ui(!arch_and_index_ready, |ui| {
+                let enable_lbl = i18n.get(Key::GUI_MULTILIB_ENABLE_I386);
                 let enable_resp = widgets::button(
                     ui,
-                    "Enable 32-bit (i386)",
+                    enable_lbl,
                     Some(Icon::Shield),
                     Kind::Normal,
                     Size::Small,
@@ -932,8 +1112,12 @@ pub fn show_multilib_view(
                 help_card::attach(
                     &enable_resp,
                     &help_spec(
-                        "Enable 32-bit (i386)",
-                        "Allows Debian to download and install 32-bit libraries alongside your 64-bit system, then refreshes package lists. Does not install any apps yet.",
+                        enable_lbl,
+                        if is_ubuntu_family {
+                            "Allows Ubuntu to download and install 32-bit libraries alongside your 64-bit system, then refreshes package lists. Does not install any apps yet."
+                        } else {
+                            "Allows Debian to download and install 32-bit libraries alongside your 64-bit system, then refreshes package lists. Does not install any apps yet."
+                        },
                         &["Multiarch", "Admin approval"],
                         Some(
                             "Runs dpkg --add-architecture i386 followed by apt-get update."
@@ -953,9 +1137,10 @@ pub fn show_multilib_view(
                 } else {
                     Kind::Primary
                 };
+                let install_lbl = i18n.get(Key::GUI_MULTILIB_INSTALL_STACK);
                 let install_resp = widgets::button(
                     ui,
-                    "Download & install 32-bit stack",
+                    install_lbl,
                     Some(Icon::Package),
                     install_kind,
                     Size::Small,
@@ -963,12 +1148,29 @@ pub fn show_multilib_view(
                 help_card::attach(
                     &install_resp,
                     &help_spec(
-                        "Download & install 32-bit stack",
-                        "Turns on 32-bit support if needed and installs the official Debian 32-bit runtime and graphics libraries matched to your GPU so Steam and 32-bit apps run smoothly.",
-                        &["Multiarch", "Official Debian", "Admin approval"],
+                        install_lbl,
+                        if is_ubuntu_family {
+                            "Turns on 32-bit support if needed and installs the Ubuntu universe/multiverse 32-bit runtime and graphics libraries matched to your GPU so Steam and 32-bit apps run smoothly."
+                        } else {
+                            "Turns on 32-bit support if needed and installs the official Debian 32-bit runtime and graphics libraries matched to your GPU so Steam and 32-bit apps run smoothly."
+                        },
+                        &[
+                            "Multiarch",
+                            if is_ubuntu_family {
+                                "Ubuntu universe / multiverse"
+                            } else {
+                                "Official Debian"
+                            },
+                            "Admin approval",
+                        ],
                         Some(format!(
-                            "Targets {} official Debian :i386 package(s) for {}.",
+                            "Targets {} {} :i386 package(s) for {}.",
                             target_packages.len(),
+                            if is_ubuntu_family {
+                                "Ubuntu"
+                            } else {
+                                "official Debian"
+                            },
                             gpu_multilib_label(report.gpu_kind)
                         )),
                         Some("dpkg-query -W '*:i386'".to_owned()),
@@ -983,7 +1185,7 @@ pub fn show_multilib_view(
             });
         });
 
-        if widgets::expander(ui, "Package details", details_open).clicked() {
+        if widgets::expander(ui, i18n.get(Key::GUI_SYS_ML_PKG_DETAILS), details_open).clicked() {
             toggle_expander(ui, details_id, details_open);
         }
 
@@ -1025,9 +1227,9 @@ pub fn show_multilib_view(
                     for (idx, pkg) in recommended.iter().enumerate() {
                         let installed = report.installed_i386.iter().any(|p| p == pkg);
                         let (badge_text, badge_tone, badge_icon) = if installed {
-                            ("Installed", Tone::Ok, Some(Icon::Check))
+                            (i18n.get(Key::GUI_CURATED_INSTALLED), Tone::Ok, Some(Icon::Check))
                         } else {
-                            ("Missing", Tone::Warn, None)
+                            (i18n.get(Key::GUI_SYS_ML_MISSING_BADGE), Tone::Warn, None)
                         };
                         widgets::row(
                             ui,
@@ -1546,5 +1748,33 @@ mod tests {
             SysadminPageAction::None,
             "disabled buttons on Ready multilib stack must not dispatch actions"
         );
+    }
+
+    #[test]
+    fn services_view_renders_calm_non_systemd_status_on_sysvinit() {
+        use debian_update_core::sysroot::SysRoot;
+        use debian_update_core::testkit::TempDir;
+
+        let tmp = TempDir::new("sysadmin-sysvinit").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+        std::fs::create_dir_all(root.path("/etc")).expect("mkdir");
+        std::fs::create_dir_all(root.path("/proc/1")).expect("mkdir proc");
+        std::fs::write(root.path("/proc/1/comm"), "init\n").expect("comm");
+        std::fs::write(
+            root.path("/etc/os-release"),
+            "ID=devuan\nVERSION_ID=\"6\"\nVERSION_CODENAME=excalibur\nPRETTY_NAME=\"Devuan GNU/Linux 6 (excalibur)\"\n",
+        )
+        .expect("os-release");
+        let profile = DistroProfile::detect(&root);
+        assert!(!profile.init.is_systemd());
+
+        let mut h = Harness::builder()
+            .with_size([920.0, 600.0])
+            .build_ui(move |ui| {
+                let _ = show_services_view_for_distro(ui, &[], Some(&profile));
+            });
+        h.run();
+        assert_all_controls_named(&h);
+        assert!(h.query_by_label("sysvinit init active (non-systemd)").is_some());
     }
 }

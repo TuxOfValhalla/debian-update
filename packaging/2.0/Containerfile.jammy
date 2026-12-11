@@ -1,0 +1,22 @@
+# Ubuntu 22.04 (Jammy, glibc 2.35) builder image for portable .deb releases.
+# Binaries built here depend on libc6 (>= 2.35) instead of Debian Sid's glibc,
+# so one .deb works across Debian 12/13/Sid, Ubuntu 22.04-26.10, Mint, and Pop!_OS.
+FROM docker.io/library/ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      ca-certificates \
+      curl \
+      dpkg-dev \
+      pkg-config \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+       | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path \
+    && chmod -R a+rX /usr/local/rustup /usr/local/cargo
+
+WORKDIR /src

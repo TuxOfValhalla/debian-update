@@ -533,7 +533,11 @@ Conf curl (8.11.0-1 Debian:unstable [amd64])
     assert!(lines.iter().any(|l| l.contains("step_started")));
     assert!(lines.iter().any(|l| l.contains("step_done")));
 
-    let calls = runner.calls();
+    let calls: Vec<_> = runner
+        .calls()
+        .into_iter()
+        .filter(|c| c.program != dpkg::DPKG_QUERY)
+        .collect();
     let upgrade_cmd = calls
         .iter()
         .find(|c| c.argv() == upgrade_argv)
@@ -626,7 +630,11 @@ fn drill_open_apply_cachyos_bundle_verifies_toctou_skips_cachyos_dkms_and_checks
     );
     assert_eq!(res.exit_code, EXIT_OK, "stderr={}", res.stderr);
 
-    let calls = runner.calls();
+    let calls: Vec<_> = runner
+        .calls()
+        .into_iter()
+        .filter(|c| c.program != dpkg::DPKG_QUERY)
+        .collect();
     assert_eq!(
         calls[0].argv(),
         vec![
@@ -674,7 +682,12 @@ fn drill_open_apply_cachyos_bundle_verifies_toctou_skips_cachyos_dkms_and_checks
         &cfg,
     );
     assert_eq!(bad_res.exit_code, EXIT_ERROR);
-    assert!(bad_runner.calls().is_empty());
+    assert!(
+        bad_runner
+            .calls()
+            .iter()
+            .all(|c| c.program == dpkg::DPKG_QUERY)
+    );
 
     // Missing CachyOS initrd fails triad verification.
     fs::remove_file(boot.join("initrd.img-6.18.2-2-cachyos")).expect("rm initrd");
@@ -841,7 +854,11 @@ fn drill_open_executes_all_remaining_verbs_and_reports_command_failures() {
         );
         let lines = assert_valid_jsonl_lines(&res.stdout);
         assert!(lines.iter().any(|l| l.contains("step_done")));
-        let calls = runner.calls();
+        let calls: Vec<_> = runner
+        .calls()
+        .into_iter()
+        .filter(|c| c.program != dpkg::DPKG_QUERY)
+        .collect();
         let mutating_calls: Vec<&Cmd> = calls
             .iter()
             .filter(|c| c.program == expected_prog && c.args.as_slice() != ["status"])
@@ -910,7 +927,11 @@ fn drill_open_setup_multilib_executes_exact_three_step_sequence() {
         &cfg,
     );
     assert_eq!(res.exit_code, EXIT_OK, "stderr={}", res.stderr);
-    let calls = runner.calls();
+    let calls: Vec<_> = runner
+        .calls()
+        .into_iter()
+        .filter(|c| c.program != dpkg::DPKG_QUERY)
+        .collect();
     assert_eq!(calls.len(), 3);
     assert_eq!(
         calls[0].argv(),
@@ -1688,6 +1709,26 @@ fn eac_setup_boot_next_and_rollback_enforce_safety_and_never_wipe_foreign_pk() {
             0,
             "",
             "",
+        )
+        .on(
+            &[
+                debian_update_core::helper_dispatch::UPDATE_RC_D_BIN,
+                "norse-eac-service",
+                "defaults",
+            ],
+            0,
+            "",
+            "",
+        )
+        .on(
+            &[
+                debian_update_core::helper_dispatch::SERVICE_BIN,
+                "norse-eac-service",
+                "start",
+            ],
+            0,
+            "",
+            "",
         );
     let setup_res = run_with_config(
         &svec(&[
@@ -1727,6 +1768,16 @@ fn eac_setup_boot_next_and_rollback_enforce_safety_and_never_wipe_foreign_pk() {
     )
     .expect("grub dropin");
     assert!(grub_dropin.contains("/boot/vmlinuz-7.3.3+deb14-amd64"));
+    assert!(
+        root.path()
+            .join(eac::NORSE_EAC_ACTIVATE_PATH.trim_start_matches('/'))
+            .is_file()
+    );
+    assert!(
+        root.path()
+            .join(eac::NORSE_EAC_SYSVINIT_PATH.trim_start_matches('/'))
+            .is_file()
+    );
 
     // 2. eac-boot-next resolves Boot0007 and arms --bootnext without reboot.
     let bootnext_runner = RecordingFakeRunner::new(false)
@@ -1748,7 +1799,32 @@ fn eac_setup_boot_next_and_rollback_enforce_safety_and_never_wipe_foreign_pk() {
         bootnext_res.stderr
     );
 
-    // 3. eac-rollback removes ESP artifacts, hook, drop-in, and deletes Boot0007 without touching db.
+    // 3. eac-rollback removes ESP artifacts, hook, drop-in, deletes Boot0007 without touching db,
+    //    purges installed EAC .deb packages + orphans, and runs update-grub.
+    fs::create_dir_all(root.path().join("proc/sys/kernel")).expect("mkdir proc/sys/kernel");
+    fs::write(
+        root.path().join("proc/sys/kernel/osrelease"),
+        "7.3.3+deb14-amd64\n",
+    )
+    .expect("write normal osrelease");
+    fs::write(
+        root.path().join("boot/initrd.img-6.18.0-2-cachyos-eac.bak"),
+        b"bak",
+    )
+    .expect("write orphan bak");
+    fs::create_dir_all(root.path().join("usr/lib/modules/6.18.0-2-cachyos-eac"))
+        .expect("mkdir eac modules");
+    fs::create_dir_all(root.path().join("usr/sbin")).expect("mkdir usr/sbin");
+    fs::write(
+        root.path().join(UPDATE_GRUB_BIN.trim_start_matches('/')),
+        b"#!/bin/sh\n",
+    )
+    .expect("write update-grub");
+    let dpkg_eac_out = "\
+linux-image-6.18.0-2-cachyos-eac-norse\t6.18.0-2\tamd64\tii \tkernel
+cachyos-nvidia-6.18.0-2-cachyos-eac\t570.0-1\tamd64\tii \tnvidia
+norse-cachyos-eac-runtime\t1.0-1\tamd64\tii \truntime
+";
     let rb_runner = RecordingFakeRunner::new(false)
         .on(
             &[EFIBOOTMGR_BIN, "-v"],
@@ -1767,18 +1843,79 @@ fn eac_setup_boot_next_and_rollback_enforce_safety_and_never_wipe_foreign_pk() {
             0,
             "",
             "",
-        );
+        )
+        .on(&[dpkg::DPKG_QUERY, "-W", dpkg::QUERY_FORMAT], 0, dpkg_eac_out, "")
+        .on(
+            &[
+                apt::APT_GET,
+                "purge",
+                "-y",
+                "-o",
+                "Dpkg::Options::=--force-confdef",
+                "-o",
+                "Dpkg::Options::=--force-confold",
+                "--",
+                "cachyos-nvidia-6.18.0-2-cachyos-eac",
+                "linux-image-6.18.0-2-cachyos-eac-norse",
+                "norse-cachyos-eac-runtime",
+            ],
+            0,
+            "",
+            "",
+        )
+        .on(&[UPDATE_GRUB_BIN], 0, "", "");
     let rb_res = run_with_config(
         &svec(&["--root", root_str, "eac-rollback"]),
         &rb_runner,
         &cfg,
     );
     assert_eq!(rb_res.exit_code, EXIT_OK, "stderr={}", rb_res.stderr);
+    let rb_calls = rb_runner.calls();
+    assert!(
+        rb_calls
+            .iter()
+            .any(|c| c.program == apt::APT_GET && c.args.contains(&"purge".to_owned())),
+        "expected apt-get purge of all 3 EAC packages, got: {rb_calls:?}"
+    );
+    assert!(
+        rb_calls.iter().any(|c| c.program == UPDATE_GRUB_BIN),
+        "expected update-grub call after EAC purge"
+    );
     assert!(!root.path().join("boot/efi/EFI/cachyos-eac").exists());
     assert!(
         !root
             .path()
+            .join("boot/initrd.img-6.18.0-2-cachyos-eac")
+            .exists()
+    );
+    assert!(
+        !root
+            .path()
+            .join("boot/initrd.img-6.18.0-2-cachyos-eac.bak")
+            .exists()
+    );
+    assert!(
+        !root
+            .path()
+            .join("usr/lib/modules/6.18.0-2-cachyos-eac")
+            .exists()
+    );
+    assert!(
+        !root
+            .path()
             .join(eac::EAC_INITRAMFS_HOOK_PATH.trim_start_matches('/'))
+            .exists()
+    );
+    assert!(
+        !root
+            .path()
+            .join(eac::NORSE_EAC_SYSVINIT_PATH.trim_start_matches('/'))
+            .exists()
+    );
+    assert!(
+        !root
+            .path()
+            .join(eac::NORSE_EAC_LIBEXEC_DIR.trim_start_matches('/'))
             .exists()
     );
     assert!(
@@ -1788,7 +1925,37 @@ fn eac_setup_boot_next_and_rollback_enforce_safety_and_never_wipe_foreign_pk() {
         "rollback must never delete UEFI db keys"
     );
 
+    // 3b. eac-rollback refuses safely when currently booted into the CachyOS EAC kernel.
+    fs::write(
+        root.path().join("proc/sys/kernel/osrelease"),
+        "6.18.0-2-cachyos-eac\n",
+    )
+    .expect("write eac osrelease");
+    let booted_eac_runner = RecordingFakeRunner::new(false);
+    let booted_eac_res = run_with_config(
+        &svec(&["--root", root_str, "eac-rollback"]),
+        &booted_eac_runner,
+        &cfg,
+    );
+    assert_eq!(booted_eac_res.exit_code, EXIT_ERROR);
+    assert!(
+        booted_eac_res.stderr.contains("CachyOS EAC kernel"),
+        "stderr={}",
+        booted_eac_res.stderr
+    );
+    assert!(booted_eac_runner.calls().is_empty());
+    fs::write(
+        root.path().join("proc/sys/kernel/osrelease"),
+        "7.3.3+deb14-amd64\n",
+    )
+    .expect("restore normal osrelease");
+
     // 4. Foreign custom PK (SetupMode=0, no local KEK, CA not in db) refuses safely without wiping PK.
+    fs::write(
+        root.path().join("boot/initrd.img-6.18.0-2-cachyos-eac"),
+        b"initramfs-bytes",
+    )
+    .expect("recreate eac initrd for step 4");
     fs::write(
         root.path().join(eac::UEFI_DB_EFIVAR.trim_start_matches('/')),
         b"\x06\x00\x00\x00Microsoft-Only",
@@ -1924,7 +2091,11 @@ cachyos-nvidia-open-dkms-norse\t620.73.04-1\tamd64\tii \tcachyos-nvidia-open-dkm
     assert_eq!(ok.exit_code, EXIT_OK, "stderr={}", ok.stderr);
     assert!(!root.path().join("boot/initrd.img-6.18.2-1-cachyos").exists());
     assert!(!root.path().join("usr/lib/modules/6.18.2-1-cachyos").exists());
-    let calls = runner.calls();
+    let calls: Vec<_> = runner
+        .calls()
+        .into_iter()
+        .filter(|c| c.program != dpkg::DPKG_QUERY)
+        .collect();
     assert!(calls.iter().any(|c| c.argv() == vec![UPDATE_GRUB_BIN]));
     for call in &calls {
         let joined = call.argv().join(" ");
@@ -2321,4 +2492,89 @@ fn printer_verbs_execute_sanitized_commands_with_jsonl_progress() {
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].program, expected_prog);
     }
+}
+
+#[test]
+fn manage_group_blocks_sudo_removal_at_helper_boundary() {
+    let root = TempRoot::new("manage-group-sudo-lockout");
+    let root_str = root.path().to_str().expect("utf8 root");
+    let cfg = ExecConfig {
+        today: Day::parse("2026-12-05").expect("day"),
+        expected_uid: fs::metadata(root.path()).expect("meta").uid(),
+    };
+
+    // 1. Removing any user from `sudo` must be rejected with zero commands executed.
+    let runner_rm_sudo = RecordingFakeRunner::new(true);
+    let rm_sudo = run_with_config(
+        &svec(&[
+            "--root",
+            root_str,
+            "manage-group",
+            "--user",
+            "alice",
+            "--group",
+            "sudo",
+            "--action",
+            "remove",
+        ]),
+        &runner_rm_sudo,
+        &cfg,
+    );
+    assert_eq!(rm_sudo.exit_code, EXIT_USAGE, "stderr={}", rm_sudo.stderr);
+    assert!(
+        runner_rm_sudo.calls().is_empty(),
+        "sudo removal must never invoke gpasswd"
+    );
+
+    // 2. Adding a user to `sudo` remains allowed.
+    let runner_add_sudo = RecordingFakeRunner::new(true);
+    let add_sudo = run_with_config(
+        &svec(&[
+            "--root",
+            root_str,
+            "manage-group",
+            "--user",
+            "alice",
+            "--group",
+            "sudo",
+            "--action",
+            "add",
+        ]),
+        &runner_add_sudo,
+        &cfg,
+    );
+    assert_eq!(add_sudo.exit_code, EXIT_OK, "stderr={}", add_sudo.stderr);
+    let _ = assert_valid_jsonl_lines(&add_sudo.stdout);
+    let add_cmds = runner_add_sudo.calls();
+    assert_eq!(add_cmds.len(), 1);
+    assert_eq!(add_cmds[0].program, USERMOD_BIN);
+    assert_eq!(add_cmds[0].args, vec!["-aG", "sudo", "--", "alice"]);
+
+    // 3. Removing a user from a non-admin allowlisted group remains allowed.
+    let runner_rm_dialout = RecordingFakeRunner::new(true);
+    let rm_dialout = run_with_config(
+        &svec(&[
+            "--root",
+            root_str,
+            "manage-group",
+            "--user",
+            "alice",
+            "--group",
+            "dialout",
+            "--action",
+            "remove",
+        ]),
+        &runner_rm_dialout,
+        &cfg,
+    );
+    assert_eq!(
+        rm_dialout.exit_code, EXIT_OK,
+        "stderr={}",
+        rm_dialout.stderr
+    );
+    let _ = assert_valid_jsonl_lines(&rm_dialout.stdout);
+    let rm_cmds = runner_rm_dialout.calls();
+    assert_eq!(rm_cmds.len(), 1);
+    assert_eq!(rm_cmds[0].program, GPASSWD_BIN);
+    assert_eq!(rm_cmds[0].args, vec!["-d", "alice", "dialout"]);
 }

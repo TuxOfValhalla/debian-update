@@ -127,20 +127,21 @@ pub fn body(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
                         color: t.shadow_popup,
                     })
                     .inner_margin(Margin::symmetric(14, 6));
+                let back_to_top = crate::tr(ui, debian_update_i18n::Key::GUI_COMMON_BACK_TO_TOP);
                 let resp = frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = space::SM;
                         let (icon_rect, _) =
                             ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                         icons::paint(ui, Icon::ArrowUp, icon_rect, 14.0, t.accent);
-                        widgets::label_line(ui, "Back to top", Txt::Small, t.text);
+                        widgets::label_line(ui, back_to_top, Txt::Small, t.text);
                     });
                 });
                 widgets::pearl(ui, resp.response.rect, r, &t);
                 let hit = ui
                     .interact(resp.response.rect, pill_id.with("btn"), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
-                hit.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Back to top"));
+                hit.widget_info(|| WidgetInfo::labeled(Role::Button, true, back_to_top));
                 if hit.hovered() {
                     ui.painter().rect_stroke(
                         resp.response.rect,
@@ -225,6 +226,43 @@ mod tests {
             h.query_by_role_and_label(Role::Button, "Back to top")
                 .is_none(),
             "Back to top button should disappear after scrolling back to top"
+        );
+    }
+
+    #[test]
+    fn body_back_to_top_pill_renders_norwegian_when_nb_installed() {
+        use eframe::egui::{Role, pos2, vec2};
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+
+        let mut h = Harness::builder().with_size([800.0, 400.0]).build_ui(|ui| {
+            crate::install_i18n(ui.ctx(), debian_update_i18n::I18n::new("nb"));
+            super::body(ui, "long-test-page-nb", |ui| {
+                for i in 0..40 {
+                    ui.label(format!("Rad {i}"));
+                    ui.add_space(20.0);
+                }
+            });
+        });
+        h.run_steps(2);
+        h.hover_at(pos2(400.0, 200.0));
+        h.step();
+        h.input_mut().events.push(eframe::egui::Event::MouseWheel {
+            unit: eframe::egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -400.0),
+            phase: eframe::egui::TouchPhase::Move,
+            modifiers: eframe::egui::Modifiers::NONE,
+            source: eframe::egui::MouseWheelSource::Wheel,
+        });
+        h.run_steps(2);
+
+        h.get_by_role_and_label(Role::Button, "Tilbake til toppen")
+            .click();
+        h.run_steps(3);
+        assert!(
+            h.query_by_role_and_label(Role::Button, "Tilbake til toppen")
+                .is_none(),
+            "Norwegian back-to-top pill should disappear after scrolling back to top"
         );
     }
 }

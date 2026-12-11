@@ -122,6 +122,7 @@ const PROTECTED_SYSTEM_MOUNTS: &[&str] = &[
     "/boot",
     "/boot/efi",
     "/efi",
+    "/recovery",
     "/usr",
     "/var",
     "/etc",
@@ -2530,6 +2531,46 @@ pub fn sync_gvfs_options(
     Ok(kept.join(","))
 }
 
+/// Strips `x-systemd.*` mount options for non-systemd hosts (MX 25 SysVinit, Devuan, OpenRC,
+/// runit) while preserving `nofail` and all other mount options.
+#[must_use]
+pub fn strip_systemd_mount_options(options: &str) -> String {
+    let mut kept: Vec<&str> = options
+        .split(',')
+        .filter(|tok| !tok.is_empty() && !tok.starts_with("x-systemd."))
+        .collect();
+    if !kept.contains(&"nofail") {
+        kept.push("nofail");
+    }
+    kept.join(",")
+}
+
+/// Generates RustGuard's Easy Mode mount options for `fs`, honoring [`crate::distro::InitKind`]
+/// so `x-systemd.device-timeout=*` is emitted ONLY on systemd hosts (while always keeping `nofail`).
+pub fn detect_default_mount_options_for_init(
+    fs: SupportedFs,
+    timeout_secs: u8,
+    owner_uid: u32,
+    owner_gid: u32,
+    show_in_ui: bool,
+    display_name: Option<&str>,
+    init: crate::distro::InitKind,
+) -> Result<String, DiskPlanError> {
+    let opts = detect_default_mount_options(
+        fs,
+        timeout_secs,
+        owner_uid,
+        owner_gid,
+        show_in_ui,
+        display_name,
+    )?;
+    if init.is_systemd() {
+        Ok(opts)
+    } else {
+        Ok(strip_systemd_mount_options(&opts))
+    }
+}
+
 /// Generates RustGuard's Easy Mode mount options for `fs`, guaranteeing `rw,exec,noatime`,
 /// `nofail`, bounded `x-systemd.device-timeout=<5..=15>s`, optional `x-gvfs-show` and
 /// `x-gvfs-name=<NAME>`, `compress=zstd:1` on Btrfs, and `uid`/`gid` ownership on NTFS/exFAT/VFAT.
@@ -2603,6 +2644,23 @@ fn parse_device_timeout_token(val: &str) -> Result<u8, DiskPlanError> {
         return Err(DiskPlanError::InvalidTimeout(secs));
     }
     Ok(secs)
+}
+
+/// Strictly validates a user-edited mount options string against whitespace, control-character,
+/// and flag/column injection, while preserving `nofail` and emitting `x-systemd.device-timeout`
+/// ONLY when `init.is_systemd()`.
+pub fn validate_and_finalize_mount_options_for_init(
+    raw_options: &str,
+    fs: SupportedFs,
+    fallback_timeout_secs: u8,
+    init: crate::distro::InitKind,
+) -> Result<String, DiskPlanError> {
+    let validated = validate_and_finalize_mount_options(raw_options, fs, fallback_timeout_secs)?;
+    if init.is_systemd() {
+        Ok(validated)
+    } else {
+        Ok(strip_systemd_mount_options(&validated))
+    }
 }
 
 /// Strictly validates a user-edited mount options string against whitespace, control-character,
@@ -2732,6 +2790,37 @@ fn validate_owner_id(label: &str, id: u32) -> Result<(), DiskPlanError> {
         )));
     }
     Ok(())
+}
+
+/// Same as [`render_mount_options`], honoring [`crate::distro::InitKind`] so `x-systemd.*`
+/// mount options are emitted ONLY on systemd hosts (while always preserving `nofail`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_mount_options_for_init(
+    preset: MountPreset,
+    fs: SupportedFs,
+    timeout_secs: u8,
+    read_only: bool,
+    btrfs_zstd: bool,
+    btrfs_subvol: Option<&str>,
+    owner_uid: Option<u32>,
+    owner_gid: Option<u32>,
+    init: crate::distro::InitKind,
+) -> Result<String, DiskPlanError> {
+    let rendered = render_mount_options(
+        preset,
+        fs,
+        timeout_secs,
+        read_only,
+        btrfs_zstd,
+        btrfs_subvol,
+        owner_uid,
+        owner_gid,
+    )?;
+    if init.is_systemd() {
+        Ok(rendered)
+    } else {
+        Ok(strip_systemd_mount_options(&rendered))
+    }
 }
 
 /// Renders deterministic, safe `/etc/fstab` mount options for a typed preset and filesystem.
@@ -3191,7 +3280,10 @@ fn apply_managed_stanza_to_doc(
 ///
 /// Returns `(updated_fstab_text, previous_managed_mount_points)` while strictly refusing to
 /// overwrite any unmanaged `/etc/fstab` entry.
-pub fn upsert_managed_fstab_stanza(
+/// Same as [`upsert_managed_fstab_stanza`], honoring [`crate::distro::InitKind`] so
+/// `x-systemd.*` options are omitted on non-systemd hosts (MX 25 SysVinit, Devuan, OpenRC, runit).
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_managed_fstab_stanza_for_init(
     existing_fstab: &str,
     device_id_kind: DeviceIdKind,
     device_id: &str,
@@ -3200,12 +3292,17 @@ pub fn upsert_managed_fstab_stanza(
     raw_mount_options: &str,
     fallback_timeout_secs: u8,
     passno: u8,
+    init: crate::distro::InitKind,
 ) -> Result<(String, Vec<PathBuf>), DiskPlanError> {
     validate_device_id(device_id_kind, device_id)?;
     let mount_point = validate_mount_point(mount_point)?;
     let passno = validate_passno(fs, passno)?;
-    let mount_options =
-        validate_and_finalize_mount_options(raw_mount_options, fs, fallback_timeout_secs)?;
+    let mount_options = validate_and_finalize_mount_options_for_init(
+        raw_mount_options,
+        fs,
+        fallback_timeout_secs,
+        init,
+    )?;
 
     let doc = parse_fstab(existing_fstab);
     let mut prev_mounts = Vec::new();
@@ -3231,6 +3328,29 @@ pub fn upsert_managed_fstab_stanza(
         None,
     )?;
     Ok((updated, prev_mounts))
+}
+
+pub fn upsert_managed_fstab_stanza(
+    existing_fstab: &str,
+    device_id_kind: DeviceIdKind,
+    device_id: &str,
+    mount_point: &Path,
+    fs: SupportedFs,
+    raw_mount_options: &str,
+    fallback_timeout_secs: u8,
+    passno: u8,
+) -> Result<(String, Vec<PathBuf>), DiskPlanError> {
+    upsert_managed_fstab_stanza_for_init(
+        existing_fstab,
+        device_id_kind,
+        device_id,
+        mount_point,
+        fs,
+        raw_mount_options,
+        fallback_timeout_secs,
+        passno,
+        crate::distro::InitKind::Systemd,
+    )
 }
 
 /// Removes a `debian-update`-managed `/etc/fstab` stanza (recognizing `#Generated by debian-update`,

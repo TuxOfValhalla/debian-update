@@ -33,6 +33,18 @@ pub const SNAPPER_DEFAULTS_FILE: &str = "/etc/default/snapper";
 /// Snapper's default root configuration path.
 pub const SNAPPER_ROOT_CONFIG: &str = "/etc/snapper/configs/root";
 
+/// Timeshift binary path (preinstalled OOTB on Linux Mint).
+pub const TIMESHIFT_BIN: &str = "/usr/bin/timeshift";
+
+/// Primary Timeshift JSON configuration path (`/etc/timeshift/timeshift.json`).
+pub const TIMESHIFT_CONFIG: &str = "/etc/timeshift/timeshift.json";
+
+/// Legacy Timeshift JSON configuration path (`/etc/timeshift.json`).
+pub const TIMESHIFT_LEGACY_CONFIG: &str = "/etc/timeshift.json";
+
+/// Maximum bytes read from `timeshift.json` (256 KiB).
+const MAX_TIMESHIFT_CONFIG_BYTES: u64 = 256 * 1024;
+
 /// Mountinfo path inspected for `/` filesystem and Btrfs subvolume detection.
 pub const PROC_MOUNTINFO: &str = "/proc/self/mountinfo";
 
@@ -152,7 +164,75 @@ pub struct RootFsInfo {
     pub subvolume: Option<String>,
 }
 
-/// Combined read-only Snapper/Btrfs snapshot and transaction history report.
+/// Snapshot storage mode configured in `/etc/timeshift/timeshift.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeshiftMode {
+    /// RSYNC-based snapshots (Linux Mint default on ext4).
+    Rsync,
+    /// Btrfs subvolume (`@` / `@home`) snapshots.
+    Btrfs,
+}
+
+impl TimeshiftMode {
+    /// Human-readable mode label (`"RSYNC"` or `"Btrfs"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rsync => "RSYNC",
+            Self::Btrfs => "Btrfs",
+        }
+    }
+}
+
+/// Passive read-only Timeshift detection (Linux Mint OOTB snapshot tool).
+///
+/// Inspects `/usr/bin/timeshift` and `/etc/timeshift/timeshift.json` without executing
+/// `timeshift --list` unprivileged (which requires root and fails with a permission error).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TimeshiftStatus {
+    /// `true` when `/usr/bin/timeshift` (or a Timeshift configuration file) exists under `SysRoot`.
+    pub installed: bool,
+    /// Logical path to the detected Timeshift config file, when present.
+    pub config_path: Option<PathBuf>,
+    /// `true` when Timeshift has completed first-run setup and has an active target/mode or schedule.
+    pub configured: bool,
+    /// Configured snapshot mode (`Rsync` or `Btrfs`), when `timeshift.json` parsed cleanly.
+    pub mode: Option<TimeshiftMode>,
+    /// Configured backup target UUID from `backup_device_uuid`, if non-empty.
+    pub backup_device_uuid: Option<String>,
+    /// Active schedule intervals (`monthly`, `weekly`, `daily`, `hourly`, `boot`).
+    pub schedules: Vec<String>,
+}
+
+impl TimeshiftStatus {
+    /// Returns `true` when Timeshift is configured and ready.
+    #[must_use]
+    pub const fn is_configured(&self) -> bool {
+        self.configured
+    }
+
+    /// Returns a concise, calm summary of the Timeshift state, or `None` if Timeshift is absent.
+    #[must_use]
+    pub fn summary(&self) -> Option<String> {
+        if !self.installed && !self.configured {
+            return None;
+        }
+        if !self.configured {
+            return Some("Timeshift is installed (initial setup pending).".to_owned());
+        }
+        let mode_label = self.mode.map_or("configured", TimeshiftMode::as_str);
+        if self.schedules.is_empty() {
+            Some(format!("Timeshift configured ({mode_label})."))
+        } else {
+            Some(format!(
+                "Timeshift configured ({mode_label}; {}).",
+                self.schedules.join(", ")
+            ))
+        }
+    }
+}
+
+/// Combined read-only Snapper/Btrfs/Timeshift snapshot and transaction history report.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotsReport {
     /// Status of the Snapper backend probe.
@@ -173,12 +253,32 @@ pub struct SnapshotsReport {
     pub transactions: Vec<TransactionRecord>,
     /// Non-fatal warning if loading transaction history from disk failed.
     pub txlog_warning: Option<String>,
+    /// Passive read-only Timeshift detection (Linux Mint OOTB snapshot manager).
+    pub timeshift: TimeshiftStatus,
 }
 
 impl SnapshotsReport {
     /// Returns `true` when `/` is mounted on Btrfs.
     pub fn is_btrfs_root(&self) -> bool {
         self.root_fs.is_btrfs
+    }
+
+    /// Returns `true` when Linux Mint / system Timeshift is configured.
+    #[must_use]
+    pub const fn is_timeshift_configured(&self) -> bool {
+        self.timeshift.configured
+    }
+
+    /// Returns `true` when either Snapper or Timeshift is configured on the host.
+    #[must_use]
+    pub fn has_any_snapshot_tool(&self) -> bool {
+        self.backend.is_available() || self.snapper_root_config_present || self.timeshift.configured
+    }
+
+    /// Returns a calm summary of Timeshift configuration when installed or configured.
+    #[must_use]
+    pub fn timeshift_summary(&self) -> Option<String> {
+        self.timeshift.summary()
     }
 
     /// Returns the total number of parsed snapshots (excluding none; snapshot `0` is included if
@@ -574,6 +674,123 @@ pub fn inspect_with_state_dir(
     }
 }
 
+/// Passively detects Timeshift installation and `/etc/timeshift/timeshift.json` metadata under
+/// `root` without running `timeshift` as a subprocess.
+#[must_use]
+pub fn detect_timeshift(root: &SysRoot) -> TimeshiftStatus {
+    let bin_present = std::fs::symlink_metadata(root.path(TIMESHIFT_BIN))
+        .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink());
+
+    let mut config_logical: Option<PathBuf> = None;
+    let mut config_text: Option<String> = None;
+    for candidate in [TIMESHIFT_CONFIG, TIMESHIFT_LEGACY_CONFIG] {
+        let real = root.path(candidate);
+        if let Some(text) = read_bounded_regular_file(root, &real, MAX_TIMESHIFT_CONFIG_BYTES) {
+            config_logical = Some(PathBuf::from(candidate));
+            config_text = Some(text);
+            break;
+        }
+    }
+
+    let installed = bin_present || config_logical.is_some();
+    let Some(text) = config_text else {
+        return TimeshiftStatus {
+            installed,
+            ..TimeshiftStatus::default()
+        };
+    };
+
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return TimeshiftStatus {
+            installed,
+            config_path: config_logical,
+            ..TimeshiftStatus::default()
+        };
+    };
+
+    let parse_ts_bool = |key: &str| -> Option<bool> {
+        let v = json.get(key)?;
+        if let Some(b) = v.as_bool() {
+            return Some(b);
+        }
+        let s = v.as_str()?.trim();
+        if s.eq_ignore_ascii_case("true") || s == "1" {
+            Some(true)
+        } else if s.eq_ignore_ascii_case("false") || s == "0" {
+            Some(false)
+        } else {
+            None
+        }
+    };
+
+    let do_first_run = parse_ts_bool("do_first_run").unwrap_or(false);
+    let btrfs_mode = parse_ts_bool("btrfs_mode").unwrap_or(false);
+    let mode = Some(if btrfs_mode {
+        TimeshiftMode::Btrfs
+    } else {
+        TimeshiftMode::Rsync
+    });
+
+    let backup_device_uuid = json
+        .get("backup_device_uuid")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut schedules = Vec::new();
+    for (key, label) in [
+        ("schedule_monthly", "monthly"),
+        ("schedule_weekly", "weekly"),
+        ("schedule_daily", "daily"),
+        ("schedule_hourly", "hourly"),
+        ("schedule_boot", "boot"),
+    ] {
+        if parse_ts_bool(key) == Some(true) {
+            schedules.push(label.to_owned());
+        }
+    }
+
+    let configured =
+        !do_first_run && (backup_device_uuid.is_some() || btrfs_mode || !schedules.is_empty());
+
+    TimeshiftStatus {
+        installed,
+        config_path: config_logical,
+        configured,
+        mode,
+        backup_device_uuid,
+        schedules,
+    }
+}
+
+fn read_bounded_regular_file(root: &SysRoot, path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        let root_canon = std::fs::canonicalize(root.base()).ok()?;
+        let resolved = std::fs::canonicalize(path).ok()?;
+        if !resolved.starts_with(&root_canon) {
+            return None;
+        }
+        let target_meta = std::fs::metadata(&resolved).ok()?;
+        if !target_meta.is_file() || target_meta.len() > max_bytes {
+            return None;
+        }
+    } else if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn inspect_config(
     runner: &dyn CommandRunner,
     root: &SysRoot,
@@ -587,6 +804,7 @@ fn inspect_config(
     let apt_80snapper_hook =
         !hook_disabled && is_regular_non_symlink(&root.path(APT_80SNAPPER_HOOK));
     let snapper_root_config_present = is_regular_non_symlink(&root.path(SNAPPER_ROOT_CONFIG));
+    let timeshift = detect_timeshift(root);
     let apt_hook_path = match &presence {
         SnapshotPresence::ExternalAptHook { hook_path }
             if !(hook_disabled && hook_path == Path::new(APT_80SNAPPER_HOOK)) =>
@@ -597,7 +815,12 @@ fn inspect_config(
         _ => None,
     };
 
-    let (backend, snapshots) = probe_snapper(runner, config, snapper_root_config_present);
+    let (mut backend, snapshots) = probe_snapper(runner, config, snapper_root_config_present);
+    if matches!(backend, SnapshotBackend::Unavailable { .. }) && timeshift.configured {
+        if let Some(summary) = timeshift.summary() {
+            backend = SnapshotBackend::Unavailable { reason: summary };
+        }
+    }
 
     SnapshotsReport {
         backend,
@@ -609,6 +832,7 @@ fn inspect_config(
         snapshots,
         transactions,
         txlog_warning,
+        timeshift,
     }
 }
 

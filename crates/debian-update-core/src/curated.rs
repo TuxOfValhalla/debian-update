@@ -6,12 +6,22 @@
 //! and never spawns processes. Applying any curated installation stays behind
 //! [`CURATED_INSTALL_OPEN`] until a real drill has passed.
 
+use crate::curated_apps::DesktopKind;
+use crate::distro::{DebianBase, DistroKind, DistroProfile, InitKind};
 use crate::dpkg::Package;
 use crate::extrepo::{VendorPin, validate_pin};
+use crate::noctalia_sync::{
+    NoctaliaAptRepoSpec, noctalia_apt_repo_for_distro,
+};
+use crate::shield::{
+    NonSystemdServiceScriptWrite, PermitKind, PermittedFs, ShieldRefusal, ShieldVerdict,
+    evaluate_shield,
+};
 use crate::sysroot::SysRoot;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 /// Master gate for curated application installation actions (plan §3.4, §4.5).
@@ -370,6 +380,242 @@ pub fn catalog_by_category(category: CuratedCategory) -> Vec<&'static CuratedApp
     CATALOG
         .iter()
         .filter(|app| app.category == category)
+        .collect()
+}
+
+/// Distro-aware view of one [`CuratedApp`] entry with adapted archive hints,
+/// package names, notes, and RustGuard [`ShieldVerdict`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CuratedEntryView {
+    /// Underlying static catalog entry.
+    pub app: &'static CuratedApp,
+    /// Stable lowercase kebab-case identifier (mirrors `app.id`).
+    pub id: &'static str,
+    /// Distro-adapted source description (for example `"Ubuntu universe repository"`).
+    pub source_hint: String,
+    /// Distro-adapted package name or reference (for example `"steam-installer | steam-launcher"`).
+    pub package_or_ref: String,
+    /// Distro-adapted operational and compatibility notes.
+    pub notes: String,
+    /// RustGuard Safety Shield verdict from [`crate::shield::allows_curated_app`].
+    pub verdict: ShieldVerdict,
+    /// Convenience flag: `!verdict.is_blocked()`.
+    pub permitted: bool,
+}
+
+/// Returns the curated application catalog tailored to `profile`, mapping Debian archive
+/// components (`contrib`/`non-free`) to Ubuntu-family equivalents (`universe`/`multiverse`,
+/// `steam-installer | steam-launcher`), adapting Hyprland/Noctalia/MangoHud/scheduler notes,
+/// and attaching [`crate::shield::allows_curated_app`] verdicts.
+#[must_use]
+pub fn catalog_for_distro(profile: &DistroProfile) -> Vec<CuratedEntryView> {
+    let is_ubuntu = profile.kind.is_ubuntu_family() || profile.base.is_ubuntu_base();
+    let is_sid = profile.kind == DistroKind::Debian
+        && profile.base == DebianBase::Sid
+        && !profile.track.is_franken_mixed();
+
+    CATALOG
+        .iter()
+        .map(|app| {
+            let verdict = crate::shield::allows_curated_app(profile, app.id);
+            let permitted = !verdict.is_blocked();
+
+            let (source_hint, package_or_ref, notes) = match app.id {
+                "gamemode" if is_ubuntu => (
+                    "Ubuntu universe repository".to_owned(),
+                    app.package_or_ref.to_owned(),
+                    "Available in Ubuntu/Mint universe; wrap launch commands with gamemoderun."
+                        .to_owned(),
+                ),
+                "gamescope" if is_ubuntu => (
+                    "Ubuntu universe repository".to_owned(),
+                    app.package_or_ref.to_owned(),
+                    "Requires the Ubuntu universe archive component to be enabled.".to_owned(),
+                ),
+                "goverlay" => (
+                    if is_ubuntu {
+                        "Isolated /opt/norse-apps/goverlay bundle".to_owned()
+                    } else {
+                        "Isolated /opt/norse-apps/goverlay bundle or Debian main".to_owned()
+                    },
+                    app.package_or_ref.to_owned(),
+                    format!(
+                        "Staged from upstream GitHub release under /opt/norse-apps/goverlay with a scoped /usr/bin/goverlay wrapper so {} system Qt/GTK libraries remain untouched.",
+                        profile.kind.display_name()
+                    ),
+                ),
+                "steam" if is_ubuntu => (
+                    "Ubuntu multiverse repository (or Valve steam-launcher)".to_owned(),
+                    "steam-installer | steam-launcher".to_owned(),
+                    "Requires i386 multiarch enabled (dpkg --add-architecture i386), Ubuntu multiverse, and matching 32-bit NVIDIA or Mesa userspace libraries."
+                        .to_owned(),
+                ),
+                "mangohud" if is_sid => (
+                    "Debian main repository (+ optional CachyOS multiarch .deb)".to_owned(),
+                    app.package_or_ref.to_owned(),
+                    app.notes.to_owned(),
+                ),
+                "mangohud" => (
+                    if is_ubuntu {
+                        "Ubuntu universe (mangohud + mangohud:i386) or /opt/norse-apps/mangohud"
+                            .to_owned()
+                    } else {
+                        "Debian main (mangohud + mangohud:i386) or /opt/norse-apps/mangohud"
+                            .to_owned()
+                    },
+                    app.package_or_ref.to_owned(),
+                    format!(
+                        "Uses native {} multiarch packages or PPA-free flightlessmango/MangoHud GitHub release packaged into norse-app-mangohud under /opt/norse-apps/mangohud; Arch/CachyOS binary repacks are blocked outside Debian Sid.",
+                        if is_ubuntu { "universe" } else { "main" }
+                    ),
+                ),
+                "hyprland" | "hyprland-barebones" | "noctalia" => {
+                    if profile.kind == DistroKind::PopOs {
+                        (
+                            "Blocked on Pop!_OS (COSMIC)".to_owned(),
+                            app.package_or_ref.to_owned(),
+                            "Pop!_OS manages its desktop via COSMIC (cosmic-greeter / xdg-desktop-portal-cosmic); Hyprland + Noctalia v5 is blocked."
+                                .to_owned(),
+                        )
+                    } else if profile.base.is_bookworm()
+                        || matches!(
+                            profile.base,
+                            DebianBase::UbuntuJammy2204 | DebianBase::UbuntuInterim25xx
+                        )
+                    {
+                        (
+                            "Unsupported base (compile yourself or upgrade)".to_owned(),
+                            app.package_or_ref.to_owned(),
+                            format!(
+                                "{} ({}) lacks supported Hyprland + Noctalia v5 packaging; compile yourself or upgrade to Debian 13+, Ubuntu 24.04 LTS+, 26.04 LTS, or 26.10.",
+                                profile.kind.display_name(),
+                                profile.base.slug()
+                            ),
+                        )
+                    } else if profile.base == DebianBase::UbuntuNoble2404 {
+                        (
+                            "Isolated /opt/norse-apps/hyprland-noctalia/ bundle + universe plumbing"
+                                .to_owned(),
+                            if app.id == "hyprland-barebones" {
+                                "norse-hyprland-noctalia".to_owned()
+                            } else {
+                                "norse-hyprland-noctalia".to_owned()
+                            },
+                            "Delivered under /opt/norse-apps/hyprland-noctalia/ alongside Ubuntu 24.04 universe session plumbing without modifying /usr/lib/."
+                                .to_owned(),
+                        )
+                    } else if profile.base == DebianBase::UbuntuResolute2604 {
+                        (
+                            if app.id == "noctalia" {
+                                "pkg.noctalia.dev (noctalia-resolute.sources) or mmdebstrap resolute"
+                                    .to_owned()
+                            } else {
+                                "Ubuntu resolute universe (hyprland 0.53.3+ds-4, .conf)".to_owned()
+                            },
+                            app.package_or_ref.to_owned(),
+                            if app.id == "noctalia" {
+                                "Uses isolated /etc/apt/sources.list.d/noctalia-resolute.sources or clean mmdebstrap resolute .deb."
+                                    .to_owned()
+                            } else {
+                                "Ubuntu 26.04 LTS universe ships Hyprland 0.53.3+ds-4 using classic .conf syntax (pre-Lua); desktop-base is omitted."
+                                    .to_owned()
+                            },
+                        )
+                    } else if profile.base == DebianBase::UbuntuStonking2610 {
+                        (
+                            if app.id == "noctalia" {
+                                "pkg.noctalia.dev (noctalia-stonking.sources) or mmdebstrap stonking"
+                                    .to_owned()
+                            } else {
+                                "Ubuntu stonking universe (hyprland 0.56.2+ds-1, Lua)".to_owned()
+                            },
+                            app.package_or_ref.to_owned(),
+                            if app.id == "noctalia" {
+                                "Uses isolated /etc/apt/sources.list.d/noctalia-stonking.sources or clean mmdebstrap stonking .deb."
+                                    .to_owned()
+                            } else {
+                                "Ubuntu 26.10 universe ships Hyprland 0.56.2+ds-1 with native Lua configuration; desktop-base is omitted."
+                                    .to_owned()
+                            },
+                        )
+                    } else if profile.base == DebianBase::Trixie13 {
+                        (
+                            if app.id == "noctalia" {
+                                "pkg.noctalia.dev (noctalia-trixie.sources) or mmdebstrap trixie"
+                                    .to_owned()
+                            } else {
+                                "Debian trixie-backports (0.55.x, Lua)".to_owned()
+                            },
+                            app.package_or_ref.to_owned(),
+                            if app.id == "noctalia" {
+                                "Uses isolated /etc/apt/sources.list.d/noctalia-trixie.sources or clean mmdebstrap trixie .deb."
+                                    .to_owned()
+                            } else {
+                                "Uses -t trixie-backports (0.55.2+ds-1~bpo13+1) with native Lua configuration."
+                                    .to_owned()
+                            },
+                        )
+                    } else {
+                        (
+                            app.source_hint.to_owned(),
+                            app.package_or_ref.to_owned(),
+                            app.notes.to_owned(),
+                        )
+                    }
+                }
+                "ananicy-cpp" | "scx" if profile.system76_scheduler_present => (
+                    "Blocked (system76-scheduler active)".to_owned(),
+                    app.package_or_ref.to_owned(),
+                    format!(
+                        "{} runs system76-scheduler; installing {} causes competing process scheduler policies.",
+                        profile.kind.display_name(),
+                        app.id
+                    ),
+                ),
+                "lutris" if is_ubuntu => (
+                    "Isolated /opt/norse-apps/lutris bundle or Ubuntu universe".to_owned(),
+                    app.package_or_ref.to_owned(),
+                    "Isolated under /opt/norse-apps/lutris with a scoped wrapper so Ubuntu system Python and GTK libraries remain untouched."
+                        .to_owned(),
+                ),
+                "lact" if !profile.init.is_systemd() => (
+                    app.source_hint.to_owned(),
+                    app.package_or_ref.to_owned(),
+                    format!(
+                        "Verified via SHA-256 VendorPin; stages non-systemd LSB /etc/init.d/lactd adapter ({} init).",
+                        profile.init.slug()
+                    ),
+                ),
+                "davinci-resolve"
+                    if matches!(
+                        profile.base,
+                        DebianBase::Bookworm12 | DebianBase::UbuntuJammy2204
+                    ) =>
+                {
+                    (
+                        app.source_hint.to_owned(),
+                        app.package_or_ref.to_owned(),
+                        "Supports Free and Studio user-downloaded archives with pre-t64 runtime deps (libapr1, libaprutil1, libasound2), reversible GLib isolation, and resolve group permissions."
+                            .to_owned(),
+                    )
+                }
+                _ => (
+                    app.source_hint.to_owned(),
+                    app.package_or_ref.to_owned(),
+                    app.notes.to_owned(),
+                ),
+            };
+
+            CuratedEntryView {
+                app,
+                id: app.id,
+                source_hint,
+                package_or_ref,
+                notes,
+                verdict,
+                permitted,
+            }
+        })
         .collect()
 }
 
@@ -1118,6 +1364,38 @@ pub const NOCTALIA_MESON_FLAGS: &[&str] = &[
 
 /// Installed asset path for the license-clean white Debian Open Use swirl logo.
 pub const NOCTALIA_DEBIAN_LOGO_PATH: &str = "/usr/share/noctalia/assets/debian-logo-white.svg";
+
+/// Resolves the Noctalia launcher/dock SVG or PNG logo path for `kind` inside `root`.
+///
+/// Returns [`NOCTALIA_DEBIAN_LOGO_PATH`] on Debian or unrecognized hosts. On Kubuntu, probes
+/// standard Kubuntu icon/pixmap locations in `root` before falling back to
+/// `/usr/share/icons/hicolor/scalable/apps/debian-update-kubuntu.svg`. Other non-Debian
+/// distributions resolve to `/usr/share/icons/hicolor/scalable/apps/debian-update-<slug>.svg`.
+#[must_use]
+pub fn noctalia_logo_path_for_distro(kind: DistroKind, root: &SysRoot) -> String {
+    match kind {
+        DistroKind::Debian | DistroKind::UnknownDebianLike => {
+            NOCTALIA_DEBIAN_LOGO_PATH.to_owned()
+        }
+        DistroKind::Kubuntu => {
+            const KUBUNTU_CANDIDATES: &[&str] = &[
+                "/usr/share/icons/hicolor/scalable/places/start-here-kubuntu.svg",
+                "/usr/share/icons/hicolor/scalable/apps/debian-update-kubuntu.svg",
+                "/usr/share/pixmaps/kubuntu-logo.png",
+            ];
+            for candidate in KUBUNTU_CANDIDATES {
+                if root.path(candidate).exists() {
+                    return (*candidate).to_owned();
+                }
+            }
+            "/usr/share/icons/hicolor/scalable/apps/debian-update-kubuntu.svg".to_owned()
+        }
+        other => format!(
+            "/usr/share/icons/hicolor/scalable/apps/debian-update-{}.svg",
+            other.slug()
+        ),
+    }
+}
 
 /// Expected Wayland session desktop file installed by Debian's `hyprland` package.
 pub const HYPRLAND_WAYLAND_SESSION_DESKTOP: &str = "/usr/share/wayland-sessions/hyprland.desktop";
@@ -2759,6 +3037,8 @@ pub struct NoctaliaConfigOptions {
     pub ui_scale: String,
     /// Privacy-first geolocation toggle (defaults to `false`).
     pub auto_locate: bool,
+    /// Prefer KDE Konsole (`org.kde.konsole`) over `kitty` when selecting the docked terminal pin.
+    pub prefer_kde_terminal: bool,
     /// Discovered `.desktop` application IDs used to filter dock pins so dead pins never appear.
     pub discovered_desktop_ids: Vec<String>,
 }
@@ -2769,14 +3049,18 @@ impl Default for NoctaliaConfigOptions {
             logo_path: NOCTALIA_DEBIAN_LOGO_PATH.to_owned(),
             ui_scale: "1.15".to_owned(),
             auto_locate: false,
+            prefer_kde_terminal: false,
             discovered_desktop_ids: Vec::new(),
         }
     }
 }
 
+const NOCTALIA_TERMINAL_PINS_DEFAULT: &[&str] = &["kitty", "foot", "alacritty", "org.kde.konsole"];
+const NOCTALIA_TERMINAL_PINS_KDE: &[&str] = &["org.kde.konsole", "kitty", "foot", "alacritty"];
+
 /// Candidate desktop IDs grouped by role; at most one installed app per role is pinned in the dock.
 const NOCTALIA_PIN_ROLES: &[&[&str]] = &[
-    &["kitty", "foot", "alacritty", "org.kde.konsole"],
+    NOCTALIA_TERMINAL_PINS_DEFAULT,
     &["org.kde.dolphin", "org.gnome.Nautilus", "thunar"],
     &[
         "firefox-esr",
@@ -2789,10 +3073,16 @@ const NOCTALIA_PIN_ROLES: &[&[&str]] = &[
     &["debian-update-gui", "debian-update"],
 ];
 
-fn select_pinned_desktop_ids(discovered: &[String]) -> Vec<String> {
+fn select_pinned_desktop_ids(discovered: &[String], prefer_kde_terminal: bool) -> Vec<String> {
     let available: BTreeSet<&str> = discovered.iter().map(String::as_str).collect();
+    let terminal_candidates = if prefer_kde_terminal {
+        NOCTALIA_TERMINAL_PINS_KDE
+    } else {
+        NOCTALIA_TERMINAL_PINS_DEFAULT
+    };
     let mut pinned = Vec::new();
-    for role_candidates in NOCTALIA_PIN_ROLES {
+    for role_candidates in std::iter::once(&terminal_candidates).chain(NOCTALIA_PIN_ROLES[1..].iter())
+    {
         if let Some(&chosen) = role_candidates
             .iter()
             .find(|&&cand| available.contains(cand))
@@ -2841,7 +3131,7 @@ fn sanitize_scale(raw: &str) -> String {
 pub fn render_noctalia_config(opts: &NoctaliaConfigOptions) -> String {
     let logo_path = sanitize_toml_string(&opts.logo_path, NOCTALIA_DEBIAN_LOGO_PATH);
     let ui_scale = sanitize_scale(&opts.ui_scale);
-    let pinned = select_pinned_desktop_ids(&opts.discovered_desktop_ids);
+    let pinned = select_pinned_desktop_ids(&opts.discovered_desktop_ids, opts.prefer_kde_terminal);
     let pinned_toml = if pinned.is_empty() {
         "[]".to_owned()
     } else {
@@ -3121,101 +3411,145 @@ pub fn render_curated_app_user_configs(app_id: &str) -> Result<Vec<RenderedConfi
     }
 }
 
-/// Renders a universal stock-Debian Fastfetch `config.jsonc` using the official 256x256
-/// `desktop-base` Debian swirl PNG via the Kitty graphics protocol with natural 1:1 proportions.
-pub fn render_fastfetch_config() -> String {
+fn fastfetch_logo_source(kind: DistroKind) -> Option<&'static str> {
+    match kind {
+        DistroKind::Kubuntu => Some("kubuntu"),
+        DistroKind::Xubuntu => Some("xubuntu"),
+        DistroKind::Lubuntu => Some("lubuntu"),
+        DistroKind::UbuntuMate => Some("ubuntu_mate"),
+        DistroKind::UbuntuBudgie => Some("ubuntu_budgie"),
+        DistroKind::UbuntuCinnamon => Some("ubuntu_cinnamon"),
+        DistroKind::UbuntuStudio => Some("ubuntu_studio"),
+        DistroKind::Edubuntu => Some("edubuntu"),
+        DistroKind::UbuntuUnity => Some("ubuntu_unity"),
+        DistroKind::UbuntuKylin => Some("ubuntu_kylin"),
+        DistroKind::LinuxMint | DistroKind::Lmde => Some("linuxmint"),
+        DistroKind::PopOs => Some("pop"),
+        DistroKind::Zorin => Some("zorin"),
+        _ => None,
+    }
+}
+
+/// Renders a universal Fastfetch `config.jsonc` tailored to `kind`.
+///
+/// On Debian-family hosts, uses the official 256x256 `desktop-base` Debian swirl PNG via the
+/// Kitty graphics protocol. On Ubuntu-family hosts (`Ubuntu`, official flavors, `LinuxMint`,
+/// `PopOs`, `Zorin`) and `Lmde`, omits the Debian-only `desktop-base` path and uses Fastfetch's
+/// `"auto"` backend with an explicit distro `"source"` where needed (e.g. `"kubuntu"`) and a
+/// matching key accent color.
+pub fn render_fastfetch_config_for_distro(kind: DistroKind) -> String {
+    let key_color = match kind {
+        DistroKind::Ubuntu
+        | DistroKind::UbuntuMate
+        | DistroKind::UbuntuStudio
+        | DistroKind::UbuntuCinnamon
+        | DistroKind::UbuntuUnity
+        | DistroKind::UbuntuKylin
+        | DistroKind::Edubuntu => "38;2;233;84;32",
+        DistroKind::Kubuntu | DistroKind::Xubuntu | DistroKind::Lubuntu | DistroKind::UbuntuBudgie => {
+            "38;2;0;121;193"
+        }
+        DistroKind::LinuxMint | DistroKind::Lmde => "38;2;135;194;68",
+        DistroKind::PopOs => "38;2;72;185;199",
+        DistroKind::Zorin => "38;2;21;166;240",
+        _ => "38;2;215;10;83",
+    };
+
+    let logo_block = if let Some(source) = fastfetch_logo_source(kind) {
+        format!(
+            "  \"logo\": {{\n    \"type\": \"auto\",\n    \"source\": \"{source}\",\n    \"padding\": {{\n      \"top\": 1,\n      \"left\": 2,\n      \"right\": 3\n    }}\n  }},"
+        )
+    } else if kind.is_ubuntu_family() {
+        "  \"logo\": {\n    \"type\": \"auto\",\n    \"padding\": {\n      \"top\": 1,\n      \"left\": 2,\n      \"right\": 3\n    }\n  },".to_owned()
+    } else {
+        format!(
+            "  \"logo\": {{\n    \"type\": \"kitty\",\n    \"source\": \"{FASTFETCH_DEBIAN_LOGO_PATH}\",\n    \"height\": 15,\n    \"padding\": {{\n      \"top\": 1,\n      \"left\": 2,\n      \"right\": 3\n    }}\n  }},"
+        )
+    };
+
     format!(
         "\
 {MANAGED_HEADER_JSONC}
 {{
   \"$schema\": \"https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json\",
-  \"logo\": {{
-    \"type\": \"kitty\",
-    \"source\": \"{FASTFETCH_DEBIAN_LOGO_PATH}\",
-    \"height\": 15,
-    \"padding\": {{
-      \"top\": 1,
-      \"left\": 2,
-      \"right\": 3
-    }}
-  }},
+{logo_block}
   \"modules\": [
     {{
       \"type\": \"title\",
-      \"format\": \"{{#38;2;215;10;83}}{{1}}{{#38;2;215;10;83}}@{{#38;2;215;10;83}}{{2}}{{#}}\"
+      \"format\": \"{{#{key_color}}}{{1}}{{#{key_color}}}@{{#{key_color}}}{{2}}{{#}}\"
     }},
     {{
       \"type\": \"os\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"host\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"kernel\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"uptime\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"command\",
       \"key\": \"OS Age\",
       \"text\": \"oldest=0; for t in $(stat -c %W / 2>/dev/null) $(stat -c %Y /etc/machine-id 2>/dev/null) $(stat -c %Y /var/log/installer/syslog 2>/dev/null); do [ -n \\\"$t\\\" ] && [ \\\"$t\\\" -gt 0 ] && {{ [ \\\"$oldest\\\" -eq 0 ] || [ \\\"$t\\\" -lt \\\"$oldest\\\" ]; }} && oldest=$t; done; [ \\\"$oldest\\\" -gt 0 ] && echo \\\"$(( ($(date +%s) - oldest) / 86400 )) days\\\"\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"packages\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"shell\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"terminal\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"display\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"de\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"wm\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"cpu\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"gpu\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"command\",
       \"key\": \"NVIDIA Driver\",
       \"text\": \"cat /sys/module/nvidia/version 2>/dev/null || true\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"swap\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"memory\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"disk\",
       \"key\": \"Disk ({{?2}}{{2}}{{?}}{{/2}}Root{{/}})\",
-      \"keyColor\": \"38;2;215;10;83\"
+      \"keyColor\": \"{key_color}\"
     }},
     {{
       \"type\": \"colors\"
@@ -3224,6 +3558,12 @@ pub fn render_fastfetch_config() -> String {
 }}
 "
     )
+}
+
+/// Renders a universal stock-Debian Fastfetch `config.jsonc` using the official 256x256
+/// `desktop-base` Debian swirl PNG via the Kitty graphics protocol with natural 1:1 proportions.
+pub fn render_fastfetch_config() -> String {
+    render_fastfetch_config_for_distro(DistroKind::Debian)
 }
 
 // ---------------------------------------------------------------------------
@@ -4143,6 +4483,1513 @@ pub const fn assess_mesa_source_policy(
     } else {
         assess_mesa_strategy(vendor, want_custom_gamescope_build)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 4: Distro-Aware Hyprland + Noctalia v5 Recipes, DaVinci Resolve t64
+// Split, & RustGuard-Gated Non-Systemd SysVinit Renderers (lact, ananicy-cpp,
+// scx) Modeled on 06_slacky-update-rs
+// ---------------------------------------------------------------------------
+
+/// Packages installed via `-t trixie-backports` on Debian 13 (Trixie), MX 25, LMDE 7, and Devuan 6.
+///
+/// Omits `gamescope` (which lives in Debian `contrib`, not `main`).
+pub const HYPRLAND_TRIXIE_BACKPORTS_PACKAGES: &[&str] = &[
+    "hyprland",
+    "xdg-desktop-portal-hyprland",
+    "hyprlock",
+    "hypridle",
+    "hyprpaper",
+    "hyprpolkitagent",
+];
+
+/// Isolated `/opt/norse-apps/hyprland-noctalia` prefix used on Ubuntu 24.04 LTS (`noble`).
+pub const HYPRLAND_NOBLE_OPT_BUNDLE_PREFIX: &str = "/opt/norse-apps/hyprland-noctalia";
+
+/// Host `noble` `universe` session plumbing packages paired with the isolated
+/// `/opt/norse-apps/hyprland-noctalia/` bundle on Ubuntu 24.04 LTS (omitting `desktop-base`,
+/// `hyprland`, and `noctalia`, and leaving `/usr/lib/` untouched).
+pub const HYPRLAND_NOBLE_HOST_PLUMBING_PACKAGES: &[&str] = &[
+    "xwayland",
+    "xdg-desktop-portal-gtk",
+    "wl-clipboard",
+    "grim",
+    "slurp",
+    "playerctl",
+    "brightnessctl",
+    "ddcutil",
+    "wireplumber",
+    "pipewire-pulse",
+    "kitty",
+    "fonts-inter",
+    "fonts-jetbrains-mono",
+];
+
+/// Returns the Hyprland session package list tailored to `profile`.
+///
+/// Omits Debian-only `"desktop-base"` on Ubuntu-family distributions (`Ubuntu`, official
+/// flavors, `LinuxMint`, `Zorin`, `PopOs`), and appends non-systemd plumbing (`seatd`,
+/// `elogind`, `dbus-bin`) when `!profile.init.is_systemd()`.
+#[must_use]
+pub fn hyprland_session_packages_for_distro(profile: &DistroProfile) -> Vec<&'static str> {
+    let omit_desktop_base = profile.kind.is_ubuntu_family() || profile.base.is_ubuntu_base();
+    let mut pkgs: Vec<&'static str> = HYPRLAND_SESSION_PACKAGES
+        .iter()
+        .copied()
+        .filter(|&pkg| !(omit_desktop_base && pkg == "desktop-base"))
+        .collect();
+    if !profile.init.is_systemd() {
+        pkgs.extend_from_slice(HYPRLAND_NON_SYSTEMD_REQUIRED_PACKAGES);
+    }
+    pkgs
+}
+
+/// Required session plumbing packages on non-systemd Hyprland hosts (MX 25 SysVinit, Devuan 6):
+/// `seatd` + `elogind` + `dbus-bin` (providing `dbus-run-session`).
+pub const HYPRLAND_NON_SYSTEMD_REQUIRED_PACKAGES: &[&str] = &[
+    "seatd",
+    "elogind",
+    "dbus-bin",
+];
+
+/// Packages explicitly omitted on non-systemd Hyprland hosts (require `systemd --user`).
+pub const HYPRLAND_NON_SYSTEMD_FORBIDDEN_PACKAGES: &[&str] = &["uwsm"];
+
+/// Canonical LSB SysVinit script path for LACT daemon.
+pub const LACT_CANONICAL_INITD_PATH: &str = "/etc/init.d/lactd";
+/// RustGuard `NonSystemdServiceScriptWrite`-allowlisted staged path for LACT daemon.
+pub const LACT_STAGED_INITD_PATH: &str = "/etc/init.d/norse-lactd";
+/// RustGuard-allowlisted default environment drop-in for LACT daemon.
+pub const LACT_STAGED_DEFAULT_PATH: &str = "/etc/default/norse-lactd";
+
+/// Canonical LSB SysVinit script path for Ananicy-Cpp daemon.
+pub const ANANICY_CANONICAL_INITD_PATH: &str = "/etc/init.d/ananicy-cpp";
+/// RustGuard `NonSystemdServiceScriptWrite`-allowlisted staged path for Ananicy-Cpp daemon.
+pub const ANANICY_STAGED_INITD_PATH: &str = "/etc/init.d/norse-ananicy-cpp";
+/// RustGuard-allowlisted default environment drop-in for Ananicy-Cpp daemon.
+pub const ANANICY_STAGED_DEFAULT_PATH: &str = "/etc/default/norse-ananicy-cpp";
+
+/// Canonical LSB SysVinit script path for `scx_loader` / `sched_ext` daemon.
+pub const SCX_CANONICAL_INITD_PATH: &str = "/etc/init.d/scx-loader";
+/// RustGuard `NonSystemdServiceScriptWrite`-allowlisted staged path for `scx_loader`.
+pub const SCX_STAGED_INITD_PATH: &str = "/etc/init.d/norse-scx";
+/// RustGuard-allowlisted default environment drop-in for `scx_loader`.
+pub const SCX_STAGED_DEFAULT_PATH: &str = "/etc/default/norse-scx";
+/// Canonical D-Bus system policy path read natively by non-systemd `dbus-daemon --system`
+/// (never duplicated into `/etc/dbus-1/system.d/`).
+pub const SCX_CANONICAL_DBUS_POLICY_PATH: &str = "/usr/share/dbus-1/system.d/org.scx.Loader.conf";
+/// RustGuard `NonSystemdServiceScriptWrite`-allowlisted staged D-Bus policy drop-in.
+pub const SCX_STAGED_DBUS_POLICY_PATH: &str = "/usr/share/dbus-1/system.d/norse-scx-loader.conf";
+/// Conffile path for `scx_loader` scheduler selection.
+pub const SCX_LOADER_CONFIG_PATH: &str = "/etc/scx_loader.toml";
+
+/// Kernel option required for `sched_ext` BPF schedulers.
+const SCHED_EXT_CONFIG_LINE: &str = "CONFIG_SCHED_CLASS_EXT=y";
+
+/// Maximum bytes read from any single kernel config file during `sched_ext` probing (8 MiB).
+const MAX_KERNEL_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Classification tier for Hyprland + Noctalia v5 support across Debian/Ubuntu-family distros.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HyprlandRecipeTier {
+    /// OOTB native packages in Debian Testing (`forky`) / Sid (`main`).
+    OotbNative,
+    /// Backports or repo recipe: Debian 13 / MX 25 (systemd) / LMDE 7 via `-t trixie-backports`
+    /// + `noctalia-trixie.sources`, OR Ubuntu 26.04 LTS / 26.10 / Linux Mint 27 via `universe`
+    /// + `noctalia-resolute.sources` / `noctalia-stonking.sources`.
+    BackportsOrRepoRecipe,
+    /// Isolated `/opt/norse-apps/hyprland-noctalia/` bundle (Ubuntu 24.04 LTS Noble):
+    /// delivers compiled Hyprland + WirePlumber 0.5 + sdbus-c++ 2 + Noctalia v5 inside `/opt`
+    /// alongside host `noble` `universe` plumbing without touching `/usr/lib/`.
+    IsolatedOptBundle,
+    /// Experimental non-systemd gate (MX 25 SysVinit, Devuan 6): requires `seatd` + `elogind`
+    /// + `dbus-run-session`, omits `uwsm` and `systemd --user`.
+    ExperimentalNonSystemd,
+    /// Hard-blocked by RustGuard (Pop!_OS COSMIC, Bookworm/LMDE 6/Devuan 5, Ubuntu 22.04/25.x,
+    /// FrankenMixed, or unrecognized distro).
+    Blocked,
+}
+
+/// Complete, pure, `DistroProfile`-aware Hyprland + Noctalia v5 recipe plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HyprlandDistroRecipe {
+    /// Target host distribution identity.
+    pub distro: DistroKind,
+    /// Target underlying Debian/Ubuntu base generation.
+    pub base: DebianBase,
+    /// Active PID 1 init system.
+    pub init: InitKind,
+    /// Classification tier for Hyprland + Noctalia v5 on this host.
+    pub tier: HyprlandRecipeTier,
+    /// Deterministic RustGuard Safety Shield verdict (`Allow`, `AllowWithNote`, `WarnGate`, `HardBlock`).
+    pub verdict: ShieldVerdict,
+    /// Optional APT target release passed via `-t <suite>` (e.g. `Some("trixie-backports")`).
+    pub apt_target_release: Option<&'static str>,
+    /// Required archive component (`Some("main")` or `Some("universe")`).
+    pub required_archive_component: Option<&'static str>,
+    /// Packages pinned to [`Self::apt_target_release`] when using backports (`hyprland`,
+    /// `xdg-desktop-portal-hyprland`, `hyprlock`, `hypridle`, `hyprpaper`, `hyprpolkitagent`).
+    pub backports_packages: Vec<&'static str>,
+    /// Full session package list tailored to this distro and init system.
+    pub session_packages: Vec<&'static str>,
+    /// Packages explicitly excluded for this init system (e.g. `["uwsm"]` on SysVinit/OpenRC/runit).
+    pub omitted_packages: Vec<&'static str>,
+    /// Isolated `pkg.noctalia.dev` deb822 `.sources` drop-in spec when permitted.
+    pub noctalia_apt_source: Option<NoctaliaAptRepoSpec>,
+    /// True on non-systemd hosts requiring `seatd` + `elogind` + `dbus-run-session`.
+    pub requires_seatd_elogind_dbus_run_session: bool,
+    /// True on non-systemd hosts where `uwsm` and `systemd --user` must be omitted.
+    pub omit_uwsm: bool,
+    /// Minimum compatible Hyprland version for Noctalia v5 on this host (`"0.53.0"`, `"0.55.0"`, `"0.56.0"`, or `"0.57.0"`).
+    pub min_hyprland_version: &'static str,
+    /// Target Hyprland configuration syntax for this distro's shipped Hyprland version (`Lua` vs `Conf`).
+    pub config_style: HyprConfigStyle,
+    /// Isolated `/opt/norse-apps/hyprland-noctalia` prefix when `tier == HyprlandRecipeTier::IsolatedOptBundle`.
+    pub opt_bundle_prefix: Option<&'static str>,
+    /// Optional SysVinit-safe session wrapper script (`dbus-run-session`, no `uwsm`/`systemd --user`).
+    pub session_launcher_script: Option<String>,
+    /// Plain-English recipe notes and caveats for GUI/CLI display.
+    pub notes: Vec<String>,
+}
+
+/// Renders a POSIX-safe non-systemd Hyprland session launcher modeled on
+/// `06_slacky-update-rs/src/packages/curated_build/recipes/start_hyprland_session.sh`.
+///
+/// Uses `seatd` + `elogind` + `dbus-run-session` and deliberately omits `uwsm` and `systemctl --user`.
+#[must_use]
+pub fn render_hyprland_nonsystemd_session_launcher() -> String {
+    format!(
+        "\
+#!/bin/sh
+{MANAGED_HEADER}
+# Non-systemd Hyprland session launcher (MX Linux 25 SysVinit / Devuan 6).
+# Requires seatd + elogind + dbus-run-session; deliberately omits uwsm and systemd --user.
+set -eu
+
+export XDG_CURRENT_DESKTOP=Hyprland
+export XDG_SESSION_TYPE=wayland
+export XDG_SESSION_DESKTOP=Hyprland
+export MOZ_ENABLE_WAYLAND=1
+export QT_QPA_PLATFORM=\"wayland;xcb\"
+export GDK_BACKEND=\"wayland,x11,*\"
+export CLUTTER_BACKEND=wayland
+export SDL_VIDEODRIVER=wayland
+
+if [ -r /etc/hypr/hyprland.env ]; then
+    . /etc/hypr/hyprland.env
+fi
+if [ -r \"${{XDG_CONFIG_HOME:-$HOME/.config}}/hypr/hyprland.env\" ]; then
+    . \"${{XDG_CONFIG_HOME:-$HOME/.config}}/hypr/hyprland.env\"
+fi
+
+if [ -x /usr/bin/start-hyprland ]; then
+    set -- /usr/bin/start-hyprland \"$@\"
+else
+    set -- /usr/bin/Hyprland \"$@\"
+fi
+
+if [ -z \"${{DBUS_SESSION_BUS_ADDRESS:-}}\" ] && command -v dbus-run-session >/dev/null 2>&1; then
+    exec dbus-run-session \"$@\"
+fi
+exec \"$@\"
+"
+    )
+}
+
+/// Renders `hypr/modules/autostart.lua` adapted to the active [`InitKind`].
+///
+/// On non-systemd hosts (`SysVinit`, `OpenRc`, `Runit`), strips `--systemd` from
+/// `dbus-update-activation-environment` and removes every `systemctl --user` invocation so
+/// MX Linux 25 SysVinit and Devuan 6 start cleanly without systemd errors.
+#[must_use]
+pub fn render_hyprland_autostart_for_init(init: InitKind, use_hyprpaper: bool) -> String {
+    let hyprpaper_line = if use_hyprpaper {
+        "    hl.exec_cmd(\"sh -c 'command -v hyprpaper >/dev/null 2>&1 && hyprpaper'\")\n"
+    } else {
+        "    -- Wallpaper is managed by Noctalia; hyprpaper autostart disabled.\n"
+    };
+
+    if init.is_systemd() {
+        format!(
+            "\
+{MANAGED_HEADER_LUA}
+-- Clean session infrastructure autostart for systemd hosts.
+
+hl.on(\"hyprland.start\", function()
+    hl.exec_cmd(\"dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE\")
+    hl.exec_cmd(\"sh -c '[ -f \\\"$HOME/.Xresources\\\" ] && command -v xrdb >/dev/null 2>&1 && xrdb -merge \\\"$HOME/.Xresources\\\" || true'\")
+    -- Noctalia v5 provides its own glass Polkit agent; only start external agents if Noctalia is absent.
+    hl.exec_cmd(\"sh -c 'command -v noctalia >/dev/null 2>&1 || systemctl --user is-active -q hyprpolkitagent.service || {{ for p in /usr/libexec/hyprpolkitagent /usr/lib/x86_64-linux-gnu/libexec/hyprpolkitagent /usr/lib/x86_64-linux-gnu/libexec/polkit-kde-authentication-agent-1 /usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1; do [ -x \\\"$p\\\" ] && exec \\\"$p\\\"; done; }}'\")
+    hl.exec_cmd(\"sh -c 'command -v hypridle >/dev/null 2>&1 && hypridle'\")
+{hyprpaper_line}    hl.exec_cmd(\"sh -c 'command -v noctalia >/dev/null 2>&1 && noctalia'\")
+    hl.exec_cmd(\"sh -c 'command -v wl-paste >/dev/null 2>&1 && command -v cliphist >/dev/null 2>&1 && wl-paste --type text --watch cliphist store'\")
+    hl.exec_cmd(\"sh -c 'command -v debian-update-tray >/dev/null 2>&1 && ! pgrep -x debian-update-tray >/dev/null && debian-update-tray'\")
+end)
+"
+        )
+    } else {
+        format!(
+            "\
+{MANAGED_HEADER_LUA}
+-- Non-systemd Hyprland autostart (seatd + elogind + dbus-run-session).
+
+hl.on(\"hyprland.start\", function()
+    hl.exec_cmd(\"dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE\")
+    hl.exec_cmd(\"sh -c '[ -f \\\"$HOME/.Xresources\\\" ] && command -v xrdb >/dev/null 2>&1 && xrdb -merge \\\"$HOME/.Xresources\\\" || true'\")
+    -- Noctalia v5 provides its own glass Polkit agent; start external agent directly when Noctalia is absent.
+    hl.exec_cmd(\"sh -c 'command -v noctalia >/dev/null 2>&1 || pgrep -x hyprpolkitagent >/dev/null 2>&1 || {{ for p in /usr/libexec/hyprpolkitagent /usr/lib/x86_64-linux-gnu/libexec/hyprpolkitagent /usr/lib/x86_64-linux-gnu/libexec/polkit-kde-authentication-agent-1 /usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1; do [ -x \\\"$p\\\" ] && exec \\\"$p\\\"; done; }}'\")
+    hl.exec_cmd(\"sh -c 'command -v hypridle >/dev/null 2>&1 && hypridle'\")
+{hyprpaper_line}    hl.exec_cmd(\"sh -c 'command -v noctalia >/dev/null 2>&1 && noctalia'\")
+    hl.exec_cmd(\"sh -c 'command -v wl-paste >/dev/null 2>&1 && command -v cliphist >/dev/null 2>&1 && wl-paste --type text --watch cliphist store'\")
+    hl.exec_cmd(\"sh -c 'command -v debian-update-tray >/dev/null 2>&1 && ! pgrep -x debian-update-tray >/dev/null && debian-update-tray'\")
+end)
+"
+        )
+    }
+}
+
+fn blocked_hyprland_recipe(
+    profile: &DistroProfile,
+    block_code: &'static str,
+    reason: String,
+    recommended_alternative: Option<&'static str>,
+) -> HyprlandDistroRecipe {
+    HyprlandDistroRecipe {
+        distro: profile.kind,
+        base: profile.base,
+        init: profile.init,
+        tier: HyprlandRecipeTier::Blocked,
+        verdict: ShieldVerdict::HardBlock {
+            block_code,
+            reason: reason.clone(),
+            recommended_alternative,
+        },
+        apt_target_release: None,
+        required_archive_component: None,
+        backports_packages: Vec::new(),
+        session_packages: Vec::new(),
+        omitted_packages: Vec::new(),
+        noctalia_apt_source: None,
+        requires_seatd_elogind_dbus_run_session: false,
+        omit_uwsm: false,
+        min_hyprland_version: "0.57.0",
+        config_style: HyprConfigStyle::Lua,
+        opt_bundle_prefix: None,
+        session_launcher_script: None,
+        notes: vec![reason],
+    }
+}
+
+/// Evaluates the complete, pure, `DistroProfile`-aware Hyprland + Noctalia v5 recipe plan.
+///
+/// Classification matrix:
+/// * **Debian Testing (`forky`) / Sid (`unstable`):** OOTB `main` (Lua) + `noctalia-unstable.sources`.
+/// * **Debian 13 (`trixie`), MX 25 (`systemd`), LMDE 7 (`Gigi`):** `-t trixie-backports`
+///   (`hyprland`, `xdg-desktop-portal-hyprland`, `hyprlock`, `hypridle`, `hyprpaper`,
+///   `hyprpolkitagent`, Lua) + `pkg.noctalia.dev` (`noctalia-trixie.sources`).
+/// * **Ubuntu 26.04 LTS (`resolute`, all flavors) & Linux Mint 27 («Adrien»):** `universe`
+///   (`hyprland 0.53.3+ds-4`, `.conf` syntax, `desktop-base` omitted) + `pkg.noctalia.dev`
+///   (`noctalia-resolute.sources`).
+/// * **Ubuntu 26.10 (`stonking`, all flavors):** `universe` (`hyprland 0.56.2+ds-1`, Lua syntax,
+///   `desktop-base` omitted) + `pkg.noctalia.dev` (`noctalia-stonking.sources`).
+/// * **Ubuntu 24.04 LTS (`noble`, excluding Pop!_OS):** `WarnGate` isolated `/opt/norse-apps/hyprland-noctalia/`
+///   bundle + host `noble` `universe` plumbing without touching `/usr/lib/`.
+/// * **MX 25 (`SysVinit`) & Devuan 6 (`Excalibur`):** Experimental gate (`WarnGate`) requiring
+///   `seatd` + `elogind` + `dbus-run-session` and omitting `uwsm`, using `-t trixie-backports`
+///   + `noctalia-trixie.sources`.
+/// * **Pop!_OS 22.04/24.04/26.04 (COSMIC), any COSMIC desktop (`cosmic-greeter` /
+///   `xdg-desktop-portal-cosmic`), LMDE 6, Devuan 5, Debian 12 Bookworm, Ubuntu 22.04/25.x,
+///   FrankenMixed, and Unknown:** hard-blocked by RustGuard ("compile yourself" or upgrade / COSMIC lock).
+#[must_use]
+pub fn plan_hyprland_noctalia_recipe(
+    profile: &DistroProfile,
+    detected_desktops: &BTreeSet<DesktopKind>,
+) -> HyprlandDistroRecipe {
+    if profile.track.is_franken_mixed() {
+        return blocked_hyprland_recipe(
+            profile,
+            "franken-mixed-sources",
+            "Hyprland + Noctalia v5 installation is blocked while APT sources mix incompatible suites."
+                .to_owned(),
+            Some("Inspect Software Sources and remove foreign or mismatched suites."),
+        );
+    }
+
+    if profile.kind == DistroKind::PopOs {
+        return blocked_hyprland_recipe(
+            profile,
+            "popos-cosmic-hyprland-blocked",
+            format!(
+                "Pop!_OS ({}) is hard-blocked from Hyprland + Noctalia v5 due to cosmic-greeter session lifecycle conflicts, xdg-desktop-portal-cosmic D-Bus collisions, XDG_CURRENT_DESKTOP=COSMIC bleed, and unsupported base packaging.",
+                profile.base.slug()
+            ),
+            Some("Keep native System76 COSMIC / GNOME desktop on Pop!_OS."),
+        );
+    }
+
+    if detected_desktops.contains(&DesktopKind::Cosmic) {
+        return blocked_hyprland_recipe(
+            profile,
+            "cosmic-desktop-portal-conflict",
+            "COSMIC desktop detected (cosmic-greeter / xdg-desktop-portal-cosmic): Hyprland + Noctalia v5 is hard-blocked to prevent portal collisions and broken login sessions."
+                .to_owned(),
+            Some("Use COSMIC standalone or install Hyprland on a non-COSMIC host."),
+        );
+    }
+
+    if profile.base.is_bookworm() {
+        return blocked_hyprland_recipe(
+            profile,
+            "bookworm-hyprland-unsupported",
+            format!(
+                "{} (Debian 12 Bookworm pre-t64 ABI) lacks Hyprland backports, C++23 toolchain, and libwireplumber-0.5 required by Noctalia v5 (compile yourself or upgrade).",
+                profile.kind.display_name()
+            ),
+            Some("Upgrade to Debian 13 (Trixie), LMDE 7, MX Linux 25, or Devuan 6."),
+        );
+    }
+
+    if matches!(
+        profile.base,
+        DebianBase::UbuntuJammy2204 | DebianBase::UbuntuInterim25xx
+    ) {
+        return blocked_hyprland_recipe(
+            profile,
+            "ubuntu-base-hyprland-unsupported",
+            format!(
+                "{} ({}) is hard-blocked: Ubuntu 22.04 and 25.x interim releases lack supported Hyprland + Noctalia v5 packaging and third-party PPAs violate zero-FrankenDistro invariants (compile yourself or upgrade).",
+                profile.kind.display_name(),
+                profile.base.slug()
+            ),
+            Some("Upgrade to Ubuntu 24.04 LTS+, 26.04 LTS (Resolute), or 26.10 (Stonking)."),
+        );
+    }
+
+    // Ubuntu 24.04 LTS (Noble, excluding Pop!_OS): isolated /opt/norse-apps/hyprland-noctalia/ bundle.
+    if profile.base == DebianBase::UbuntuNoble2404
+        && (profile.kind.is_ubuntu_official()
+            || matches!(profile.kind, DistroKind::LinuxMint | DistroKind::Zorin))
+    {
+        let notes = vec![
+            "Ubuntu 24.04 LTS (Noble): delivers compiled Hyprland + WirePlumber 0.5 + sdbus-c++ 2 + Noctalia v5 in an isolated /opt/norse-apps/hyprland-noctalia/ bundle without touching /usr/lib/."
+                .to_owned(),
+            "Installs only standard host noble universe session plumbing (xwayland, xdg-desktop-portal-gtk, wl-clipboard, grim, slurp, playerctl, brightnessctl, ddcutil, wireplumber, pipewire-pulse, kitty, fonts); omits Debian-only desktop-base."
+                .to_owned(),
+            "No pkg.noctalia.dev APT suite exists for noble; updates ship as norse-hyprland-noctalia isolated .deb bundles."
+                .to_owned(),
+        ];
+        return HyprlandDistroRecipe {
+            distro: profile.kind,
+            base: profile.base,
+            init: profile.init,
+            tier: HyprlandRecipeTier::IsolatedOptBundle,
+            verdict: ShieldVerdict::WarnGate {
+                warn_code: "noble-isolated-opt-bundle",
+                reason: format!(
+                    "{} (24.04 Noble) delivers Hyprland + Noctalia v5 via isolated /opt/norse-apps/hyprland-noctalia/ bundle + host universe plumbing without modifying /usr/lib/.",
+                    profile.kind.display_name()
+                ),
+                native_tool_hint: None,
+            },
+            apt_target_release: None,
+            required_archive_component: Some("universe"),
+            backports_packages: Vec::new(),
+            session_packages: HYPRLAND_NOBLE_HOST_PLUMBING_PACKAGES.to_vec(),
+            omitted_packages: vec!["desktop-base"],
+            noctalia_apt_source: None,
+            requires_seatd_elogind_dbus_run_session: false,
+            omit_uwsm: false,
+            min_hyprland_version: "0.57.0",
+            config_style: HyprConfigStyle::Lua,
+            opt_bundle_prefix: Some(HYPRLAND_NOBLE_OPT_BUNDLE_PREFIX),
+            session_launcher_script: None,
+            notes,
+        };
+    }
+
+    let Ok(noctalia_source) = noctalia_apt_repo_for_distro(profile) else {
+        return blocked_hyprland_recipe(
+            profile,
+            "hyprland-unsupported-distro",
+            format!(
+                "Hyprland + Noctalia v5 is not supported on {} ({}).",
+                profile.kind.display_name(),
+                profile.base.slug()
+            ),
+            None,
+        );
+    };
+
+    // 1. Debian Testing (Forky) / Sid: OOTB native main (when systemd).
+    if profile.kind == DistroKind::Debian
+        && matches!(profile.base, DebianBase::Forky14 | DebianBase::Sid)
+    {
+        if profile.init.is_systemd() {
+            return HyprlandDistroRecipe {
+                distro: profile.kind,
+                base: profile.base,
+                init: profile.init,
+                tier: HyprlandRecipeTier::OotbNative,
+                verdict: ShieldVerdict::Allow,
+                apt_target_release: None,
+                required_archive_component: Some("main"),
+                backports_packages: Vec::new(),
+                session_packages: hyprland_session_packages_for_distro(profile),
+                omitted_packages: Vec::new(),
+                noctalia_apt_source: Some(noctalia_source),
+                requires_seatd_elogind_dbus_run_session: false,
+                omit_uwsm: false,
+                min_hyprland_version: "0.57.0",
+                config_style: HyprConfigStyle::Lua,
+                opt_bundle_prefix: None,
+                session_launcher_script: None,
+                notes: vec![
+                    "Debian Testing/Sid ships Hyprland 0.57+ natively in main with Lua-only configuration."
+                        .to_owned(),
+                    "Noctalia v5 is delivered via pkg.noctalia.dev (noctalia-unstable.sources) or isolated mmdebstrap chroot .deb."
+                        .to_owned(),
+                ],
+            };
+        }
+        // Pure Debian Testing/Sid booted without systemd -> experimental non-systemd path.
+        return HyprlandDistroRecipe {
+            distro: profile.kind,
+            base: profile.base,
+            init: profile.init,
+            tier: HyprlandRecipeTier::ExperimentalNonSystemd,
+            verdict: ShieldVerdict::WarnGate {
+                warn_code: "hyprland-nonsystemd-experimental",
+                reason: "Non-systemd Hyprland session is experimental: requires seatd + elogind + dbus-run-session and omits uwsm."
+                    .to_owned(),
+                native_tool_hint: None,
+            },
+            apt_target_release: None,
+            required_archive_component: Some("main"),
+            backports_packages: Vec::new(),
+            session_packages: hyprland_session_packages_for_distro(profile),
+            omitted_packages: HYPRLAND_NON_SYSTEMD_FORBIDDEN_PACKAGES.to_vec(),
+            noctalia_apt_source: Some(noctalia_source),
+            requires_seatd_elogind_dbus_run_session: true,
+            omit_uwsm: true,
+            min_hyprland_version: "0.57.0",
+            config_style: HyprConfigStyle::Lua,
+            opt_bundle_prefix: None,
+            session_launcher_script: Some(render_hyprland_nonsystemd_session_launcher()),
+            notes: vec![
+                "Non-systemd session: requires seatd + elogind + dbus-run-session; uwsm and systemctl --user are omitted."
+                    .to_owned(),
+            ],
+        };
+    }
+
+    // 2. Debian 13 (Trixie), MX Linux 25, LMDE 7, Devuan 6 (all Trixie13 base).
+    if matches!(
+        profile.kind,
+        DistroKind::Debian | DistroKind::MxLinux | DistroKind::Lmde | DistroKind::Devuan
+    ) && profile.base == DebianBase::Trixie13
+    {
+        let mut notes = vec![
+            "Installs Hyprland 0.55.x + portals via `-t trixie-backports` and Noctalia v5 via isolated /etc/apt/sources.list.d/noctalia-trixie.sources."
+                .to_owned(),
+        ];
+        if profile.kind == DistroKind::Lmde {
+            notes.push(
+                "LMDE 7 already enables trixie-backports OOTB; never modifies official-package-repositories.list."
+                    .to_owned(),
+            );
+        } else if profile.kind == DistroKind::MxLinux {
+            notes.push(
+                "Never edits mx.list or debian.list; keeps trixie-backports and noctalia-trixie.sources strictly isolated."
+                    .to_owned(),
+            );
+        }
+
+        if !profile.init.is_systemd() {
+            notes.push(
+                "Non-systemd experimental gate: requires seatd + elogind + dbus-run-session, strips systemctl --user from autostart.lua, and omits uwsm."
+                    .to_owned(),
+            );
+            return HyprlandDistroRecipe {
+                distro: profile.kind,
+                base: profile.base,
+                init: profile.init,
+                tier: HyprlandRecipeTier::ExperimentalNonSystemd,
+                verdict: ShieldVerdict::WarnGate {
+                    warn_code: "hyprland-nonsystemd-experimental",
+                    reason: format!(
+                        "{} ({} init) requires the experimental non-systemd Hyprland recipe (seatd + elogind + dbus-run-session, no uwsm or systemd --user).",
+                        profile.kind.display_name(),
+                        profile.init.slug()
+                    ),
+                    native_tool_hint: if profile.kind == DistroKind::MxLinux {
+                        Some("Booting MX Linux 25 with systemd enables the standard non-experimental Hyprland recipe.")
+                    } else {
+                        None
+                    },
+                },
+                apt_target_release: Some("trixie-backports"),
+                required_archive_component: Some("main"),
+                backports_packages: HYPRLAND_TRIXIE_BACKPORTS_PACKAGES.to_vec(),
+                session_packages: hyprland_session_packages_for_distro(profile),
+                omitted_packages: HYPRLAND_NON_SYSTEMD_FORBIDDEN_PACKAGES.to_vec(),
+                noctalia_apt_source: Some(noctalia_source),
+                requires_seatd_elogind_dbus_run_session: true,
+                omit_uwsm: true,
+                min_hyprland_version: "0.55.0",
+                config_style: HyprConfigStyle::Lua,
+                opt_bundle_prefix: None,
+                session_launcher_script: Some(render_hyprland_nonsystemd_session_launcher()),
+                notes,
+            };
+        }
+
+        return HyprlandDistroRecipe {
+            distro: profile.kind,
+            base: profile.base,
+            init: profile.init,
+            tier: HyprlandRecipeTier::BackportsOrRepoRecipe,
+            verdict: ShieldVerdict::AllowWithNote {
+                recipe_hint: Some("hyprland-trixie-backports"),
+                note: format!(
+                    "{} (Trixie): uses `-t trixie-backports` for Hyprland 0.55+ stack + pkg.noctalia.dev (noctalia-trixie.sources).",
+                    profile.kind.display_name()
+                ),
+            },
+            apt_target_release: Some("trixie-backports"),
+            required_archive_component: Some("main"),
+            backports_packages: HYPRLAND_TRIXIE_BACKPORTS_PACKAGES.to_vec(),
+            session_packages: hyprland_session_packages_for_distro(profile),
+            omitted_packages: Vec::new(),
+            noctalia_apt_source: Some(noctalia_source),
+            requires_seatd_elogind_dbus_run_session: false,
+            omit_uwsm: false,
+            min_hyprland_version: "0.55.0",
+            config_style: HyprConfigStyle::Lua,
+            opt_bundle_prefix: None,
+            session_launcher_script: None,
+            notes,
+        };
+    }
+
+    // 3. Ubuntu 26.04 LTS (Resolute, all 10 official flavors) & Linux Mint 27 («Adrien»).
+    if (profile.kind.is_ubuntu_official() || profile.kind == DistroKind::LinuxMint)
+        && profile.base == DebianBase::UbuntuResolute2604
+    {
+        let mut notes = vec![
+            "Installs Hyprland 0.53.3+ds-4 from Ubuntu Resolute universe (classic .conf syntax, pre-Lua) + Noctalia v5 via isolated /etc/apt/sources.list.d/noctalia-resolute.sources (desktop-base omitted)."
+                .to_owned(),
+        ];
+        if profile.kind == DistroKind::LinuxMint {
+            notes.push(
+                "Linux Mint 27: never modifies official-package-repositories.list; adds Noctalia only via isolated noctalia-resolute.sources."
+                    .to_owned(),
+            );
+        }
+        return HyprlandDistroRecipe {
+            distro: profile.kind,
+            base: profile.base,
+            init: profile.init,
+            tier: HyprlandRecipeTier::BackportsOrRepoRecipe,
+            verdict: ShieldVerdict::AllowWithNote {
+                recipe_hint: Some("hyprland-ubuntu-resolute-universe"),
+                note: format!(
+                    "{} (Resolute 26.04): uses universe for Hyprland 0.53.3+ds-4 (.conf syntax) + pkg.noctalia.dev (noctalia-resolute.sources).",
+                    profile.kind.display_name()
+                ),
+            },
+            apt_target_release: None,
+            required_archive_component: Some("universe"),
+            backports_packages: Vec::new(),
+            session_packages: hyprland_session_packages_for_distro(profile),
+            omitted_packages: vec!["desktop-base"],
+            noctalia_apt_source: Some(noctalia_source),
+            requires_seatd_elogind_dbus_run_session: false,
+            omit_uwsm: false,
+            min_hyprland_version: "0.53.0",
+            config_style: crate::noctalia_sync::hypr_config_style_for_version("0.53.3+ds-4"),
+            opt_bundle_prefix: None,
+            session_launcher_script: None,
+            notes,
+        };
+    }
+
+    // 4. Ubuntu 26.10 (Stonking, all official flavors) & Mint-on-Stonking.
+    if (profile.kind.is_ubuntu_official() || profile.kind == DistroKind::LinuxMint)
+        && profile.base == DebianBase::UbuntuStonking2610
+    {
+        let notes = vec![
+            "Installs Hyprland 0.56.2+ds-1 (Lua) from Ubuntu Stonking universe + Noctalia v5 via isolated /etc/apt/sources.list.d/noctalia-stonking.sources or mmdebstrap fallback `stonking` (desktop-base omitted)."
+                .to_owned(),
+        ];
+        return HyprlandDistroRecipe {
+            distro: profile.kind,
+            base: profile.base,
+            init: profile.init,
+            tier: HyprlandRecipeTier::BackportsOrRepoRecipe,
+            verdict: ShieldVerdict::AllowWithNote {
+                recipe_hint: Some("hyprland-ubuntu-stonking-universe"),
+                note: format!(
+                    "{} (Stonking 26.10): uses universe for Hyprland 0.56.2+ds-1 (Lua) + pkg.noctalia.dev (noctalia-stonking.sources).",
+                    profile.kind.display_name()
+                ),
+            },
+            apt_target_release: None,
+            required_archive_component: Some("universe"),
+            backports_packages: Vec::new(),
+            session_packages: hyprland_session_packages_for_distro(profile),
+            omitted_packages: vec!["desktop-base"],
+            noctalia_apt_source: Some(noctalia_source),
+            requires_seatd_elogind_dbus_run_session: false,
+            omit_uwsm: false,
+            min_hyprland_version: "0.56.0",
+            config_style: crate::noctalia_sync::hypr_config_style_for_version("0.56.2+ds-1"),
+            opt_bundle_prefix: None,
+            session_launcher_script: None,
+            notes,
+        };
+    }
+
+    blocked_hyprland_recipe(
+        profile,
+        "hyprland-unsupported-distro",
+        format!(
+            "Hyprland + Noctalia v5 is blocked on {} ({}).",
+            profile.kind.display_name(),
+            profile.base.slug()
+        ),
+        None,
+    )
+}
+
+/// Returns the host-matched `mmdebstrap` chroot suite for local Rank 3 `.deb` builds
+/// (`noctalia`, `ananicy-cpp`, `scx`). Returns `None` for unsupported or unknown bases.
+#[must_use]
+pub const fn mmdebstrap_suite_for_distro(profile: &DistroProfile) -> Option<&'static str> {
+    if profile.track.is_franken_mixed() {
+        return None;
+    }
+    match profile.base {
+        DebianBase::Sid => Some("sid"),
+        DebianBase::Forky14 => Some("forky"),
+        DebianBase::Trixie13 => Some("trixie"),
+        DebianBase::UbuntuNoble2404 => Some("noble"),
+        DebianBase::UbuntuResolute2604 => Some("resolute"),
+        DebianBase::UbuntuStonking2610 => Some("stonking"),
+        DebianBase::Bookworm12
+        | DebianBase::UbuntuJammy2204
+        | DebianBase::UbuntuInterim25xx
+        | DebianBase::Unknown => None,
+    }
+}
+
+/// Distro-aware `mmdebstrap` chroot build plan for Noctalia v5, parameterizing the chroot suite
+/// (`trixie`, `forky`, `sid`, `resolute`, `stonking`) and enforcing RustGuard distro blocking.
+pub fn render_noctalia_chroot_build_plan_for_distro(
+    profile: &DistroProfile,
+    version: &str,
+    arch: &str,
+    sha256_hex: &str,
+    expected_bytes: Option<u64>,
+) -> Result<NoctaliaChrootBuildPlan, String> {
+    let repo_spec = noctalia_apt_repo_for_distro(profile).map_err(|e| e.to_string())?;
+    let mut plan = render_noctalia_chroot_build_plan(version, arch, sha256_hex, expected_bytes)?;
+    let suite = repo_spec.mmdebstrap_fallback_suite;
+    if suite != plan.suite {
+        let old_token = format!(" {} <workdir>/chroot", plan.suite);
+        let new_token = if matches!(suite, "resolute" | "stonking") {
+            format!(" --components=main,universe {suite} <workdir>/chroot")
+        } else {
+            format!(" {suite} <workdir>/chroot")
+        };
+        for step in &mut plan.steps {
+            *step = step.replace(&old_token, &new_token);
+        }
+        plan.suite = suite.to_owned();
+    }
+    Ok(plan)
+}
+
+/// Distro-aware DaVinci Resolve setup planner splitting pre-`t64` (`Bookworm12`,
+/// `UbuntuJammy2204`: `libapr1`, `libaprutil1`, `libasound2`) from `t64` (`Trixie13`+,
+/// `UbuntuNoble2404`+: `libapr1t64`, `libaprutil1t64`, `libasound2t64`).
+#[must_use]
+pub fn plan_resolve_setup_for_distro(
+    archive: &ResolveArchiveInfo,
+    nvidia_present: bool,
+    profile: &DistroProfile,
+) -> ResolveSetupPlan {
+    let mut plan = plan_resolve_setup(archive, nvidia_present);
+    if matches!(
+        profile.base,
+        DebianBase::Bookworm12 | DebianBase::UbuntuJammy2204
+    ) {
+        for dep in &mut plan.apt_dependencies {
+            match dep.as_str() {
+                "libapr1t64" => *dep = "libapr1".to_owned(),
+                "libaprutil1t64" => *dep = "libaprutil1".to_owned(),
+                "libasound2t64" => *dep = "libasound2".to_owned(),
+                _ => {}
+            }
+        }
+        if let Some(step) = plan.steps.iter_mut().find(|s| s.id == "install-apt-deps") {
+            step.commands = vec![format!(
+                "apt-get install --no-install-recommends {}",
+                plan.apt_dependencies.join(" ")
+            )];
+        }
+    }
+    plan
+}
+
+// ---------------------------------------------------------------------------
+// Non-Systemd SysVinit Service Recipes (`lact`, `ananicy-cpp`, `scx`)
+// Modeled on `/home/tux/SSD2/Coding/06_slacky-update-rs` and gated by RustGuard
+// ---------------------------------------------------------------------------
+
+/// Result of passively probing kernel `sched_ext` (`CONFIG_SCHED_CLASS_EXT=y`) support under
+/// [`SysRoot`], modeled on `06_slacky-update-rs/src/packages/curated_build/guards.rs` and
+/// extended for Debian/Ubuntu uncompressed `/boot/config-*` files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedExtProbe {
+    /// True when `/sys/kernel/sched_ext` exists as a directory on the running kernel.
+    pub sysfs_present: bool,
+    /// Matching `/boot/config-*` filenames containing `CONFIG_SCHED_CLASS_EXT=y`.
+    pub boot_config_matches: Vec<String>,
+    /// Matching `/lib/modules/<kver>/{build/.config,config}` paths containing `CONFIG_SCHED_CLASS_EXT=y`.
+    pub module_config_matches: Vec<String>,
+    /// True when either the running kernel or any installed kernel config supports `sched_ext`.
+    pub available: bool,
+    /// Concise plain-English diagnostic summary.
+    pub summary: String,
+}
+
+fn read_bounded_config_text(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(MAX_KERNEL_CONFIG_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+fn config_text_has_sched_ext(text: &str) -> bool {
+    text.lines().any(|line| line.trim() == SCHED_EXT_CONFIG_LINE)
+}
+
+/// Passively probes `sched_ext` kernel availability under `root` without spawning commands.
+///
+/// Checks:
+/// 1. `/sys/kernel/sched_ext` directory (live running kernel),
+/// 2. `/boot/config-*` uncompressed Debian/Ubuntu kernel configs for `CONFIG_SCHED_CLASS_EXT=y`,
+/// 3. `/lib/modules/<kver>/build/.config` and `/lib/modules/<kver>/config` for `CONFIG_SCHED_CLASS_EXT=y`.
+#[must_use]
+pub fn probe_sched_ext_support(root: &SysRoot) -> SchedExtProbe {
+    let sysfs_present = root.path("/sys/kernel/sched_ext").is_dir();
+
+    let mut boot_config_matches = Vec::new();
+    let boot_dir = root.path("/boot");
+    if let Ok(entries) = fs::read_dir(&boot_dir) {
+        let mut boot_paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        boot_paths.sort();
+        for path in boot_paths {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("config-") {
+                continue;
+            }
+            if read_bounded_config_text(&path)
+                .is_some_and(|text| config_text_has_sched_ext(&text))
+            {
+                boot_config_matches.push(format!("/boot/{name}"));
+            }
+        }
+    }
+
+    let mut module_config_matches = Vec::new();
+    let modules_dir = root.path("/lib/modules");
+    if let Ok(entries) = fs::read_dir(&modules_dir) {
+        let mut kernel_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        kernel_dirs.sort();
+        for kdir in kernel_dirs {
+            let Some(kname) = kdir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            for rel in ["build/.config", "config"] {
+                let cfg_path = kdir.join(rel);
+                if read_bounded_config_text(&cfg_path)
+                    .is_some_and(|text| config_text_has_sched_ext(&text))
+                {
+                    module_config_matches.push(format!("/lib/modules/{kname}/{rel}"));
+                }
+            }
+        }
+    }
+
+    let available =
+        sysfs_present || !boot_config_matches.is_empty() || !module_config_matches.is_empty();
+    let summary = if sysfs_present {
+        "Running kernel exposes /sys/kernel/sched_ext; scx schedulers are supported.".to_owned()
+    } else if available {
+        format!(
+            "Installed kernel config enables {SCHED_EXT_CONFIG_LINE} ({} boot, {} module match(es)); reboot into that kernel to activate scx.",
+            boot_config_matches.len(),
+            module_config_matches.len()
+        )
+    } else {
+        "No installed kernel supports sched_ext (/sys/kernel/sched_ext and CONFIG_SCHED_CLASS_EXT=y absent).".to_owned()
+    };
+
+    SchedExtProbe {
+        sysfs_present,
+        boot_config_matches,
+        module_config_matches,
+        available,
+        summary,
+    }
+}
+
+/// Non-systemd daemon kind supported via LSB SysVinit recipes ported from `06_slacky-update-rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NonSystemdServiceKind {
+    /// LACT GPU control daemon (`/usr/bin/lact daemon`, `/run/lactd.sock`).
+    Lact,
+    /// Ananicy-Cpp auto-nice daemon (`start --manual-scanning`, semaphore cleanup, `tracefs`).
+    AnanicyCpp,
+    /// `sched_ext` loader daemon (`scx_loader` + `debugfs` + `/usr/share/dbus-1/system.d/org.scx.Loader.conf`).
+    ScxLoader,
+}
+
+/// Complete, pure, RustGuard-gated non-systemd SysVinit service recipe.
+///
+/// Every generated `initd_script` satisfies [`crate::shield::validate_script_payload`]
+/// (`#!/bin/sh`, LSB header, `set -eu` within the first 25 lines, dual-init `/run/systemd/system`
+/// exit guard) and can be staged atomically ONLY through
+/// [`PermittedFs<NonSystemdServiceScriptWrite>`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NonSystemdServiceRecipe {
+    /// Service kind (`Lact`, `AnanicyCpp`, or `ScxLoader`).
+    pub kind: NonSystemdServiceKind,
+    /// Logical LSB service name (`"lactd"`, `"ananicy-cpp"`, or `"scx-loader"`).
+    pub service_name: &'static str,
+    /// Canonical upstream/packaging LSB init script path (`/etc/init.d/lactd`, `/etc/init.d/ananicy-cpp`, `/etc/init.d/scx-loader`).
+    pub canonical_initd_path: &'static str,
+    /// RustGuard `NonSystemdServiceScriptWrite`-allowlisted staged init script path (`/etc/init.d/norse-*`).
+    pub staged_initd_path: &'static str,
+    /// Rendered LSB SysVinit script content (passes `validate_script_payload`).
+    pub initd_script: String,
+    /// Optional RustGuard-allowlisted `/etc/default/norse-*` environment file path.
+    pub staged_default_path: Option<&'static str>,
+    /// Optional `/etc/default/norse-*` contents.
+    pub default_env_content: Option<String>,
+    /// Optional chroot-safe post-upgrade restart guard script (used by `lact`, modeled on `doinst_lact.sh`).
+    pub upgrade_guard_script: Option<String>,
+    /// Optional canonical D-Bus system policy path (`/usr/share/dbus-1/system.d/org.scx.Loader.conf` for `scx`, never `/etc/dbus-1/system.d/`).
+    pub canonical_dbus_policy_path: Option<&'static str>,
+    /// Optional RustGuard-allowlisted staged D-Bus policy path (`/usr/share/dbus-1/system.d/norse-scx-loader.conf`).
+    pub staged_dbus_policy_path: Option<&'static str>,
+    /// Optional D-Bus `<busconfig>` policy XML for `scx_loader`.
+    pub dbus_policy_xml: Option<String>,
+    /// Optional conffile path (`/etc/scx_loader.toml` for `scx`).
+    pub loader_config_path: Option<&'static str>,
+    /// Optional conffile contents (`/etc/scx_loader.toml`).
+    pub loader_config_toml: Option<String>,
+    /// Command to register the init script with SysVinit (`update-rc.d ... defaults`).
+    pub update_rc_enable_cmd: &'static str,
+    /// Plain-English operational notes.
+    pub notes: Vec<String>,
+}
+
+/// Fail-closed RustGuard pre-flight check ensuring non-systemd SysVinit recipes are NEVER
+/// rendered or staged on `InitKind::Systemd` hosts or unsupported distros.
+fn require_non_systemd_service_green_light(profile: &DistroProfile) -> Result<(), ShieldRefusal> {
+    match evaluate_shield::<NonSystemdServiceScriptWrite>(profile) {
+        ShieldVerdict::Allow | ShieldVerdict::AllowWithNote { .. } => Ok(()),
+        ShieldVerdict::WarnGate {
+            warn_code, reason, ..
+        } => Err(ShieldRefusal::WarnConsentRequired {
+            permit_id: NonSystemdServiceScriptWrite::ID,
+            warn_code,
+            reason,
+        }),
+        ShieldVerdict::Hide { reason } => Err(ShieldRefusal::DistroBlocked {
+            permit_id: NonSystemdServiceScriptWrite::ID,
+            distro: profile.kind,
+            init: profile.init,
+            code: "hidden-on-distro",
+            reason,
+        }),
+        ShieldVerdict::HardBlock {
+            block_code, reason, ..
+        } => Err(ShieldRefusal::DistroBlocked {
+            permit_id: NonSystemdServiceScriptWrite::ID,
+            distro: profile.kind,
+            init: profile.init,
+            code: block_code,
+            reason,
+        }),
+    }
+}
+
+/// Renders the `/usr/share/dbus-1/system.d/org.scx.Loader.conf` D-Bus policy read natively by
+/// non-systemd `dbus-daemon --system` (never duplicated into `/etc/dbus-1/system.d/`).
+#[must_use]
+pub fn render_scx_dbus_policy_xml() -> String {
+    r#"<!DOCTYPE busconfig PUBLIC
+ "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<!-- Managed by debian-update -->
+<busconfig>
+  <policy user="root">
+    <allow own="org.scx.Loader"/>
+    <allow send_destination="org.scx.Loader"/>
+    <allow receive_sender="org.scx.Loader"/>
+  </policy>
+  <policy context="default">
+    <allow send_destination="org.scx.Loader"
+           send_interface="org.freedesktop.DBus.Introspectable"/>
+    <allow send_destination="org.scx.Loader"
+           send_interface="org.freedesktop.DBus.Properties"/>
+    <allow send_destination="org.scx.Loader"
+           send_interface="org.scx.Loader"/>
+    <allow receive_sender="org.scx.Loader"/>
+  </policy>
+</busconfig>
+"#
+    .to_owned()
+}
+
+/// Renders the `/etc/scx_loader.toml` conffile template modeled on
+/// `06_slacky-update-rs/src/packages/curated_build/recipes/scx_loader.toml`.
+#[must_use]
+pub fn render_scx_loader_toml() -> String {
+    format!(
+        "\
+{MANAGED_HEADER}
+# /etc/scx_loader.toml - Sched-EXT Loader Configuration (non-systemd compatible)
+default_scheduler = \"scx_lavd\"
+
+[schedulers.scx_lavd]
+description = \"Latency-critical and gaming-oriented BPF scheduler\"
+path = \"/usr/bin/scx_lavd\"
+args = [\"--autopilot\"]
+
+[schedulers.scx_bpfland]
+description = \"BPFland gaming scheduler\"
+path = \"/usr/bin/scx_bpfland\"
+
+[schedulers.scx_rustland]
+description = \"Rustland user-space gaming scheduler\"
+path = \"/usr/bin/scx_rustland\"
+"
+    )
+}
+
+/// Renders the RustGuard-gated non-systemd SysVinit recipe for `lact` (`lactd`), modeled on
+/// `06_slacky-update-rs/src/packages/curated_build/recipes/rc.lact` and `doinst_lact.sh`.
+///
+/// Hard-blocked on `InitKind::Systemd` hosts (returns `Err(ShieldRefusal::DistroBlocked)`).
+pub fn render_lact_non_systemd_recipe(
+    profile: &DistroProfile,
+) -> Result<NonSystemdServiceRecipe, ShieldRefusal> {
+    require_non_systemd_service_green_light(profile)?;
+
+    let initd_script = r#"#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          lactd norse-lactd
+# Required-Start:    $local_fs $syslog
+# Required-Stop:     $local_fs $syslog
+# Should-Start:      udev
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: LACT GPU control daemon (non-systemd)
+# Description:       Runs /usr/bin/lact daemon over /run/lactd.sock without systemd.
+### END INIT INFO
+# Managed by debian-update
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# Dual-init guard: never run when booted under systemd PID 1 (e.g. MX Linux 25 systemd boot).
+if [ -d /run/systemd/system ]; then
+    exit 0
+fi
+
+BIN="/usr/bin/lact"
+PIDFILE="/run/lactd.pid"
+SOCKFILE="/run/lactd.sock"
+LOGFILE="/var/log/lactd.log"
+
+[ -r /etc/default/norse-lactd ] && . /etc/default/norse-lactd
+[ -x "$BIN" ] || exit 0
+
+lact_start() {
+    if pgrep -f "/usr/bin/lact daemon" >/dev/null 2>&1; then
+        echo "LACT daemon is already running."
+        return 0
+    fi
+    rm -f "$SOCKFILE" "$PIDFILE"
+    touch "$LOGFILE" && chmod 0640 "$LOGFILE"
+    start-stop-daemon --start --quiet --oknodo --background \
+        --make-pidfile --pidfile "$PIDFILE" \
+        --startas /bin/sh -- -c "exec \"$BIN\" daemon >>\"$LOGFILE\" 2>&1"
+}
+
+lact_stop() {
+    if [ -f "$PIDFILE" ]; then
+        start-stop-daemon --stop --quiet --oknodo --retry=TERM/15/KILL/5 --pidfile "$PIDFILE" || true
+        rm -f "$PIDFILE"
+    fi
+    pkill -TERM -f "/usr/bin/lact daemon" 2>/dev/null || true
+    rm -f "$SOCKFILE"
+}
+
+lact_upgrade_restart() {
+    # Chroot-safe upgrade restart guard (modeled on slacky-update-rs doinst_lact.sh):
+    # restarts an already-running daemon so the upgraded binary takes over cleanly
+    # and never leaves duplicate /usr/bin/lact daemon instances running.
+    if [ "$(pwd -P)" != "/" ]; then
+        return 0
+    fi
+    if pgrep -f "/usr/bin/lact daemon" >/dev/null 2>&1; then
+        lact_stop
+        sleep 1
+        lact_start
+    else
+        lact_start
+    fi
+}
+
+case "${1:-}" in
+    start)
+        lact_start
+        ;;
+    stop)
+        lact_stop
+        ;;
+    restart|force-reload)
+        lact_stop
+        sleep 1
+        lact_start
+        ;;
+    upgrade-restart)
+        lact_upgrade_restart
+        ;;
+    status)
+        if pgrep -f "/usr/bin/lact daemon" >/dev/null 2>&1; then
+            echo "LACT daemon is running."
+            "$BIN" cli profile get 2>/dev/null || true
+            exit 0
+        fi
+        echo "LACT daemon is NOT running."
+        exit 3
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|force-reload|upgrade-restart|status}" >&2
+        exit 1
+        ;;
+esac
+"#
+    .to_owned();
+
+    let upgrade_guard_script = r#"#!/bin/sh
+# Managed by debian-update
+# Chroot-safe LACT upgrade restart guard (modeled on slacky-update-rs doinst_lact.sh).
+set -eu
+if [ -d /run/systemd/system ]; then
+    exit 0
+fi
+if [ "$(pwd -P)" = "/" ] && [ -x /usr/bin/lact ]; then
+    INIT_SCRIPT=""
+    if [ -x /etc/init.d/norse-lactd ]; then
+        INIT_SCRIPT="/etc/init.d/norse-lactd"
+    elif [ -x /etc/init.d/lactd ]; then
+        INIT_SCRIPT="/etc/init.d/lactd"
+    fi
+    if [ -n "$INIT_SCRIPT" ]; then
+        if pgrep -f "/usr/bin/lact daemon" >/dev/null 2>&1; then
+            "$INIT_SCRIPT" restart >/dev/null 2>&1 || true
+        else
+            "$INIT_SCRIPT" start >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+"#
+    .to_owned();
+
+    let default_env_content = format!(
+        "\
+{MANAGED_HEADER}
+# Optional overrides for LACT non-systemd daemon (/etc/init.d/norse-lactd).
+# Ensure /etc/lact/config.yaml sets admin_group: sudo (Debian/MX) or wheel (Devuan).
+LOGFILE=\"/var/log/lactd.log\"
+"
+    );
+
+    Ok(NonSystemdServiceRecipe {
+        kind: NonSystemdServiceKind::Lact,
+        service_name: "lactd",
+        canonical_initd_path: LACT_CANONICAL_INITD_PATH,
+        staged_initd_path: LACT_STAGED_INITD_PATH,
+        initd_script,
+        staged_default_path: Some(LACT_STAGED_DEFAULT_PATH),
+        default_env_content: Some(default_env_content),
+        upgrade_guard_script: Some(upgrade_guard_script),
+        canonical_dbus_policy_path: None,
+        staged_dbus_policy_path: None,
+        dbus_policy_xml: None,
+        loader_config_path: None,
+        loader_config_toml: None,
+        update_rc_enable_cmd: "update-rc.d norse-lactd defaults",
+        notes: vec![
+            "Runs /usr/bin/lact daemon directly over UNIX socket /run/lactd.sock with zero systemd dependency."
+                .to_owned(),
+            "Includes chroot-safe upgrade restart guard so upgrades restart cleanly without duplicate daemons."
+                .to_owned(),
+            "Dual-init guard exits 0 immediately if /run/systemd/system is present.".to_owned(),
+        ],
+    })
+}
+
+/// Renders the RustGuard-gated non-systemd SysVinit recipe for `ananicy-cpp`, modeled on
+/// `06_slacky-update-rs/src/packages/curated_build/recipes/rc.ananicy-cpp`.
+///
+/// Includes `start --manual-scanning`, `--force-remove-semaphore`, stale `/dev/shm/sem.*ananicy*`
+/// cleanup, `tracefs` mount check (`/sys/kernel/tracing`), and the dual-init systemd guard.
+/// Hard-blocked on `InitKind::Systemd` hosts.
+pub fn render_ananicy_non_systemd_recipe(
+    profile: &DistroProfile,
+) -> Result<NonSystemdServiceRecipe, ShieldRefusal> {
+    require_non_systemd_service_green_light(profile)?;
+
+    let initd_script = r#"#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          ananicy-cpp norse-ananicy-cpp
+# Required-Start:    $local_fs $syslog
+# Required-Stop:     $local_fs $syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Ananicy-Cpp auto-nice daemon (non-systemd)
+# Description:       Runs /usr/bin/ananicy-cpp start --manual-scanning with semaphore cleanup and tracefs check.
+### END INIT INFO
+# Managed by debian-update
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# Dual-init guard: never run when booted under systemd PID 1 (e.g. MX Linux 25 systemd boot).
+if [ -d /run/systemd/system ]; then
+    exit 0
+fi
+
+BIN="/usr/bin/ananicy-cpp"
+PIDFILE="/run/ananicy-cpp.pid"
+LOGFILE="/var/log/ananicy-cpp.log"
+
+[ -r /etc/default/norse-ananicy-cpp ] && . /etc/default/norse-ananicy-cpp
+[ -x "$BIN" ] || exit 0
+
+cleanup_semaphores() {
+    "$BIN" --force-remove-semaphore 2>/dev/null || true
+    rm -f "$PIDFILE" /var/run/ananicy-cpp.pid /dev/shm/sem.*ananicy* /dev/shm/*ananicy* 2>/dev/null || true
+}
+
+ensure_tracefs() {
+    if [ -d /sys/kernel/tracing ] && ! mountpoint -q /sys/kernel/tracing 2>/dev/null; then
+        mount -t tracefs nodev /sys/kernel/tracing 2>/dev/null || true
+    fi
+}
+
+ananicy_start() {
+    if ! pgrep -x ananicy-cpp >/dev/null 2>&1; then
+        cleanup_semaphores
+    else
+        echo "Ananicy-Cpp daemon is already running."
+        return 0
+    fi
+    ensure_tracefs
+    touch "$LOGFILE" && chmod 0640 "$LOGFILE"
+    start-stop-daemon --start --quiet --oknodo --background \
+        --make-pidfile --pidfile "$PIDFILE" \
+        --startas /bin/sh -- -c "exec \"$BIN\" start --manual-scanning >>\"$LOGFILE\" 2>&1"
+}
+
+ananicy_stop() {
+    if [ -f "$PIDFILE" ]; then
+        start-stop-daemon --stop --quiet --oknodo --retry=TERM/10/KILL/5 --pidfile "$PIDFILE" || true
+    fi
+    pkill -TERM -x ananicy-cpp 2>/dev/null || true
+    sleep 1
+    pkill -KILL -x ananicy-cpp 2>/dev/null || true
+    cleanup_semaphores
+}
+
+case "${1:-}" in
+    start)
+        ananicy_start
+        ;;
+    stop)
+        ananicy_stop
+        ;;
+    restart|force-reload)
+        ananicy_stop
+        sleep 1
+        ananicy_start
+        ;;
+    status)
+        if pgrep -x ananicy-cpp >/dev/null 2>&1; then
+            echo "Ananicy-Cpp daemon is running."
+            exit 0
+        fi
+        echo "Ananicy-Cpp daemon is NOT running."
+        exit 3
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|force-reload|status}" >&2
+        exit 1
+        ;;
+esac
+"#
+    .to_owned();
+
+    let default_env_content = format!(
+        "\
+{MANAGED_HEADER}
+# Optional overrides for Ananicy-Cpp non-systemd daemon (/etc/init.d/norse-ananicy-cpp).
+LOGFILE=\"/var/log/ananicy-cpp.log\"
+"
+    );
+
+    Ok(NonSystemdServiceRecipe {
+        kind: NonSystemdServiceKind::AnanicyCpp,
+        service_name: "ananicy-cpp",
+        canonical_initd_path: ANANICY_CANONICAL_INITD_PATH,
+        staged_initd_path: ANANICY_STAGED_INITD_PATH,
+        initd_script,
+        staged_default_path: Some(ANANICY_STAGED_DEFAULT_PATH),
+        default_env_content: Some(default_env_content),
+        upgrade_guard_script: None,
+        canonical_dbus_policy_path: None,
+        staged_dbus_policy_path: None,
+        dbus_policy_xml: None,
+        loader_config_path: None,
+        loader_config_toml: None,
+        update_rc_enable_cmd: "update-rc.d norse-ananicy-cpp defaults",
+        notes: vec![
+            "Starts /usr/bin/ananicy-cpp start --manual-scanning to avoid systemd-only cgroup slice hooks."
+                .to_owned(),
+            "Cleans stale POSIX semaphores (--force-remove-semaphore + /dev/shm/sem.*ananicy*) before start and after stop."
+                .to_owned(),
+            "Mounts tracefs on /sys/kernel/tracing when available and not yet mounted.".to_owned(),
+        ],
+    })
+}
+
+/// Renders the RustGuard-gated non-systemd SysVinit recipe for `scx` (`scx-loader`), modeled on
+/// `06_slacky-update-rs/src/packages/curated_build/{guards.rs, recipes/rc.scx, recipes/scx_loader.toml}`.
+///
+/// Enforces:
+/// 1. RustGuard [`NonSystemdServiceScriptWrite`] green light (hard-blocked on `InitKind::Systemd`),
+/// 2. Passive `sched_ext` kernel availability check (`profile.kernel_has_sched_ext` OR
+///    [`probe_sched_ext_support`] on `root` checking `/sys/kernel/sched_ext`, `/boot/config-*`,
+///    and `/lib/modules/*/config`),
+/// 3. `debugfs` mount check (`/sys/kernel/debug`),
+/// 4. Single D-Bus system policy in `/usr/share/dbus-1/system.d/org.scx.Loader.conf` (never
+///    duplicated into `/etc/dbus-1/system.d/`),
+/// 5. LSB `/etc/init.d/scx-loader` (staged via `PermittedFs` at `/etc/init.d/norse-scx`) ordered
+///    after `dbus`.
+pub fn render_scx_non_systemd_recipe(
+    profile: &DistroProfile,
+    root: &SysRoot,
+) -> Result<NonSystemdServiceRecipe, ShieldRefusal> {
+    require_non_systemd_service_green_light(profile)?;
+
+    let probe = probe_sched_ext_support(root);
+    if !profile.kernel_has_sched_ext && !probe.available {
+        return Err(ShieldRefusal::AbiOrHardwareIncompatible {
+            permit_id: NonSystemdServiceScriptWrite::ID,
+            detail: probe.summary,
+        });
+    }
+
+    let initd_script = r#"#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          scx-loader scx norse-scx
+# Required-Start:    $local_fs $syslog dbus
+# Required-Stop:     $local_fs $syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Sched-EXT BPF scheduler loader daemon (non-systemd)
+# Description:       Verifies /sys/kernel/sched_ext, mounts debugfs, and runs scx_loader over system D-Bus.
+### END INIT INFO
+# Managed by debian-update
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# Dual-init guard: never run when booted under systemd PID 1 (e.g. MX Linux 25 systemd boot).
+if [ -d /run/systemd/system ]; then
+    exit 0
+fi
+
+SCX_SCHED="${SCX_SCHED:-scx_lavd}"
+LOADER_BIN="/usr/bin/scx_loader"
+PIDFILE="/run/scx-loader.pid"
+LOGFILE="/var/log/scx-loader.log"
+
+[ -r /etc/default/norse-scx ] && . /etc/default/norse-scx
+
+scx_check_support() {
+    if [ ! -d /sys/kernel/sched_ext ]; then
+        echo "Sched-EXT is not supported by the running kernel (/sys/kernel/sched_ext missing). Skipping."
+        return 1
+    fi
+    if [ -d /sys/kernel/debug ] && ! mountpoint -q /sys/kernel/debug 2>/dev/null; then
+        mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+    fi
+    return 0
+}
+
+scx_start() {
+    if ! scx_check_support; then
+        return 0
+    fi
+    touch "$LOGFILE" && chmod 0640 "$LOGFILE"
+    if [ -x "$LOADER_BIN" ]; then
+        if pgrep -x scx_loader >/dev/null 2>&1; then
+            echo "scx_loader is already running."
+            return 0
+        fi
+        start-stop-daemon --start --quiet --oknodo --background \
+            --make-pidfile --pidfile "$PIDFILE" \
+            --startas /bin/sh -- -c "exec \"$LOADER_BIN\" >>\"$LOGFILE\" 2>&1"
+    elif command -v "$SCX_SCHED" >/dev/null 2>&1; then
+        SCHED_BIN="$(command -v "$SCX_SCHED")"
+        start-stop-daemon --start --quiet --oknodo --background \
+            --make-pidfile --pidfile "$PIDFILE" \
+            --startas /bin/sh -- -c "exec \"$SCHED_BIN\" --autopilot >>\"$LOGFILE\" 2>&1"
+    else
+        echo "Neither /usr/bin/scx_loader nor $SCX_SCHED is installed."
+    fi
+}
+
+scx_stop() {
+    if [ -f "$PIDFILE" ]; then
+        start-stop-daemon --stop --quiet --oknodo --retry=TERM/10/KILL/5 --pidfile "$PIDFILE" || true
+        rm -f "$PIDFILE"
+    fi
+    pkill -TERM -x scx_loader 2>/dev/null || true
+    pkill -TERM -f "/usr/bin/scx_" 2>/dev/null || true
+}
+
+case "${1:-}" in
+    start)
+        scx_start
+        ;;
+    stop)
+        scx_stop
+        ;;
+    restart|force-reload)
+        scx_stop
+        sleep 1
+        scx_start
+        ;;
+    status)
+        if [ ! -d /sys/kernel/sched_ext ]; then
+            echo "Sched-EXT is not supported by the running kernel."
+            exit 3
+        fi
+        if pgrep -x scx_loader >/dev/null 2>&1; then
+            echo "scx_loader is running."
+            exit 0
+        fi
+        if pgrep -f "/usr/bin/scx_" >/dev/null 2>&1; then
+            echo "scx scheduler is running."
+            exit 0
+        fi
+        echo "scx_loader is NOT running."
+        exit 3
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|force-reload|status}" >&2
+        exit 1
+        ;;
+esac
+"#
+    .to_owned();
+
+    let default_env_content = format!(
+        "\
+{MANAGED_HEADER}
+# Optional overrides for scx-loader non-systemd daemon (/etc/init.d/norse-scx).
+SCX_SCHED=\"scx_lavd\"
+LOGFILE=\"/var/log/scx-loader.log\"
+"
+    );
+
+    Ok(NonSystemdServiceRecipe {
+        kind: NonSystemdServiceKind::ScxLoader,
+        service_name: "scx-loader",
+        canonical_initd_path: SCX_CANONICAL_INITD_PATH,
+        staged_initd_path: SCX_STAGED_INITD_PATH,
+        initd_script,
+        staged_default_path: Some(SCX_STAGED_DEFAULT_PATH),
+        default_env_content: Some(default_env_content),
+        upgrade_guard_script: None,
+        canonical_dbus_policy_path: Some(SCX_CANONICAL_DBUS_POLICY_PATH),
+        staged_dbus_policy_path: Some(SCX_STAGED_DBUS_POLICY_PATH),
+        dbus_policy_xml: Some(render_scx_dbus_policy_xml()),
+        loader_config_path: Some(SCX_LOADER_CONFIG_PATH),
+        loader_config_toml: Some(render_scx_loader_toml()),
+        update_rc_enable_cmd: "update-rc.d norse-scx defaults",
+        notes: vec![
+            probe.summary,
+            "Mounts debugfs on /sys/kernel/debug when missing and starts scx_loader after system dbus."
+                .to_owned(),
+            "Ships D-Bus system policy only in /usr/share/dbus-1/system.d/ (never duplicated in /etc/dbus-1/system.d/)."
+                .to_owned(),
+        ],
+    })
+}
+
+/// Atomically stages a [`NonSystemdServiceRecipe`] through a verified Stage 2
+/// [`PermittedFs<NonSystemdServiceScriptWrite>`].
+///
+/// RustGuard compile-time and runtime guarantees:
+/// * Impossible to obtain a `RustGuardPermit<NonSystemdServiceScriptWrite>` on `InitKind::Systemd`.
+/// * Every executable init script passes `validate_script_payload` (`#!/bin/sh`, `set -eu` within
+///   first 25 lines, zero CRLF/NUL) and `O_NOFOLLOW` atomic write (`0755`).
+/// * Every staged path is checked against `NonSystemdServiceScriptWrite::allows_target_path`.
+pub fn stage_non_systemd_service_recipe(
+    fs: &PermittedFs<'_, NonSystemdServiceScriptWrite>,
+    recipe: &NonSystemdServiceRecipe,
+) -> Result<Vec<PathBuf>, ShieldRefusal> {
+    let mut written = Vec::new();
+
+    let initd = Path::new(recipe.staged_initd_path);
+    fs.write_script_0755(initd, recipe.initd_script.as_bytes())?;
+    written.push(initd.to_path_buf());
+
+    if let (Some(default_path), Some(default_content)) = (
+        recipe.staged_default_path,
+        recipe.default_env_content.as_deref(),
+    ) {
+        let p = Path::new(default_path);
+        fs.write_atomic_0644(p, default_content.as_bytes())?;
+        written.push(p.to_path_buf());
+    }
+
+    if let (Some(dbus_path), Some(dbus_xml)) = (
+        recipe.staged_dbus_policy_path,
+        recipe.dbus_policy_xml.as_deref(),
+    ) {
+        let p = Path::new(dbus_path);
+        fs.write_atomic_0644(p, dbus_xml.as_bytes())?;
+        written.push(p.to_path_buf());
+    }
+
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -5849,5 +7696,266 @@ mod tests {
             serde_json::from_str(&ff_json).expect("fastfetch config must be valid JSON");
         assert!(parsed.is_object());
         assert!(!ff_jsonc.to_ascii_lowercase().contains("/home/"));
+    }
+
+    fn detect_curated_test_profile(
+        label: &str,
+        os_release: &str,
+        sources_path: &str,
+        sources_content: &str,
+        extra_files: &[(&str, &str)],
+    ) -> DistroProfile {
+        let dir = crate::testkit::TempDir::new(label).expect("tempdir");
+        let root = SysRoot::at(dir.path());
+        for (rel, body) in std::iter::once(&("/etc/os-release", os_release))
+            .chain(std::iter::once(&(sources_path, sources_content)))
+            .chain(extra_files.iter())
+        {
+            let p = root.path(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).expect("mkdir");
+            }
+            fs::write(p, body).expect("write fixture");
+        }
+        fs::create_dir_all(root.path("/run/systemd/system")).expect("mkdir systemd");
+        DistroProfile::detect(&root)
+    }
+
+    #[test]
+    fn trixie_backports_omits_gamescope_and_ubuntu_omits_desktop_base() {
+        assert!(!HYPRLAND_TRIXIE_BACKPORTS_PACKAGES.contains(&"gamescope"));
+        assert!(HYPRLAND_TRIXIE_BACKPORTS_PACKAGES.contains(&"hyprland"));
+
+        let debian = detect_curated_test_profile(
+            "cur-deb-trixie",
+            "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\n",
+            "/etc/apt/sources.list.d/debian.sources",
+            "Types: deb\nURIs: https://deb.debian.org/debian\nSuites: trixie\nComponents: main\n",
+            &[],
+        );
+        let deb_pkgs = hyprland_session_packages_for_distro(&debian);
+        assert!(deb_pkgs.contains(&"desktop-base"));
+
+        let ubuntu = detect_curated_test_profile(
+            "cur-ubu-stonking",
+            "ID=ubuntu\nVERSION_ID=\"26.10\"\nVERSION_CODENAME=stonking\n",
+            "/etc/apt/sources.list.d/ubuntu.sources",
+            "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: stonking\nComponents: main universe\n",
+            &[],
+        );
+        let ubu_pkgs = hyprland_session_packages_for_distro(&ubuntu);
+        assert!(!ubu_pkgs.contains(&"desktop-base"));
+        assert!(ubu_pkgs.contains(&"hyprland"));
+    }
+
+    #[test]
+    fn hyprland_recipes_cover_noble_opt_resolute_conf_and_stonking_lua() {
+        let empty = BTreeSet::new();
+
+        // Ubuntu 24.04 Noble -> IsolatedOptBundle + WarnGate + host universe plumbing
+        let noble = detect_curated_test_profile(
+            "cur-noble",
+            "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n",
+            "/etc/apt/sources.list.d/ubuntu.sources",
+            "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble\nComponents: main universe\n",
+            &[],
+        );
+        let noble_recipe = plan_hyprland_noctalia_recipe(&noble, &empty);
+        assert_eq!(noble_recipe.tier, HyprlandRecipeTier::IsolatedOptBundle);
+        assert!(matches!(
+            noble_recipe.verdict,
+            ShieldVerdict::WarnGate {
+                warn_code: "noble-isolated-opt-bundle",
+                ..
+            }
+        ));
+        assert_eq!(
+            noble_recipe.opt_bundle_prefix,
+            Some("/opt/norse-apps/hyprland-noctalia")
+        );
+        assert_eq!(noble_recipe.required_archive_component, Some("universe"));
+        assert!(noble_recipe.noctalia_apt_source.is_none());
+        assert_eq!(
+            noble_recipe.session_packages,
+            HYPRLAND_NOBLE_HOST_PLUMBING_PACKAGES
+        );
+        assert!(!noble_recipe.session_packages.contains(&"desktop-base"));
+
+        // Ubuntu 26.04 Resolute -> Conf syntax (0.53.3+ds-4)
+        let resolute = detect_curated_test_profile(
+            "cur-resolute",
+            "ID=ubuntu\nVERSION_ID=\"26.04\"\nVERSION_CODENAME=resolute\n",
+            "/etc/apt/sources.list.d/ubuntu.sources",
+            "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: resolute\nComponents: main universe\n",
+            &[],
+        );
+        let res_recipe = plan_hyprland_noctalia_recipe(&resolute, &empty);
+        assert_eq!(res_recipe.tier, HyprlandRecipeTier::BackportsOrRepoRecipe);
+        assert_eq!(res_recipe.min_hyprland_version, "0.53.0");
+        assert_eq!(res_recipe.config_style, HyprConfigStyle::Conf);
+        assert!(!res_recipe.session_packages.contains(&"desktop-base"));
+
+        // Ubuntu 26.10 Stonking -> Lua syntax (0.56.2+ds-1) + noctalia-stonking.sources
+        let stonking = detect_curated_test_profile(
+            "cur-stonking",
+            "ID=ubuntu\nVERSION_ID=\"26.10\"\nVERSION_CODENAME=stonking\n",
+            "/etc/apt/sources.list.d/ubuntu.sources",
+            "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: stonking\nComponents: main universe\n",
+            &[],
+        );
+        let stonk_recipe = plan_hyprland_noctalia_recipe(&stonking, &empty);
+        assert_eq!(stonk_recipe.tier, HyprlandRecipeTier::BackportsOrRepoRecipe);
+        assert_eq!(stonk_recipe.min_hyprland_version, "0.56.0");
+        assert_eq!(stonk_recipe.config_style, HyprConfigStyle::Lua);
+        assert!(!stonk_recipe.session_packages.contains(&"desktop-base"));
+        let stonk_src = stonk_recipe
+            .noctalia_apt_source
+            .expect("stonking noctalia source");
+        assert_eq!(stonk_src.suite, "stonking");
+        assert_eq!(
+            stonk_src.dropin_path,
+            "/etc/apt/sources.list.d/noctalia-stonking.sources"
+        );
+        assert_eq!(stonk_src.mmdebstrap_fallback_suite, "stonking");
+        assert_eq!(mmdebstrap_suite_for_distro(&stonking), Some("stonking"));
+        let stonk_chroot = render_noctalia_chroot_build_plan_for_distro(
+            &stonking,
+            "5.6.0",
+            "amd64",
+            &"c".repeat(64),
+            None,
+        )
+        .expect("stonking chroot plan");
+        assert_eq!(stonk_chroot.suite, "stonking");
+        assert!(stonk_chroot
+            .steps
+            .iter()
+            .any(|s| s.contains("--components=main,universe stonking <workdir>/chroot")));
+    }
+
+    #[test]
+    fn fastfetch_and_catalog_adapt_per_distro() {
+        let deb_ff = render_fastfetch_config_for_distro(DistroKind::Debian);
+        assert!(deb_ff.contains(FASTFETCH_DEBIAN_LOGO_PATH));
+
+        for kind in [
+            DistroKind::Ubuntu,
+            DistroKind::Kubuntu,
+            DistroKind::LinuxMint,
+            DistroKind::PopOs,
+        ] {
+            let ff = render_fastfetch_config_for_distro(kind);
+            assert!(!ff.contains(FASTFETCH_DEBIAN_LOGO_PATH));
+            assert!(ff.contains("\"type\": \"auto\""));
+            let json_body: String = ff
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let parsed: serde_json::Value =
+                serde_json::from_str(&json_body).expect("ubuntu fastfetch valid json");
+            assert!(parsed.is_object());
+        }
+
+        let pop_noble = detect_curated_test_profile(
+            "cur-pop-noble",
+            "ID=pop\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"24.04\"\nUBUNTU_CODENAME=noble\n",
+            "/etc/apt/sources.list.d/system.sources",
+            "Types: deb\nURIs: http://apt.pop-os.org/ubuntu\nSuites: noble\nComponents: main universe multiverse\n",
+            &[
+                ("/etc/kernelstub/configuration", "{\"user\":{}}\n"),
+                (
+                    "/var/lib/dpkg/status",
+                    "Package: system76-scheduler\nStatus: install ok installed\nVersion: 1.0\n\n",
+                ),
+            ],
+        );
+        let pop_catalog = catalog_for_distro(&pop_noble);
+        let steam = pop_catalog
+            .iter()
+            .find(|e| e.id == "steam")
+            .expect("steam entry");
+        assert_eq!(steam.package_or_ref, "steam-installer | steam-launcher");
+        assert!(steam.source_hint.contains("multiverse"));
+
+        for blocked_id in ["ananicy-cpp", "scx", "hyprland", "noctalia"] {
+            let entry = pop_catalog
+                .iter()
+                .find(|e| e.id == blocked_id)
+                .expect("catalog entry");
+            assert!(!entry.permitted, "{blocked_id} must be blocked on Pop!_OS");
+        }
+    }
+
+    #[test]
+    fn kubuntu_fastfetch_and_noctalia_logo_and_kde_terminal_pin() {
+        let kubuntu_ff = render_fastfetch_config_for_distro(DistroKind::Kubuntu);
+        assert!(kubuntu_ff.contains("\"source\": \"kubuntu\""));
+        assert!(kubuntu_ff.contains("\"type\": \"auto\""));
+        assert!(!kubuntu_ff.contains(FASTFETCH_DEBIAN_LOGO_PATH));
+
+        let ubuntu_ff = render_fastfetch_config_for_distro(DistroKind::Ubuntu);
+        assert!(ubuntu_ff.contains("\"type\": \"auto\""));
+        assert!(!ubuntu_ff.contains("\"source\":"));
+
+        let lmde_ff = render_fastfetch_config_for_distro(DistroKind::Lmde);
+        assert!(lmde_ff.contains("\"source\": \"linuxmint\""));
+
+        let dir = crate::testkit::TempDir::new("cur-noctalia-logos").expect("tempdir");
+        let root = SysRoot::at(dir.path());
+        assert_eq!(
+            noctalia_logo_path_for_distro(DistroKind::Debian, &root),
+            NOCTALIA_DEBIAN_LOGO_PATH
+        );
+        assert_eq!(
+            noctalia_logo_path_for_distro(DistroKind::UnknownDebianLike, &root),
+            NOCTALIA_DEBIAN_LOGO_PATH
+        );
+
+        let kubuntu_fallback = noctalia_logo_path_for_distro(DistroKind::Kubuntu, &root);
+        assert_ne!(kubuntu_fallback, NOCTALIA_DEBIAN_LOGO_PATH);
+        assert_eq!(
+            kubuntu_fallback,
+            "/usr/share/icons/hicolor/scalable/apps/debian-update-kubuntu.svg"
+        );
+
+        let start_here = root.path("/usr/share/icons/hicolor/scalable/places/start-here-kubuntu.svg");
+        fs::create_dir_all(start_here.parent().expect("parent")).expect("mkdir");
+        fs::write(&start_here, "<svg/>").expect("write kubuntu svg");
+        assert_eq!(
+            noctalia_logo_path_for_distro(DistroKind::Kubuntu, &root),
+            "/usr/share/icons/hicolor/scalable/places/start-here-kubuntu.svg"
+        );
+
+        assert_eq!(
+            noctalia_logo_path_for_distro(DistroKind::PopOs, &root),
+            "/usr/share/icons/hicolor/scalable/apps/debian-update-pop-os.svg"
+        );
+
+        let discovered = vec![
+            "kitty".to_owned(),
+            "org.kde.konsole".to_owned(),
+            "org.kde.dolphin".to_owned(),
+            "debian-update-gui".to_owned(),
+        ];
+        let default_noctalia = render_noctalia_config(&NoctaliaConfigOptions {
+            discovered_desktop_ids: discovered.clone(),
+            ..NoctaliaConfigOptions::default()
+        });
+        assert!(default_noctalia.contains("pinned = [ \"kitty\", \"org.kde.dolphin\", \"debian-update-gui\" ]"));
+
+        let kde_noctalia = render_noctalia_config(&NoctaliaConfigOptions {
+            prefer_kde_terminal: true,
+            discovered_desktop_ids: discovered,
+            ..NoctaliaConfigOptions::default()
+        });
+        assert!(kde_noctalia.contains("pinned = [ \"org.kde.konsole\", \"org.kde.dolphin\", \"debian-update-gui\" ]"));
+        assert_eq!(
+            select_pinned_desktop_ids(
+                &["kitty".to_owned(), "org.kde.konsole".to_owned()],
+                true
+            ),
+            vec!["org.kde.konsole"]
+        );
     }
 }

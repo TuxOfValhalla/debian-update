@@ -157,7 +157,9 @@ mkdir -p \
     "${STAGE_DIR}/usr/share/applications" \
     "${STAGE_DIR}/etc/xdg/autostart" \
     "${STAGE_DIR}/usr/share/icons/hicolor/128x128/apps" \
+    "${STAGE_DIR}/usr/share/icons/hicolor/scalable/apps" \
     "${STAGE_DIR}/usr/share/debian-update/locales" \
+    "${STAGE_DIR}/usr/share/debian-update/scripts" \
     "${STAGE_DIR}/usr/share/man/man1" \
     "${STAGE_DIR}/usr/share/doc/${PKG_NAME}" \
     "${OUT_DIR}"
@@ -209,15 +211,32 @@ if [ -f "${PKG_DIR}/desktop/norse-eac-resume.desktop" ]; then
         "${STAGE_DIR}/etc/xdg/autostart/norse-eac-resume.desktop"
 fi
 
-# 5. Icons
+# 5. Icons (keep untouched Debian PNGs in 128x128 + install color distro SVGs in scalable)
 for icon in "${REPO_ROOT}"/assets/debian-update-*.png; do
     install -m 0644 "${icon}" "${STAGE_DIR}/usr/share/icons/hicolor/128x128/apps/"
 done
+for svg in "${REPO_ROOT}"/crates/debian-update-gui/assets/brand/distros/*.svg; do
+    base="$(basename "${svg}")"
+    install -m 0644 "${svg}" "${STAGE_DIR}/usr/share/icons/hicolor/scalable/apps/debian-update-${base}"
+done
+
+# 5b. Bundled Norse-Cursor-Type-1 cursor theme (Hyprcursor + XCursor)
+CURSOR_SRC="${REPO_ROOT}/assets/cursors/Norse-Cursor-Type-1"
+CURSOR_DST="${STAGE_DIR}/usr/share/icons/Norse-Cursor-Type-1"
+cp -a "${CURSOR_SRC}" "${CURSOR_DST}"
+find "${CURSOR_DST}" -type d -exec chmod 0755 {} +
+find "${CURSOR_DST}" -type f -exec chmod 0644 {} +
 
 # 6. Locales
 for loc in "${REPO_ROOT}"/locales/*.json; do
     install -m 0644 "${loc}" "${STAGE_DIR}/usr/share/debian-update/locales/"
 done
+
+# 6b. Bundled Noctalia v5 + Noble builder scripts (0755 root-owned)
+install -m 0755 "${PKG_DIR}/scripts/build-noctalia-deb.sh" \
+    "${STAGE_DIR}/usr/share/debian-update/scripts/build-noctalia-deb.sh"
+install -m 0755 "${PKG_DIR}/scripts/build-noble-hyprland-noctalia-opt.sh" \
+    "${STAGE_DIR}/usr/share/debian-update/scripts/build-noble-hyprland-noctalia-opt.sh"
 
 # 7. Bundled CachyOS keyring (if present)
 if [ -f "${REPO_ROOT}/crates/debian-update-core/assets/cachyos-keyring.gpg" ]; then
@@ -299,7 +318,7 @@ chmod 0644 "${STAGE_DIR}/DEBIAN/md5sums"
 DEB_FILE="${PKG_NAME}_${VERSION}_${ARCH}.deb"
 OUT_DEB="${OUT_DIR}/${DEB_FILE}"
 echo "==> Building ${OUT_DEB}..."
-dpkg-deb --root-owner-group --build "${STAGE_DIR}" "${OUT_DEB}"
+dpkg-deb --root-owner-group -Zxz --build "${STAGE_DIR}" "${OUT_DEB}"
 
 (
     cd "${OUT_DIR}"

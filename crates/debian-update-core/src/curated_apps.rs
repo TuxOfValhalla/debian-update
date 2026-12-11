@@ -21,7 +21,12 @@
 //! [`DmemCgroupProbe`] / [`probe_dmem_cgroup_support`] helpers remain available for
 //! diagnostics and future re-evaluation.
 
+use crate::distro::{DebianBase, DistroKind, DistroProfile, GlibcVersion};
 use crate::dpkg::Package;
+use crate::private_bundle::{
+    BundleFile, ExtraEnvPaths, PrivateBundleError, PrivateBundleSpec,
+};
+use crate::shield::ShieldVerdict;
 use crate::sysroot::SysRoot;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -82,6 +87,8 @@ pub enum DesktopKind {
     Hyprland,
     /// GNOME desktop environment.
     Gnome,
+    /// System76 COSMIC desktop environment (`cosmic-comp` / `cosmic-greeter` / Pop!_OS).
+    Cosmic,
     /// Any other desktop environment or compositor (XFCE, Sway, Cinnamon, MATE, etc.).
     Other,
 }
@@ -93,6 +100,7 @@ impl DesktopKind {
             DesktopKind::KdePlasma => "KDE Plasma",
             DesktopKind::Hyprland => "Hyprland",
             DesktopKind::Gnome => "GNOME",
+            DesktopKind::Cosmic => "COSMIC",
             DesktopKind::Other => "Other Desktop",
         }
     }
@@ -448,6 +456,57 @@ pub const CURATED_GAMING_APPS: &[CuratedAppSpec] = &[
         source_url_hint: "https://github.com/Heroic-Games-Launcher/HeroicGamesLauncher/releases",
         summary: "Native launcher for Epic Games, GOG, and Amazon Prime Gaming titles using Wine and Proton.",
     },
+    CuratedAppSpec {
+        id: "protonplus",
+        display_name: "ProtonPlus",
+        cachyos_pkg_ref: "protonplus",
+        debian_version_note: "Delivered via Flathub --system Flatpak (com.vysp3r.ProtonPlus) or verified AppImage.",
+        category_label: "Compatibility Manager",
+        isolation: IsolationStrategy::SystemFlatpak,
+        private_opt_prefix: None,
+        wrapper_bin: None,
+        desktop_gate: DesktopVisibilityGate::Always,
+        driver_req: DriverRequirement::Any,
+        systemd_unit: None,
+        multilib_companion: None,
+        zero_frankendebian_note: "Sandboxed system Flatpak or user AppImage outside APT; never touches host system libraries.",
+        source_url_hint: "https://github.com/Vysp3r/ProtonPlus/releases",
+        summary: "Manager for installing and updating Proton, Wine, and compatibility tools.",
+    },
+    CuratedAppSpec {
+        id: "ananicy-cpp",
+        display_name: "Ananicy-Cpp + CachyOS rules",
+        cachyos_pkg_ref: "ananicy-cpp",
+        debian_version_note: "Built locally in a clean host-matched mmdebstrap chroot with dpkg-shlibdeps; blocked on Pop!_OS when system76-scheduler is active.",
+        category_label: "Performance",
+        isolation: IsolationStrategy::ChrootDeb,
+        private_opt_prefix: None,
+        wrapper_bin: None,
+        desktop_gate: DesktopVisibilityGate::Always,
+        driver_req: DriverRequirement::Any,
+        systemd_unit: Some("ananicy-cpp.service"),
+        multilib_companion: None,
+        zero_frankendebian_note: "Packaged with real host shared-library Depends in an isolated mmdebstrap chroot; never installs competing policies alongside Pop!_OS system76-scheduler.",
+        source_url_hint: "https://gitlab.com/ananicy-cpp/ananicy-cpp",
+        summary: "Daemon that automatically tunes process nice and I/O priority with curated CachyOS rules.",
+    },
+    CuratedAppSpec {
+        id: "scx",
+        display_name: "SCX Schedulers",
+        cachyos_pkg_ref: "scx-scheds",
+        debian_version_note: "Built locally in a clean host-matched mmdebstrap chroot (requires CONFIG_SCHED_CLASS_EXT); blocked on Pop!_OS when system76-scheduler is active.",
+        category_label: "Performance",
+        isolation: IsolationStrategy::ChrootDeb,
+        private_opt_prefix: None,
+        wrapper_bin: None,
+        desktop_gate: DesktopVisibilityGate::Always,
+        driver_req: DriverRequirement::Any,
+        systemd_unit: Some("scx_loader.service"),
+        multilib_companion: None,
+        zero_frankendebian_note: "Compiled against host ABI inside mmdebstrap with dpkg-shlibdeps; blocked on Pop!_OS to avoid conflicts with system76-scheduler.",
+        source_url_hint: "https://github.com/sched-ext/scx",
+        summary: "BPF sched_ext userspace CPU schedulers for desktop and gaming latency.",
+    },
 ];
 
 /// Returns all static curated gaming/GPU/VRAM-booster specifications.
@@ -490,6 +549,14 @@ const GNOME_PKGS: &[&str] = &[
     "task-gnome-desktop",
 ];
 
+const COSMIC_PKGS: &[&str] = &[
+    "cosmic-session",
+    "cosmic-comp",
+    "cosmic-greeter",
+    "cosmic-panel",
+    "xdg-desktop-portal-cosmic",
+];
+
 fn classify_desktop_token(raw: &str) -> Option<DesktopKind> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -515,6 +582,11 @@ fn classify_desktop_token(raw: &str) -> Option<DesktopKind> {
         Some(DesktopKind::KdePlasma)
     } else if stripped == "hyprland" || stripped.starts_with("hyprland-") {
         Some(DesktopKind::Hyprland)
+    } else if stripped == "cosmic"
+        || stripped.starts_with("cosmic-")
+        || stripped.ends_with("-cosmic")
+    {
+        Some(DesktopKind::Cosmic)
     } else if stripped == "gnome" || stripped.starts_with("gnome-") || stripped.ends_with("-gnome")
     {
         Some(DesktopKind::Gnome)
@@ -555,6 +627,8 @@ pub fn detect_desktop_environments(
             detected.insert(DesktopKind::KdePlasma);
         } else if HYPRLAND_PKGS.contains(&name) {
             detected.insert(DesktopKind::Hyprland);
+        } else if COSMIC_PKGS.contains(&name) {
+            detected.insert(DesktopKind::Cosmic);
         } else if GNOME_PKGS.contains(&name) {
             detected.insert(DesktopKind::Gnome);
         }
@@ -596,6 +670,545 @@ pub fn curated_apps_for_environment(
             eligible,
             status_note,
         });
+    }
+
+    views
+}
+
+/// High-level delivery method for MangoHud without third-party PPAs or FrankenDistro drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeliveryMethod {
+    /// Official Debian Sid `main` multiarch (`mangohud` + `mangohud:i386`), with optional
+    /// CachyOS multiarch repack strictly on clean pure Debian Sid.
+    DebianSidNativeOrCachyosRepack,
+    /// Native archive multiarch (`main`/`universe` `mangohud` + `mangohud:i386`) OR PPA-free
+    /// upstream `flightlessmango/MangoHud` GitHub Release packaged into `norse-app-mangohud`
+    /// under `/opt/norse-apps/mangohud` via [`crate::private_bundle`] after checking host ELF
+    /// `GLIBC_*` ABI compatibility.
+    NativeOrPrivateOptGitHub,
+    /// Strictly native archive multiarch (`main`/`universe` `mangohud` + `mangohud:i386`).
+    NativeArchiveOnly,
+}
+
+/// PPA-free upstream GitHub Release `/opt/norse-apps/mangohud/` bundle specification
+/// used on Debian 13 (`trixie`), Ubuntu 24.04/26.04/26.10, Linux Mint, and Pop!_OS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MangohudOptBundleSpec {
+    /// GitHub `owner/repo` slug (`"flightlessmango/MangoHud"`).
+    pub github_repo: &'static str,
+    /// GitHub REST API `/releases/latest` endpoint.
+    pub releases_api_url: &'static str,
+    /// Private bundle Debian package name (`"norse-app-mangohud"`).
+    pub bundle_pkg_name: &'static str,
+    /// Private installation root (`"/opt/norse-apps/mangohud"`).
+    pub opt_prefix: &'static str,
+    /// Scoped POSIX wrapper path (`"/usr/bin/mangohud"`).
+    pub wrapper_bin: &'static str,
+    /// Fallback native APT packages (`["mangohud", "mangohud:i386"]`).
+    pub native_fallback_packages: &'static [&'static str],
+    /// Whether host ELF `GLIBC_*` (`SHT_GNU_VERDEF`) verification is mandatory before staging.
+    pub check_host_glibc_elf: bool,
+}
+
+/// Canonical upstream GitHub Release `/opt/norse-apps/mangohud` specification for MangoHud.
+pub const MANGOHUD_OPT_BUNDLE_SPEC: MangohudOptBundleSpec = MangohudOptBundleSpec {
+    github_repo: "flightlessmango/MangoHud",
+    releases_api_url: "https://api.github.com/repos/flightlessmango/MangoHud/releases/latest",
+    bundle_pkg_name: "norse-app-mangohud",
+    opt_prefix: "/opt/norse-apps/mangohud",
+    wrapper_bin: "/usr/bin/mangohud",
+    native_fallback_packages: &["mangohud", "mangohud:i386"],
+    check_host_glibc_elf: true,
+};
+
+/// Distro-aware delivery policy for `mangohud` enforcing native multiarch (`mangohud` +
+/// `mangohud:i386`) and PPA-free `/opt/norse-apps/mangohud` GitHub Release isolation, while
+/// forbidding Arch/CachyOS binary repackaging outside pure Debian Sid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MangohudDistroPolicy {
+    /// Enforced base strategy (`IsolationStrategy::DebianNative` fallback / tracking).
+    pub strategy: IsolationStrategy,
+    /// Distro-aware delivery method (native-or-`/opt` GitHub Release vs Sid vs native-only).
+    pub delivery_method: DeliveryMethod,
+    /// PPA-free `flightlessmango/MangoHud` `/opt/norse-apps/mangohud` spec when permitted.
+    pub opt_github_bundle: Option<MangohudOptBundleSpec>,
+    /// Multiarch APT packages installed (`["mangohud", "mangohud:i386"]`).
+    pub packages: &'static [&'static str],
+    /// Archive component providing native `mangohud` (`"main"` on Debian-family, `"universe"` on Ubuntu-family).
+    pub archive_component: &'static str,
+    /// True ONLY on pure Debian Sid where optional CachyOS repackaging is ABI-compatible.
+    /// Strictly `false` on Debian 13 Trixie, MX 25, LMDE 7, Mint 27, Ubuntu, and Pop!_OS.
+    pub allow_arch_repack: bool,
+    /// RustGuard verdict for installing MangoHud on this host profile.
+    pub verdict: ShieldVerdict,
+    /// Plain-English rationale for the resolved delivery policy.
+    pub note: String,
+}
+
+/// Native multiarch package pair for MangoHud (64-bit + 32-bit Vulkan/OpenGL games).
+pub const MANGOHUD_NATIVE_PACKAGES: &[&str] = &["mangohud", "mangohud:i386"];
+
+/// Returns `true` ONLY when optional Arch/CachyOS binary repackaging of MangoHud is ABI-safe
+/// (strictly limited to clean pure Debian Sid). Returns `false` on Debian 13 (Trixie),
+/// Debian Testing, MX 25, LMDE 6/7, Devuan, Linux Mint 27, Ubuntu, Pop!_OS, and mixed suites.
+#[must_use]
+pub const fn mangohud_arch_repack_permitted(profile: &DistroProfile) -> bool {
+    matches!(profile.kind, DistroKind::Debian)
+        && matches!(profile.base, DebianBase::Sid)
+        && !profile.track.is_franken_mixed()
+}
+
+/// Checks whether a `flightlessmango/MangoHud` GitHub release binary requiring `required_glibc`
+/// is ABI-compatible with the host's detected `libc.so.6` `SHT_GNU_VERDEF` ceiling.
+///
+/// When `required_glibc` is `Some(req)` and the host reports `max_glibc_amd64 < Some(req)`,
+/// callers must fall back to `DebianNative` (`main`/`universe`).
+#[must_use]
+pub fn mangohud_opt_bundle_compatible_with_host(
+    profile: &DistroProfile,
+    required_glibc: Option<GlibcVersion>,
+) -> bool {
+    if profile.track.is_franken_mixed()
+        || matches!(profile.kind, DistroKind::UnknownDebianLike)
+        || profile.base.is_bookworm()
+        || profile.base == DebianBase::UbuntuJammy2204
+    {
+        return false;
+    }
+    match (profile.abi.max_glibc_amd64, required_glibc) {
+        (Some(host), Some(req)) => host >= req,
+        (None, Some(_)) => false,
+        _ => true,
+    }
+}
+
+/// Builds a validated [`PrivateBundleSpec`] for `norse-app-mangohud` under
+/// `/opt/norse-apps/mangohud` after checking host ELF `GLIBC_*` ABI compatibility.
+pub fn mangohud_private_bundle_spec(
+    profile: &DistroProfile,
+    version: &str,
+    arch: &str,
+    required_glibc: Option<GlibcVersion>,
+    binaries: Vec<BundleFile>,
+    private_libs: Vec<BundleFile>,
+) -> Result<PrivateBundleSpec, PrivateBundleError> {
+    if !mangohud_opt_bundle_compatible_with_host(profile, required_glibc) {
+        return Err(PrivateBundleError::InvalidSpec(format!(
+            "host {} ({}) glibc ABI is incompatible with MangoHud GitHub release bundle; use DebianNative fallback",
+            profile.kind.display_name(),
+            profile.base.slug()
+        )));
+    }
+    Ok(PrivateBundleSpec {
+        app_id: "mangohud".to_owned(),
+        pkg_name: MANGOHUD_OPT_BUNDLE_SPEC.bundle_pkg_name.to_owned(),
+        version: version.to_owned(),
+        arch: arch.to_owned(),
+        exec_rel_path: "bin/mangohud".to_owned(),
+        binaries,
+        private_libs,
+        extra_env_paths: ExtraEnvPaths::default(),
+        systemd_unit_content: None,
+        conflicts: Some("mangohud, mangohud:i386".to_owned()),
+        replaces: Some("mangohud, mangohud:i386".to_owned()),
+        provides: Some("mangohud".to_owned()),
+    })
+}
+
+/// Resolves the RustGuard-enforced MangoHud packaging policy for `profile`.
+///
+/// * **Pure Debian Sid:** [`DeliveryMethod::DebianSidNativeOrCachyosRepack`] (`main` +
+///   `mangohud:i386` preferred; optional CachyOS repack allowed).
+/// * **Debian 13 (Trixie), Testing (Forky), MX 25, LMDE 7, Devuan 6, Ubuntu 24.04/26.04/26.10,
+///   Linux Mint, Pop!_OS 24.04+:** [`DeliveryMethod::NativeOrPrivateOptGitHub`] (native
+///   `main`/`universe` + `mangohud:i386`, or PPA-free `flightlessmango/MangoHud` GitHub release
+///   packaged into `norse-app-mangohud` under `/opt/norse-apps/mangohud` after checking host ELF
+///   `GLIBC_*`, never Arch/CachyOS binary repacks).
+/// * **Bookworm / LMDE 6 / Devuan 5 / Ubuntu 22.04 Jammy:** [`DeliveryMethod::NativeArchiveOnly`].
+#[must_use]
+pub fn resolve_mangohud_policy(profile: &DistroProfile) -> MangohudDistroPolicy {
+    if profile.track.is_franken_mixed() {
+        return MangohudDistroPolicy {
+            strategy: IsolationStrategy::DebianNative,
+            delivery_method: DeliveryMethod::NativeArchiveOnly,
+            opt_github_bundle: None,
+            packages: MANGOHUD_NATIVE_PACKAGES,
+            archive_component: if profile.kind.is_ubuntu_family() {
+                "universe"
+            } else {
+                "main"
+            },
+            allow_arch_repack: false,
+            verdict: ShieldVerdict::HardBlock {
+                block_code: "franken-mixed-sources",
+                reason: "Refusing MangoHud package installation while APT sources mix incompatible suites."
+                    .to_owned(),
+                recommended_alternative: Some(
+                    "Resolve mixed APT suites in Software Sources before installing MangoHud.",
+                ),
+            },
+            note: "Blocked on FrankenMixed APT configuration.".to_owned(),
+        };
+    }
+
+    if matches!(profile.kind, DistroKind::UnknownDebianLike) {
+        return MangohudDistroPolicy {
+            strategy: IsolationStrategy::DebianNative,
+            delivery_method: DeliveryMethod::NativeArchiveOnly,
+            opt_github_bundle: None,
+            packages: MANGOHUD_NATIVE_PACKAGES,
+            archive_component: "main",
+            allow_arch_repack: false,
+            verdict: ShieldVerdict::HardBlock {
+                block_code: "unknown-distro",
+                reason: "Unrecognized OS identity; refusing MangoHud installation.".to_owned(),
+                recommended_alternative: None,
+            },
+            note: "Blocked on unrecognized distribution.".to_owned(),
+        };
+    }
+
+    let archive_component = if profile.kind.is_ubuntu_family() || profile.base.is_ubuntu_base() {
+        "universe"
+    } else {
+        "main"
+    };
+
+    let allow_arch_repack = mangohud_arch_repack_permitted(profile);
+    if allow_arch_repack {
+        return MangohudDistroPolicy {
+            strategy: IsolationStrategy::DebianNative,
+            delivery_method: DeliveryMethod::DebianSidNativeOrCachyosRepack,
+            opt_github_bundle: None,
+            packages: MANGOHUD_NATIVE_PACKAGES,
+            archive_component,
+            allow_arch_repack: true,
+            verdict: ShieldVerdict::Allow,
+            note: "Debian Sid: native main mangohud + mangohud:i386 is preferred (CachyOS repack optional)."
+                .to_owned(),
+        };
+    }
+
+    let opt_compatible = !profile.base.is_bookworm() && profile.base != DebianBase::UbuntuJammy2204;
+    if opt_compatible {
+        let note = format!(
+            "{} ({}): DebianNative ({archive_component} + mangohud:i386) or PPA-free flightlessmango/MangoHud GitHub release packaged into norse-app-mangohud under /opt/norse-apps/mangohud (checked against host ELF GLIBC_*); Arch/CachyOS binary repack is forbidden.",
+            profile.kind.display_name(),
+            profile.base.slug()
+        );
+        return MangohudDistroPolicy {
+            strategy: IsolationStrategy::DebianNative,
+            delivery_method: DeliveryMethod::NativeOrPrivateOptGitHub,
+            opt_github_bundle: Some(MANGOHUD_OPT_BUNDLE_SPEC),
+            packages: MANGOHUD_NATIVE_PACKAGES,
+            archive_component,
+            allow_arch_repack: false,
+            verdict: ShieldVerdict::AllowWithNote {
+                recipe_hint: Some("mangohud-native-or-opt-github"),
+                note: note.clone(),
+            },
+            note,
+        };
+    }
+
+    let note = format!(
+        "{} ({}): forced to DebianNative ({archive_component} + mangohud:i386); Arch/CachyOS binary repack is forbidden to avoid glibc/libstdc++ skew.",
+        profile.kind.display_name(),
+        profile.base.slug()
+    );
+    MangohudDistroPolicy {
+        strategy: IsolationStrategy::DebianNative,
+        delivery_method: DeliveryMethod::NativeArchiveOnly,
+        opt_github_bundle: None,
+        packages: MANGOHUD_NATIVE_PACKAGES,
+        archive_component,
+        allow_arch_repack: false,
+        verdict: ShieldVerdict::AllowWithNote {
+            recipe_hint: Some("mangohud-debian-native-multilib"),
+            note: note.clone(),
+        },
+        note,
+    }
+}
+
+/// Asset packaging format for a GitHub-released curated application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CuratedGitHubAssetKind {
+    /// Official upstream `.deb` verified via SHA-256 and Footprint Guard.
+    VendorDeb,
+    /// Official upstream release tarball repackaged into `/opt/norse-apps/<id>` (`norse-app-<id>`).
+    PrivateOptTarball,
+}
+
+/// Structured GitHub Releases auto-update specification for curated applications,
+/// allowing `actions.rs` to probe `/releases/latest` over pinned HTTPS and update
+/// installed packages alongside APT and Flatpak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CuratedGitHubUpdateSpec {
+    /// Stable curated application identifier.
+    pub id: &'static str,
+    /// Human-readable display name.
+    pub display_name: &'static str,
+    /// Primary Debian package name tracked in `/var/lib/dpkg/status`.
+    pub installed_pkg_name: &'static str,
+    /// Optional native APT fallback package name when installed from distro repositories.
+    pub native_apt_pkg_name: Option<&'static str>,
+    /// Upstream GitHub `owner/repo`.
+    pub github_repo: &'static str,
+    /// Pinned GitHub REST API `/releases/latest` URL.
+    pub releases_api_url: &'static str,
+    /// Asset delivery mechanism (`VendorDeb` or `PrivateOptTarball`).
+    pub asset_kind: CuratedGitHubAssetKind,
+    /// Substring patterns identifying the amd64 Linux release asset.
+    pub asset_match_patterns: &'static [&'static str],
+    /// Optional checksum asset hint in the same GitHub release.
+    pub checksum_asset_hint: Option<&'static str>,
+    /// Allowed HTTPS download hosts.
+    pub allowed_hosts: &'static [&'static str],
+    /// Maximum permitted download size in bytes.
+    pub max_download_bytes: u64,
+    /// Private installation root when `asset_kind == PrivateOptTarball`.
+    pub private_opt_prefix: Option<&'static str>,
+    /// Whether host ELF `GLIBC_*` compatibility must be verified before staging.
+    pub check_host_glibc_elf: bool,
+    /// Optional systemd unit restarted after an approved upgrade.
+    pub systemd_unit: Option<&'static str>,
+}
+
+const GITHUB_RELEASE_ALLOWED_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// GitHub Releases auto-update metadata for curated gaming/GPU applications.
+pub const CURATED_GITHUB_UPDATE_SPECS: &[CuratedGitHubUpdateSpec] = &[
+    CuratedGitHubUpdateSpec {
+        id: "mangohud",
+        display_name: "MangoHud",
+        installed_pkg_name: "norse-app-mangohud",
+        native_apt_pkg_name: Some("mangohud"),
+        github_repo: "flightlessmango/MangoHud",
+        releases_api_url: "https://api.github.com/repos/flightlessmango/MangoHud/releases/latest",
+        asset_kind: CuratedGitHubAssetKind::PrivateOptTarball,
+        asset_match_patterns: &["MangoHud-", ".tar.gz"],
+        checksum_asset_hint: Some(".sha256"),
+        allowed_hosts: GITHUB_RELEASE_ALLOWED_HOSTS,
+        max_download_bytes: 64 * 1024 * 1024,
+        private_opt_prefix: Some("/opt/norse-apps/mangohud"),
+        check_host_glibc_elf: true,
+        systemd_unit: None,
+    },
+    CuratedGitHubUpdateSpec {
+        id: "lact",
+        display_name: "LACT",
+        installed_pkg_name: "lact",
+        native_apt_pkg_name: None,
+        github_repo: "ilya-zlobintsev/LACT",
+        releases_api_url: "https://api.github.com/repos/ilya-zlobintsev/LACT/releases/latest",
+        asset_kind: CuratedGitHubAssetKind::VendorDeb,
+        asset_match_patterns: &["lact-", "amd64.deb"],
+        checksum_asset_hint: Some("sha256"),
+        allowed_hosts: GITHUB_RELEASE_ALLOWED_HOSTS,
+        max_download_bytes: 128 * 1024 * 1024,
+        private_opt_prefix: None,
+        check_host_glibc_elf: true,
+        systemd_unit: Some("lactd.service"),
+    },
+    CuratedGitHubUpdateSpec {
+        id: "heroic",
+        display_name: "Heroic Games Launcher",
+        installed_pkg_name: "heroic",
+        native_apt_pkg_name: None,
+        github_repo: "Heroic-Games-Launcher/HeroicGamesLauncher",
+        releases_api_url:
+            "https://api.github.com/repos/Heroic-Games-Launcher/HeroicGamesLauncher/releases/latest",
+        asset_kind: CuratedGitHubAssetKind::VendorDeb,
+        asset_match_patterns: &["Heroic-", "linux-amd64.deb"],
+        checksum_asset_hint: Some("sha256"),
+        allowed_hosts: GITHUB_RELEASE_ALLOWED_HOSTS,
+        max_download_bytes: 256 * 1024 * 1024,
+        private_opt_prefix: None,
+        check_host_glibc_elf: false,
+        systemd_unit: None,
+    },
+    CuratedGitHubUpdateSpec {
+        id: "faugus-launcher",
+        display_name: "Faugus Launcher",
+        installed_pkg_name: "norse-app-faugus-launcher",
+        native_apt_pkg_name: Some("faugus-launcher"),
+        github_repo: "Faugus/faugus-launcher",
+        releases_api_url: "https://api.github.com/repos/Faugus/faugus-launcher/releases/latest",
+        asset_kind: CuratedGitHubAssetKind::VendorDeb,
+        asset_match_patterns: &["faugus-launcher", "_all.deb"],
+        checksum_asset_hint: None,
+        allowed_hosts: GITHUB_RELEASE_ALLOWED_HOSTS,
+        max_download_bytes: 64 * 1024 * 1024,
+        private_opt_prefix: Some("/opt/norse-apps/faugus-launcher"),
+        check_host_glibc_elf: false,
+        systemd_unit: None,
+    },
+    CuratedGitHubUpdateSpec {
+        id: "lutris",
+        display_name: "Lutris",
+        installed_pkg_name: "norse-app-lutris",
+        native_apt_pkg_name: Some("lutris"),
+        github_repo: "lutris/lutris",
+        releases_api_url: "https://api.github.com/repos/lutris/lutris/releases/latest",
+        asset_kind: CuratedGitHubAssetKind::PrivateOptTarball,
+        asset_match_patterns: &["lutris_", ".tar.xz"],
+        checksum_asset_hint: None,
+        allowed_hosts: GITHUB_RELEASE_ALLOWED_HOSTS,
+        max_download_bytes: 64 * 1024 * 1024,
+        private_opt_prefix: Some("/opt/norse-apps/lutris"),
+        check_host_glibc_elf: false,
+        systemd_unit: None,
+    },
+    CuratedGitHubUpdateSpec {
+        id: "goverlay",
+        display_name: "GOverlay",
+        installed_pkg_name: "norse-app-goverlay",
+        native_apt_pkg_name: Some("goverlay"),
+        github_repo: "benjamimgois/goverlay",
+        releases_api_url: "https://api.github.com/repos/benjamimgois/goverlay/releases/latest",
+        asset_kind: CuratedGitHubAssetKind::PrivateOptTarball,
+        asset_match_patterns: &["goverlay_", ".tar.xz"],
+        checksum_asset_hint: None,
+        allowed_hosts: GITHUB_RELEASE_ALLOWED_HOSTS,
+        max_download_bytes: 64 * 1024 * 1024,
+        private_opt_prefix: Some("/opt/norse-apps/goverlay"),
+        check_host_glibc_elf: true,
+        systemd_unit: None,
+    },
+];
+
+/// Returns all structured GitHub Release auto-update specifications.
+#[must_use]
+pub const fn curated_github_update_specs() -> &'static [CuratedGitHubUpdateSpec] {
+    CURATED_GITHUB_UPDATE_SPECS
+}
+
+/// Looks up a [`CuratedGitHubUpdateSpec`] by curated app `id`.
+#[must_use]
+pub fn find_curated_github_update_spec(id: &str) -> Option<&'static CuratedGitHubUpdateSpec> {
+    CURATED_GITHUB_UPDATE_SPECS.iter().find(|s| s.id == id)
+}
+
+/// Returns the LACT upstream `.deb` filename distro tag matching `profile`
+/// (`"ubuntu-24.04"`, `"ubuntu-26.04"`, `"debian-13"`, etc.).
+#[must_use]
+pub const fn lact_github_asset_pattern_for_distro(profile: &DistroProfile) -> &'static str {
+    match profile.base {
+        DebianBase::Bookworm12 => "debian-12",
+        DebianBase::Trixie13 | DebianBase::Forky14 | DebianBase::Sid => "debian-13",
+        DebianBase::UbuntuJammy2204 => "ubuntu-22.04",
+        DebianBase::UbuntuNoble2404 => "ubuntu-24.04",
+        DebianBase::UbuntuInterim25xx => "ubuntu-25.10",
+        DebianBase::UbuntuResolute2604 | DebianBase::UbuntuStonking2610 => "ubuntu-26.04",
+        DebianBase::Unknown => "debian-13",
+    }
+}
+
+/// Returns the curated gaming/GPU application views tailored to `profile`, `desktops`, and `dmem`.
+///
+/// Enforces:
+/// * [`resolve_mangohud_policy`] (native multiarch or `/opt/norse-apps/mangohud` GitHub bundle;
+///   never Arch/CachyOS binary repacks outside Debian Sid).
+/// * `system76-scheduler` conflict protection on Pop!_OS (`ananicy-cpp` and `scx` marked
+///   ineligible when `profile.system76_scheduler_present` is true).
+/// * Distro-appropriate delivery notes for `protonplus`, `heroic`, `faugus-launcher`,
+///   `lutris`, `goverlay`, and `lact` (including non-systemd `/etc/init.d/lactd` adapters).
+pub fn curated_apps_for_distro(
+    profile: &DistroProfile,
+    desktops: &BTreeSet<DesktopKind>,
+    dmem: &DmemCgroupProbe,
+) -> Vec<CuratedAppView> {
+    let mut views = curated_apps_for_environment(desktops, dmem);
+    let mh_policy = resolve_mangohud_policy(profile);
+    let is_ubuntu = profile.kind.is_ubuntu_family() || profile.base.is_ubuntu_base();
+    let base_label = format!("{} ({})", profile.kind.display_name(), profile.base.slug());
+
+    for view in &mut views {
+        match view.spec.id {
+            "mangohud" => {
+                view.eligible = !mh_policy.verdict.is_blocked();
+                view.status_note = mh_policy.note.clone();
+            }
+            "ananicy-cpp" | "scx" if profile.system76_scheduler_present => {
+                view.eligible = false;
+                view.status_note = format!(
+                    "Ineligible on {base_label}: system76-scheduler is active; installing {} causes competing process scheduler policies.",
+                    view.spec.id
+                );
+            }
+            "ananicy-cpp" => {
+                if !profile.init.is_systemd() {
+                    view.status_note = format!(
+                        "Ready via {} with non-systemd LSB /etc/init.d/ananicy-cpp adapter ({} init) and CachyOS rules.",
+                        view.spec.isolation.label(),
+                        profile.init.slug()
+                    );
+                } else {
+                    view.status_note = format!(
+                        "Ready for {base_label} via host-matched mmdebstrap chroot .deb with dpkg-shlibdeps and CachyOS rules."
+                    );
+                }
+            }
+            "scx" => {
+                if !profile.init.is_systemd() {
+                    view.status_note = format!(
+                        "Ready via {} with non-systemd LSB /etc/init.d/scx-loader adapter ({} init; requires CONFIG_SCHED_CLASS_EXT).",
+                        view.spec.isolation.label(),
+                        profile.init.slug()
+                    );
+                } else {
+                    view.status_note = format!(
+                        "Ready for {base_label} via host-matched mmdebstrap chroot .deb (requires kernel CONFIG_SCHED_CLASS_EXT)."
+                    );
+                }
+            }
+            "lact" if !profile.init.is_systemd() => {
+                view.status_note = format!(
+                    "Ready via {} with non-systemd LSB /etc/init.d/lactd adapter ({} init; zero systemd dependency).",
+                    view.spec.isolation.label(),
+                    profile.init.slug()
+                );
+            }
+            "lact" => {
+                let asset_tag = lact_github_asset_pattern_for_distro(profile);
+                view.status_note = format!(
+                    "Ready for {base_label} via SHA-256 verified upstream GitHub .deb ({asset_tag}) managing lactd.service without external APT repositories."
+                );
+            }
+            "goverlay" => {
+                view.status_note = format!(
+                    "Ready for {base_label} via isolated /opt/norse-apps/goverlay GitHub release bundle and scoped /usr/bin/goverlay wrapper (zero system Qt/GTK pollution)."
+                );
+            }
+            "faugus-launcher" => {
+                view.status_note = format!(
+                    "Ready for {base_label} via SHA-256 verified GitHub _all.deb or isolated /opt/norse-apps/faugus-launcher bundle with UMU-Launcher support."
+                );
+            }
+            "lutris" => {
+                let alt_component = if is_ubuntu { "universe" } else { "contrib" };
+                view.status_note = format!(
+                    "Ready for {base_label} via isolated /opt/norse-apps/lutris bundle (or native {alt_component} package); host Python and GTK remain untouched."
+                );
+            }
+            "heroic" => {
+                view.status_note = format!(
+                    "Ready for {base_label} via SHA-256 verified official GitHub .deb (or --system Flathub Flatpak / AppImage); zero third-party APT repositories."
+                );
+            }
+            "protonplus" => {
+                view.status_note = format!(
+                    "Ready for {base_label} via Flathub --system Flatpak (com.vysp3r.ProtonPlus) or verified AppImage; zero host library modifications."
+                );
+            }
+            _ => {}
+        }
     }
 
     views
@@ -771,6 +1384,9 @@ mod tests {
             "lact",
             "lutris",
             "heroic",
+            "protonplus",
+            "ananicy-cpp",
+            "scx",
         ];
 
         assert_eq!(CURATED_GAMING_APPS.len(), expected_ids.len());
@@ -982,15 +1598,30 @@ mod tests {
         assert!(!sway.contains(&DesktopKind::KdePlasma));
         assert!(!sway.contains(&DesktopKind::Hyprland));
 
+        let cosmic_env = detect_desktop_environments(Some("COSMIC"), None, &[]);
+        assert!(cosmic_env.contains(&DesktopKind::Cosmic));
+        assert!(!cosmic_env.contains(&DesktopKind::Hyprland));
+        assert!(!cosmic_env.contains(&DesktopKind::Gnome));
+        assert_eq!(DesktopKind::Cosmic.label(), "COSMIC");
+
+        let cosmic_session = detect_desktop_environments(
+            Some("pop:COSMIC"),
+            Some("/usr/share/wayland-sessions/cosmic.desktop"),
+            &[],
+        );
+        assert!(cosmic_session.contains(&DesktopKind::Cosmic));
+
         // Package-based detection ignores removed (`rc `) packages
         let pkgs = vec![
             installed_pkg("plasma-desktop"),
             installed_pkg("hyprland"),
+            installed_pkg("cosmic-greeter"),
             removed_pkg("gnome-shell"),
         ];
         let dual = detect_desktop_environments(None, None, &pkgs);
         assert!(dual.contains(&DesktopKind::KdePlasma));
         assert!(dual.contains(&DesktopKind::Hyprland));
+        assert!(dual.contains(&DesktopKind::Cosmic));
         assert!(!dual.contains(&DesktopKind::Gnome));
     }
 
@@ -1004,6 +1635,7 @@ mod tests {
             BTreeSet::from([DesktopKind::KdePlasma]),
             BTreeSet::from([DesktopKind::Hyprland]),
             BTreeSet::from([DesktopKind::Gnome]),
+            BTreeSet::from([DesktopKind::Cosmic]),
             BTreeSet::from([DesktopKind::Other]),
             BTreeSet::new(),
             BTreeSet::from([DesktopKind::KdePlasma, DesktopKind::Hyprland]),
@@ -1015,7 +1647,7 @@ mod tests {
             assert!(!ids.contains("dmemcg-booster"));
             assert!(!ids.contains("plasma-foreground-booster"));
             assert!(!ids.contains("hyprland-focused-booster"));
-            assert_eq!(views.len(), 6);
+            assert_eq!(views.len(), 9);
         }
 
         // DesktopVisibilityGate helper itself still gates desktop-specific entries accurately.
@@ -1038,7 +1670,7 @@ mod tests {
 
         let kde = BTreeSet::from([DesktopKind::KdePlasma]);
         let views = curated_apps_for_environment(&kde, &dmem_no);
-        assert_eq!(views.len(), 6);
+        assert_eq!(views.len(), 9);
 
         for view in &views {
             assert!(
@@ -1047,5 +1679,239 @@ mod tests {
                 view.spec.id
             );
         }
+    }
+
+    fn detect_apps_test_profile(
+        label: &str,
+        os_release: &str,
+        sources_path: &str,
+        sources_content: &str,
+        glibc_tag: &str,
+        extra_files: &[(&str, &str)],
+    ) -> DistroProfile {
+        let dir = TempDir::new(label).expect("tempdir");
+        let root = SysRoot::at(dir.path());
+        for (rel, body) in std::iter::once(&("/etc/os-release", os_release))
+            .chain(std::iter::once(&(sources_path, sources_content)))
+            .chain(extra_files.iter())
+        {
+            let p = root.path(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).expect("mkdir");
+            }
+            fs::write(p, body).expect("write fixture");
+        }
+        let elf = crate::distro::build_synthetic_elf64_verdef(&["libc.so.6", "GLIBC_2.2.5", glibc_tag]);
+        let libc_path = root.path("/usr/lib/x86_64-linux-gnu/libc.so.6");
+        fs::create_dir_all(libc_path.parent().expect("parent")).expect("mkdir");
+        fs::write(libc_path, elf).expect("write libc");
+        fs::create_dir_all(root.path("/run/systemd/system")).expect("mkdir systemd");
+        DistroProfile::detect(&root)
+    }
+
+    #[test]
+    fn mangohud_opt_github_release_and_glibc_check_and_arch_repack_boundary() {
+        let sid = detect_apps_test_profile(
+            "apps-sid",
+            "ID=debian\nVERSION_CODENAME=sid\n",
+            "/etc/apt/sources.list.d/debian.sources",
+            "Types: deb\nURIs: https://deb.debian.org/debian\nSuites: sid\nComponents: main\n",
+            "GLIBC_2.43",
+            &[],
+        );
+        assert!(mangohud_arch_repack_permitted(&sid));
+        let sid_policy = resolve_mangohud_policy(&sid);
+        assert_eq!(
+            sid_policy.delivery_method,
+            DeliveryMethod::DebianSidNativeOrCachyosRepack
+        );
+
+        for (label, os_rel, src_path, src_body, glibc_tag) in [
+            (
+                "apps-trixie",
+                "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\n",
+                "/etc/apt/sources.list.d/debian.sources",
+                "Types: deb\nURIs: https://deb.debian.org/debian\nSuites: trixie\nComponents: main\n",
+                "GLIBC_2.41",
+            ),
+            (
+                "apps-noble",
+                "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n",
+                "/etc/apt/sources.list.d/ubuntu.sources",
+                "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble\nComponents: main universe\n",
+                "GLIBC_2.39",
+            ),
+            (
+                "apps-resolute",
+                "ID=ubuntu\nVERSION_ID=\"26.04\"\nVERSION_CODENAME=resolute\n",
+                "/etc/apt/sources.list.d/ubuntu.sources",
+                "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: resolute\nComponents: main universe\n",
+                "GLIBC_2.43",
+            ),
+            (
+                "apps-stonking",
+                "ID=ubuntu\nVERSION_ID=\"26.10\"\nVERSION_CODENAME=stonking\n",
+                "/etc/apt/sources.list.d/ubuntu.sources",
+                "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: stonking\nComponents: main universe\n",
+                "GLIBC_2.43",
+            ),
+            (
+                "apps-mint",
+                "ID=linuxmint\nVERSION_ID=\"27\"\nUBUNTU_CODENAME=resolute\n",
+                "/etc/apt/sources.list.d/official-package-repositories.list",
+                "deb http://archive.ubuntu.com/ubuntu resolute main universe\n",
+                "GLIBC_2.43",
+            ),
+            (
+                "apps-pop",
+                "ID=pop\nVERSION_ID=\"24.04\"\nUBUNTU_CODENAME=noble\n",
+                "/etc/apt/sources.list.d/system.sources",
+                "Types: deb\nURIs: http://apt.pop-os.org/ubuntu\nSuites: noble\nComponents: main universe\n",
+                "GLIBC_2.39",
+            ),
+        ] {
+            let prof = detect_apps_test_profile(label, os_rel, src_path, src_body, glibc_tag, &[]);
+            assert!(!mangohud_arch_repack_permitted(&prof), "{label}");
+            let pol = resolve_mangohud_policy(&prof);
+            assert_eq!(
+                pol.delivery_method,
+                DeliveryMethod::NativeOrPrivateOptGitHub,
+                "{label}"
+            );
+            let bundle = pol.opt_github_bundle.expect("opt github bundle");
+            assert_eq!(bundle.github_repo, "flightlessmango/MangoHud");
+            assert_eq!(bundle.bundle_pkg_name, "norse-app-mangohud");
+            assert_eq!(bundle.opt_prefix, "/opt/norse-apps/mangohud");
+            assert!(bundle.check_host_glibc_elf);
+        }
+
+        let noble = detect_apps_test_profile(
+            "apps-noble-abi",
+            "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n",
+            "/etc/apt/sources.list.d/ubuntu.sources",
+            "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble\nComponents: main universe\n",
+            "GLIBC_2.39",
+            &[],
+        );
+        assert!(mangohud_opt_bundle_compatible_with_host(
+            &noble,
+            Some(GlibcVersion::new(2, 39))
+        ));
+        assert!(!mangohud_opt_bundle_compatible_with_host(
+            &noble,
+            Some(GlibcVersion::new(2, 41))
+        ));
+        assert!(mangohud_private_bundle_spec(
+            &noble,
+            "0.8.4-1norse1",
+            "amd64",
+            Some(GlibcVersion::new(2, 38)),
+            Vec::new(),
+            Vec::new(),
+        )
+        .is_ok());
+        assert!(mangohud_private_bundle_spec(
+            &noble,
+            "0.8.4-1norse1",
+            "amd64",
+            Some(GlibcVersion::new(2, 42)),
+            Vec::new(),
+            Vec::new(),
+        )
+        .is_err());
+
+        let staged_spec = mangohud_private_bundle_spec(
+            &noble,
+            "0.8.4-1norse1",
+            "amd64",
+            Some(GlibcVersion::new(2, 38)),
+            vec![crate::private_bundle::BundleFile {
+                install_path: "/opt/norse-apps/mangohud/bin/mangohud".to_owned(),
+                contents: b"#!/bin/sh\necho mangohud\n".to_vec(),
+                mode: 0o755,
+            }],
+            Vec::new(),
+        )
+        .expect("valid mangohud bundle spec");
+        assert_eq!(
+            staged_spec.conflicts.as_deref(),
+            Some("mangohud, mangohud:i386")
+        );
+        assert_eq!(
+            staged_spec.replaces.as_deref(),
+            Some("mangohud, mangohud:i386")
+        );
+        assert_eq!(staged_spec.provides.as_deref(), Some("mangohud"));
+
+        let deb_bytes = crate::private_bundle::stage_private_bundle_deb(
+            &staged_spec,
+            &crate::private_bundle::FootprintIndex::new(),
+        )
+        .expect("stage mangohud private deb");
+        let deb_text = String::from_utf8_lossy(&deb_bytes);
+        assert!(deb_text.contains("Conflicts: mangohud, mangohud:i386\n"));
+        assert!(deb_text.contains("Replaces: mangohud, mangohud:i386\n"));
+        assert!(deb_text.contains("Provides: mangohud\n"));
+    }
+
+    #[test]
+    fn github_update_specs_and_popos_scheduler_and_status_notes() {
+        for expected in [
+            "mangohud",
+            "lact",
+            "heroic",
+            "faugus-launcher",
+            "lutris",
+            "goverlay",
+        ] {
+            let spec = find_curated_github_update_spec(expected).expect("github update spec");
+            assert!(spec.releases_api_url.starts_with("https://api.github.com/repos/"));
+            assert!(!spec.asset_match_patterns.is_empty());
+        }
+        assert_eq!(curated_github_update_specs().len(), 6);
+
+        let pop_noble = detect_apps_test_profile(
+            "apps-pop-sched",
+            "ID=pop\nVERSION_ID=\"24.04\"\nUBUNTU_CODENAME=noble\n",
+            "/etc/apt/sources.list.d/system.sources",
+            "Types: deb\nURIs: http://apt.pop-os.org/ubuntu\nSuites: noble\nComponents: main universe\n",
+            "GLIBC_2.39",
+            &[
+                ("/etc/kernelstub/configuration", "{\"user\":{}}\n"),
+                (
+                    "/var/lib/dpkg/status",
+                    "Package: system76-scheduler\nStatus: install ok installed\nVersion: 1.0\n\n",
+                ),
+            ],
+        );
+        let root = TestRoot::new();
+        let dmem = probe_dmem_cgroup_support(root.sysroot(), Some("amdgpu"), None, None);
+        let views = curated_apps_for_distro(&pop_noble, &BTreeSet::new(), &dmem);
+
+        for sched_id in ["ananicy-cpp", "scx"] {
+            let v = views.iter().find(|v| v.spec.id == sched_id).expect("sched view");
+            assert!(!v.eligible, "{sched_id} must be ineligible on Pop!_OS");
+            assert!(v.status_note.contains("system76-scheduler"));
+        }
+
+        for id in [
+            "protonplus",
+            "heroic",
+            "faugus-launcher",
+            "lutris",
+            "goverlay",
+            "lact",
+            "mangohud",
+        ] {
+            let v = views.iter().find(|v| v.spec.id == id).expect("app view");
+            assert!(v.eligible, "{id} should remain eligible");
+            assert!(
+                !v.status_note.contains("CachyOS binary repack is recommended"),
+                "must not recommend Arch repack outside Sid: {}",
+                v.status_note
+            );
+        }
+        let lact = views.iter().find(|v| v.spec.id == "lact").expect("lact");
+        assert!(lact.status_note.contains("ubuntu-24.04"));
     }
 }

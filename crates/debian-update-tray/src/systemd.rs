@@ -118,6 +118,22 @@ pub async fn next_check_in(conn: &Connection) -> Option<Duration> {
     remaining(real, mono, SystemTime::now(), monotonic_now_us())
 }
 
+/// Time until the next timer run on `conn`, falling back to the system bus when `bus` is
+/// [`Bus::Session`] and the session timer is unavailable.
+pub async fn next_check_in_with_fallback(conn: Option<&Connection>, bus: Bus) -> Option<Duration> {
+    if let Some(c) = conn
+        && let Some(next) = next_check_in(c).await
+    {
+        return Some(next);
+    }
+    if bus == Bus::Session
+        && let Ok(sys_conn) = connect(Bus::System).await
+    {
+        return next_check_in(&sys_conn).await;
+    }
+    None
+}
+
 /// Starts the checker service (a no-op while it already runs).
 pub async fn start_check(conn: &Connection) -> zbus::Result<()> {
     within(async {
@@ -182,11 +198,10 @@ mod tests {
     }
 
     #[test]
-    fn the_unit_names_match_the_polkit_rule() {
+    fn the_unit_names_match_the_systemd_timer() {
         assert_eq!(TIMER, "debian-update-check.timer");
         assert_eq!(SERVICE, "debian-update-check.service");
-        let rule = include_str!("../../../polkit/50-debian-update.rules");
-        assert!(rule.contains(SERVICE));
-        assert!(rule.contains("org.freedesktop.systemd1.manage-units"));
+        let timer = include_str!("../../../packaging/2.0/systemd/debian-update-check.timer");
+        assert!(timer.contains(SERVICE));
     }
 }

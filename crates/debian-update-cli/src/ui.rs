@@ -821,7 +821,9 @@ impl<W: Write> Sink for Renderer<W> {
                 }
             }
             // Data for a window: the terminal keeps one line per step (its dots follow the clock).
-            Event::Progress { .. } | Event::PackageAction { .. } => {}
+            Event::Progress { .. }
+            | Event::PackageAction { .. }
+            | Event::DownloadSpeed { .. } => {}
             Event::RestartAdvice(why) => {
                 if !self.advised {
                     self.advised = true;

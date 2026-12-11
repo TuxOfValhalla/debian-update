@@ -660,6 +660,12 @@ pub struct PrivateBundleSpec {
     pub extra_env_paths: ExtraEnvPaths,
     /// Optional packaged systemd unit written to `/usr/lib/systemd/system/<pkg_name>.service`.
     pub systemd_unit_content: Option<String>,
+    /// Optional Debian `Conflicts:` header value (e.g. `"mangohud, mangohud:i386"`).
+    pub conflicts: Option<String>,
+    /// Optional Debian `Replaces:` header value (e.g. `"mangohud, mangohud:i386"`).
+    pub replaces: Option<String>,
+    /// Optional Debian `Provides:` header value (e.g. `"mangohud"`).
+    pub provides: Option<String>,
 }
 
 /// Result of auditing a [`PrivateBundleSpec`] and its ELF dynamic tables.
@@ -1191,6 +1197,9 @@ pub fn stage_private_bundle_deb(
     deb_spec.section = "misc".to_owned();
     deb_spec.priority = "optional".to_owned();
     deb_spec.mtime = DEFAULT_MTIME;
+    deb_spec.conflicts = spec.conflicts.clone();
+    deb_spec.replaces = spec.replaces.clone();
+    deb_spec.provides = spec.provides.clone();
     deb_spec.description_long = vec![format!(
         "Installed under {PRIVATE_BUNDLE_PREFIX}/{} with a scoped launcher at /usr/bin/{}.",
         spec.app_id, spec.app_id
@@ -1483,6 +1492,9 @@ mod tests {
                 "[Unit]\nDescription=Demo Studio Helper\n[Service]\nExecStart=/usr/bin/demo-studio\n"
                     .to_owned(),
             ),
+            conflicts: None,
+            replaces: None,
+            provides: None,
         }
     }
 

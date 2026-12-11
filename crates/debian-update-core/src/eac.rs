@@ -56,6 +56,49 @@ pub const EAC_SYSTEMD_BOOT_EFI_PATH: &str = "/usr/share/norse-eac/systemd-bootx6
 /// Distinct from Arch/CachyOS's `"CachyOS EAC"` so multiboot NVRAM tables stay unambiguous.
 pub const EAC_UEFI_LABEL: &str = "Debian CachyOS EAC";
 
+/// Returns the distro-appropriate UEFI NVRAM label for the isolated CachyOS EAC `systemd-boot`
+/// entry so multiboot NVRAM tables distinguish Debian, Ubuntu/Zorin, and Linux Mint/LMDE.
+#[must_use]
+pub fn eac_uefi_label_for_distro(kind: crate::distro::DistroKind) -> &'static str {
+    if kind.is_ubuntu_official() || matches!(kind, crate::distro::DistroKind::Zorin) {
+        "Ubuntu CachyOS EAC"
+    } else if matches!(
+        kind,
+        crate::distro::DistroKind::LinuxMint | crate::distro::DistroKind::Lmde
+    ) {
+        "Linux Mint CachyOS EAC"
+    } else {
+        EAC_UEFI_LABEL
+    }
+}
+
+fn eac_boot_branding_for_distro(
+    kind: crate::distro::DistroKind,
+) -> (&'static str, &'static str, &'static str) {
+    if kind.is_ubuntu_official() || matches!(kind, crate::distro::DistroKind::Zorin) {
+        (
+            "Ubuntu (CachyOS EAC Linux v2)",
+            "Ubuntu (Easy Anti-Cheat)",
+            "--class ubuntu --class gnu-linux",
+        )
+    } else if matches!(
+        kind,
+        crate::distro::DistroKind::LinuxMint | crate::distro::DistroKind::Lmde
+    ) {
+        (
+            "Linux Mint (CachyOS EAC Linux v2)",
+            "Linux Mint (Easy Anti-Cheat)",
+            "--class linuxmint --class gnu-linux",
+        )
+    } else {
+        (
+            "Debian (CachyOS EAC Linux v2)",
+            "Debian (Easy Anti-Cheat)",
+            "--class debian --class gnu-linux",
+        )
+    }
+}
+
 /// Resolved EFI System Partition metadata for `efibootmgr --create-only` and
 /// multiboot-safe `BootXXXX` lookup.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,9 +146,38 @@ pub const GRUB_NATIVE_EFIBOOTNEXT_MIN_VER: &str = "2.16";
 /// Maximum age (seconds) for a pending `norse-eac-run` Steam/game auto-resume entry.
 pub const PENDING_EAC_LAUNCH_TTL_SECS: u64 = 900;
 
+/// Root-owned directory holding the non-systemd EAC Linux v2 socket-activation adapter.
+pub const NORSE_EAC_LIBEXEC_DIR: &str = "/usr/libexec/norse-eac";
+
+/// Persistent multi-session Python 3 (`-I`) socket activator for `@easyanticheat_eos`.
+pub const NORSE_EAC_ACTIVATE_PATH: &str = "/usr/libexec/norse-eac/norse-eac-activate";
+
+/// Scoped `bin/` directory (kept strictly off global `PATH`) for non-systemd EAC shims.
+pub const NORSE_EAC_BIN_DIR: &str = "/usr/libexec/norse-eac/bin";
+
+/// Scoped `systemctl` adapter accepting only `easyanticheat_eos.{socket,service,*}`.
+pub const NORSE_EAC_SYSTEMCTL_PATH: &str = "/usr/libexec/norse-eac/bin/systemctl";
+
+/// Scoped `systemd-run` diagnostic stub (logs to syslog and exits 1).
+pub const NORSE_EAC_SYSTEMD_RUN_PATH: &str = "/usr/libexec/norse-eac/bin/systemd-run";
+
+/// Private `lib/` directory for optional `libsystemd.so.0 -> libelogind.so.0` symlink.
+pub const NORSE_EAC_LIB_DIR: &str = "/usr/libexec/norse-eac/lib";
+
+/// Private `libsystemd.so.0` symlink created only when system `libsystemd.so.0` is absent
+/// while `libelogind.so.0` is present.
+pub const NORSE_EAC_LIBSYSTEMD_SYMLINK_PATH: &str = "/usr/libexec/norse-eac/lib/libsystemd.so.0";
+
+/// LSB SysVinit service script for non-systemd Debian derivatives (MX Linux / Devuan).
+pub const NORSE_EAC_SYSVINIT_PATH: &str = "/etc/init.d/norse-eac-service";
+
+/// Epic Games' unmodified EAC Linux v2 service binary path.
+pub const EPIC_EAC_DAEMON_PATH: &str = "/usr/local/bin/easyanticheat_eos";
+
 const SBVERIFY_TIMEOUT: Duration = Duration::from_secs(15);
 const MOKUTIL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SMALL_FILE_BYTES: u64 = 64 * 1024;
+const MAX_PROC_NET_UNIX_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_EFIVAR_DB_BYTES: u64 = 512 * 1024;
 
 /// Support tier for the detected host bootloader under EAC Linux v2.
@@ -270,6 +342,30 @@ impl EacNvidiaBranch {
     }
 }
 
+/// Init runtime classification for Easy Anti-Cheat Linux v2 socket activation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EacInitRuntime {
+    /// Host is running native `systemd` PID 1 (`/run/systemd/system` is a directory).
+    SystemdNative,
+    /// Non-systemd init with Norse EAC socket-activation adapter staged
+    /// (`/etc/init.d/norse-eac-service` and `/usr/libexec/norse-eac/norse-eac-activate`).
+    NonSystemdAdapterReady,
+    /// Non-systemd init without the Norse EAC socket-activation adapter staged yet.
+    NonSystemdNeedsAdapter,
+}
+
+impl EacInitRuntime {
+    /// Stable snake_case identifier for JSON and logs.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EacInitRuntime::SystemdNative => "systemd_native",
+            EacInitRuntime::NonSystemdAdapterReady => "non_systemd_adapter_ready",
+            EacInitRuntime::NonSystemdNeedsAdapter => "non_systemd_needs_adapter",
+        }
+    }
+}
+
 /// Classification of an EAC readiness finding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EacFindingKind {
@@ -293,8 +389,8 @@ pub enum EacFindingKind {
     NvidiaLegacyUnsupported,
     /// Local signing hook or pipeline risks overwriting upstream CachyOS EAC signatures.
     SignatureOverwriteRisk,
-    /// Host is not running `systemd` (`/run/systemd/system` missing), blocking EAC v2 daemon.
-    NonSystemdInitBlocker,
+    /// Host is running a non-systemd init; EAC socket activation uses community-proven adapter.
+    NonSystemdInitAdapter,
     /// Kernel lockdown (`integrity` or `confidentiality`) is not active.
     KernelLockdownMissing,
     /// `kexec` is still enabled (`/proc/sys/kernel/kexec_load_disabled == 0`).
@@ -320,7 +416,7 @@ impl EacFindingKind {
             EacFindingKind::NvidiaAbiSkew => "nvidia_abi_skew",
             EacFindingKind::NvidiaLegacyUnsupported => "nvidia_legacy_unsupported",
             EacFindingKind::SignatureOverwriteRisk => "signature_overwrite_risk",
-            EacFindingKind::NonSystemdInitBlocker => "non_systemd_init_blocker",
+            EacFindingKind::NonSystemdInitAdapter => "non_systemd_init_adapter",
             EacFindingKind::KernelLockdownMissing => "kernel_lockdown_missing",
             EacFindingKind::KexecEnabled => "kexec_enabled",
             EacFindingKind::BpfLsmInactive => "bpf_lsm_inactive",
@@ -453,6 +549,14 @@ pub struct EacProbeSnapshot {
     pub module_sig_enforced: Option<bool>,
     /// True when `/run/systemd/system` is a directory.
     pub init_is_systemd: bool,
+    /// Init runtime classification (`SystemdNative`, `NonSystemdAdapterReady`, or `NonSystemdNeedsAdapter`).
+    pub init_runtime: EacInitRuntime,
+    /// True when `securityfs` is mounted/populated at `/sys/kernel/security`.
+    pub securityfs_mounted: bool,
+    /// True when an abstract `@easyanticheat_eos` socket listener is present in `/proc/net/unix`.
+    pub eac_socket_listening: bool,
+    /// True when Epic's `/usr/local/bin/easyanticheat_eos` daemon binary is installed.
+    pub eac_daemon_installed: bool,
     /// Trust state of the CachyOS EAC CA certificate.
     pub eac_cert_trust: EacCertTrust,
     /// Path to the discovered EAC CA certificate on disk, if present.
@@ -531,6 +635,113 @@ pub fn is_protected_eac_binary(
     false
 }
 
+/// Resolves the pristine upstream CachyOS EAC `vmlinuz` source path under `sysroot` for `release`.
+///
+/// Prefers `/usr/lib/modules/<release>/vmlinuz` (untouched upstream package payload) when it
+/// exists as a regular file, falling back to `/boot/vmlinuz-<release>`.
+#[must_use]
+pub fn pristine_eac_vmlinuz_source(sysroot: &SysRoot, release: &str) -> PathBuf {
+    let modules_vmlinuz = sysroot.path(format!("/usr/lib/modules/{release}/vmlinuz"));
+    if modules_vmlinuz.is_file() {
+        modules_vmlinuz
+    } else {
+        sysroot.path(format!("/boot/vmlinuz-{release}"))
+    }
+}
+
+/// Verifies that `vmlinuz_path` is a pristine upstream CachyOS EAC kernel image:
+/// 1. `sbverify --cert <ca_cert_path> <vmlinuz_path>` succeeds.
+/// 2. `sbverify --list <vmlinuz_path>` succeeds and reports **exactly 1** PE signature
+///    (`line.trim_start().starts_with("signature ")`), failing closed on unsigned or
+///    double-signed images.
+pub fn verify_pristine_eac_vmlinuz(
+    runner: &dyn CommandRunner,
+    vmlinuz_path: &Path,
+    ca_cert_path: &Path,
+) -> Result<(), String> {
+    let cert_str = ca_cert_path.to_string_lossy().into_owned();
+    let vmlinuz_str = vmlinuz_path.to_string_lossy().into_owned();
+
+    let cert_cmd = Cmd::parsed(SBVERIFY)
+        .args(["--cert", cert_str.as_str(), vmlinuz_str.as_str()])
+        .timeout(SBVERIFY_TIMEOUT);
+    let cert_out = runner.run(&cert_cmd).map_err(|e| {
+        format!(
+            "failed to run sbverify --cert on {}: {e}",
+            vmlinuz_path.display()
+        )
+    })?;
+    if cert_out.timed_out {
+        return Err(format!(
+            "sbverify --cert timed out on {}",
+            vmlinuz_path.display()
+        ));
+    }
+    if !cert_out.success() {
+        let detail = cert_out.stderr_text();
+        let detail = detail.trim();
+        return Err(format!(
+            "EAC kernel {} failed CA verification against {}: {}",
+            vmlinuz_path.display(),
+            ca_cert_path.display(),
+            if detail.is_empty() {
+                format!("exit status {:?}", cert_out.code)
+            } else {
+                detail.to_owned()
+            }
+        ));
+    }
+
+    let list_cmd = Cmd::parsed(SBVERIFY)
+        .args(["--list", vmlinuz_str.as_str()])
+        .timeout(SBVERIFY_TIMEOUT);
+    let list_out = runner.run(&list_cmd).map_err(|e| {
+        format!(
+            "failed to run sbverify --list on {}: {e}",
+            vmlinuz_path.display()
+        )
+    })?;
+    if list_out.timed_out {
+        return Err(format!(
+            "sbverify --list timed out on {}",
+            vmlinuz_path.display()
+        ));
+    }
+    if !list_out.success() {
+        let detail = list_out.stderr_text();
+        let detail = detail.trim();
+        return Err(format!(
+            "sbverify --list failed on {}: {}",
+            vmlinuz_path.display(),
+            if detail.is_empty() {
+                format!("exit status {:?}", list_out.code)
+            } else {
+                detail.to_owned()
+            }
+        ));
+    }
+
+    let list_stdout = list_out.stdout_text();
+    let sig_count = list_stdout
+        .lines()
+        .filter(|line| line.trim_start().starts_with("signature "))
+        .count();
+    if sig_count != 1 {
+        let detail = list_stdout.trim();
+        return Err(format!(
+            "EAC kernel {} must have exactly 1 PE signature, found {sig_count}{}",
+            vmlinuz_path.display(),
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" ({detail})")
+            }
+        ));
+    }
+
+    Ok(())
+}
+
 /// Performs a strictly read-only EAC Linux v2 readiness probe through `root` and `runner`.
 #[must_use]
 pub fn probe_eac_readiness(root: &SysRoot, runner: &dyn CommandRunner) -> EacProbeSnapshot {
@@ -562,17 +773,28 @@ pub fn probe_eac_readiness(root: &SysRoot, runner: &dyn CommandRunner) -> EacPro
         .is_some_and(lsm_has_bpf);
 
     let init_is_systemd = root.path("/run/systemd/system").is_dir();
+    let init_runtime = if init_is_systemd {
+        EacInitRuntime::SystemdNative
+    } else if root.path(NORSE_EAC_SYSVINIT_PATH).is_file()
+        && root.path(NORSE_EAC_ACTIVATE_PATH).is_file()
+    {
+        EacInitRuntime::NonSystemdAdapterReady
+    } else {
+        EacInitRuntime::NonSystemdNeedsAdapter
+    };
+    let securityfs_mounted = detect_securityfs_mounted(root);
+    let eac_socket_listening = is_eac_socket_listening(root);
+    let eac_daemon_installed = root.path(EPIC_EAC_DAEMON_PATH).is_file();
 
     let esp_probe = limine::probe_esp_with_df(root, runner);
     let (esp_mount, esp_free_mb) = match esp_probe {
         EspProbe::Present(info) => (Some(info.mount_point), info.free_mb),
         EspProbe::Absent | EspProbe::CannotLook(_) => {
-            let fallback = PathBuf::from("/boot/efi");
-            if root.path(&fallback).is_dir() {
-                (Some(fallback), None)
-            } else {
-                (None, None)
-            }
+            let fallback = ["/boot/efi", "/efi"]
+                .into_iter()
+                .map(PathBuf::from)
+                .find(|p| root.path(p).is_dir());
+            (fallback, None)
         }
     };
 
@@ -627,6 +849,10 @@ pub fn probe_eac_readiness(root: &SysRoot, runner: &dyn CommandRunner) -> EacPro
         bpf_lsm_active,
         module_sig_enforced,
         init_is_systemd,
+        init_runtime,
+        securityfs_mounted,
+        eac_socket_listening,
+        eac_daemon_installed,
         eac_cert_trust,
         eac_cert_path,
         luks_tpm_pcr_bound,
@@ -668,13 +894,42 @@ pub fn plan_eac_setup(snapshot: &EacProbeSnapshot) -> EacPlan {
         });
     }
 
-    if !snapshot.init_is_systemd {
-        has_blocker = true;
-        findings.push(EacFinding {
-            kind: EacFindingKind::NonSystemdInitBlocker,
-            severity: EacFindingSeverity::Blocker,
-            summary: "EAC Linux v2 requires a running systemd init system.".to_owned(),
-            detail: "/run/systemd/system is absent; Epic's on-demand EAC Linux v2 service is unverified on non-systemd hosts.".to_owned(),
+    match snapshot.init_runtime {
+        EacInitRuntime::SystemdNative => {}
+        EacInitRuntime::NonSystemdNeedsAdapter => {
+            needs_setup = true;
+            findings.push(EacFinding {
+                kind: EacFindingKind::NonSystemdInitAdapter,
+                severity: EacFindingSeverity::Warn,
+                summary: "Non-systemd EAC socket activation is community-proven (easyanticheat_eos v0.1.7), not officially supported by Epic Games.".to_owned(),
+                detail: "/run/systemd/system is absent; Norse can stage a scoped @easyanticheat_eos socket activator without spoofing systemd PID 1. Future Epic updates could require adapter updates.".to_owned(),
+            });
+            steps.push(EacStep {
+                id: "stage-nonsystemd-eac-adapter".to_owned(),
+                title: "Stage non-systemd EAC socket-activation adapter".to_owned(),
+                automated: true,
+                requires_firmware: false,
+                detail: "Install /usr/libexec/norse-eac/norse-eac-activate, scoped /usr/libexec/norse-eac/bin/systemctl, and /etc/init.d/norse-eac-service without altering global PATH or spoofing /run/systemd/system.".to_owned(),
+            });
+        }
+        EacInitRuntime::NonSystemdAdapterReady => {
+            findings.push(EacFinding {
+                kind: EacFindingKind::NonSystemdInitAdapter,
+                severity: EacFindingSeverity::Warn,
+                summary: "Non-systemd EAC socket activation is community-proven (easyanticheat_eos v0.1.7), not officially supported by Epic Games.".to_owned(),
+                detail: "/run/systemd/system is absent; Norse @easyanticheat_eos socket-activation adapter is staged without spoofing systemd PID 1.".to_owned(),
+            });
+        }
+    }
+
+    if !snapshot.securityfs_mounted {
+        needs_setup = true;
+        steps.push(EacStep {
+            id: "mount-securityfs".to_owned(),
+            title: "Mount securityfs at /sys/kernel/security".to_owned(),
+            automated: true,
+            requires_firmware: false,
+            detail: "/sys/kernel/security is not mounted; mounting securityfs is required for lockdown, bpf LSM, and TPM PCR 7 event log checks.".to_owned(),
         });
     }
 
@@ -968,6 +1223,125 @@ pub fn plan_eac_setup(snapshot: &EacProbeSnapshot) -> EacPlan {
     }
 }
 
+/// Strict fail-closed RustGuard pre-flight gate that MUST return `Ok(())` before ANY
+/// non-systemd EAC adapter script (`/usr/libexec/norse-eac/*`) or SysVinit script
+/// (`/etc/init.d/norse-eac-service`) is staged on the host.
+pub fn can_stage_nonsystemd_eac_adapter(snapshot: &EacProbeSnapshot) -> Result<(), String> {
+    if snapshot.init_is_systemd || snapshot.init_runtime == EacInitRuntime::SystemdNative {
+        return Err(
+            "Refusing to stage non-systemd EAC adapter on a systemd host (/run/systemd/system is active)."
+                .to_owned(),
+        );
+    }
+    if !snapshot.uefi_booted {
+        return Err(
+            "Refusing to stage non-systemd EAC adapter on a non-UEFI host (/sys/firmware/efi absent)."
+                .to_owned(),
+        );
+    }
+    if snapshot.signature_overwrite_risk {
+        return Err(
+            "Refusing to stage non-systemd EAC adapter while an unguarded local signing hook risks overwriting CachyOS EAC signatures."
+                .to_owned(),
+        );
+    }
+    if snapshot.bootloader_tier == BootloaderTier::Unsupported {
+        return Err(format!(
+            "Refusing to stage non-systemd EAC adapter on unsupported bootloader '{}'.",
+            snapshot.bootloader.as_str()
+        ));
+    }
+    if snapshot.nvidia_gpu_present
+        && snapshot.nvidia_gpu_branch == Some(EacNvidiaBranch::UnsupportedLegacy)
+    {
+        return Err(
+            "Refusing to stage non-systemd EAC adapter on an unsupported legacy NVIDIA GPU (< 580xx)."
+                .to_owned(),
+        );
+    }
+    if let Some(free_mb) = snapshot.esp_free_mb
+        && free_mb < MIN_EAC_ESP_FREE_MB
+    {
+        return Err(format!(
+            "Refusing to stage non-systemd EAC adapter: ESP free space ({free_mb} MiB) is below {MIN_EAC_ESP_FREE_MB} MiB."
+        ));
+    }
+    Ok(())
+}
+
+/// Reads and validates the host machine-id from `/etc/machine-id`, falling back to
+/// `/var/lib/dbus/machine-id` on minimal non-systemd Debian derivatives (e.g. Devuan).
+#[must_use]
+pub fn read_machine_id(root: &SysRoot) -> Option<String> {
+    for rel in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        if let Some(raw) = read_small_text(&root.path(rel)) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 64
+                && trimmed.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when `/proc/net/unix` shows a listening abstract `@easyanticheat_eos` socket.
+#[must_use]
+pub fn is_eac_socket_listening(root: &SysRoot) -> bool {
+    let path = root.path("/proc/net/unix");
+    let Ok(file) = File::open(&path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_PROC_NET_UNIX_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return false;
+    }
+    let Ok(text) = String::from_utf8(buf) else {
+        return false;
+    };
+    parse_proc_net_unix_has_eac_listener(&text)
+}
+
+fn parse_proc_net_unix_has_eac_listener(text: &str) -> bool {
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.last() != Some(&"@easyanticheat_eos") {
+            continue;
+        }
+        // Standard `/proc/net/unix` columns:
+        // Num RefCount Protocol Flags Type St Inode Path
+        // A listening socket has St == "01" (SS_UNCONNECTED) and Flags == "00010000" (SO_ACCEPTCON).
+        // Connected client sockets have St == "03" and must not be mistaken for a listener.
+        if cols.len() >= 7 {
+            if cols[5] == "01" {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_securityfs_mounted(root: &SysRoot) -> bool {
+    let sec_dir = root.path("/sys/kernel/security");
+    if fs::read_dir(&sec_dir).is_ok_and(|mut rd| rd.next().is_some()) {
+        return true;
+    }
+    read_small_text(&root.path("/proc/self/mountinfo"))
+        .or_else(|| read_small_text(&root.path("/proc/mounts")))
+        .is_some_and(|text| {
+            text.lines()
+                .any(|line| line.contains("/sys/kernel/security") && line.contains("securityfs"))
+        })
+}
+
 // ---------------------------------------------------------------------------
 // Internal read-only probe helpers
 // ---------------------------------------------------------------------------
@@ -1091,7 +1465,8 @@ fn detect_active_bootloader(
 
         let has_efi_grub = root.path(esp.join("EFI/debian/grubx64.efi")).is_file()
             || root.path(esp.join("EFI/BOOT/grubx64.efi")).is_file()
-            || root.path(esp.join("EFI/ubuntu/grubx64.efi")).is_file();
+            || root.path(esp.join("EFI/ubuntu/grubx64.efi")).is_file()
+            || root.path(esp.join("EFI/ubuntu/shimx64.efi")).is_file();
         if has_efi_grub {
             return ActiveBootloader::Grub;
         }
@@ -1178,6 +1553,10 @@ pub fn derive_eac_cmdline(
             || tok.starts_with("rootflags=")
             || tok.starts_with("rootfstype=")
             || tok == "quiet"
+            || matches!(
+                tok,
+                "init=/sbin/init" | "init=/lib/systemd/systemd" | "init=/usr/lib/systemd/systemd"
+            )
         {
             out.push(tok.to_owned());
         }
@@ -1205,6 +1584,18 @@ pub fn render_eac_loader_conf() -> String {
 }
 
 /// Renders `/boot/efi/loader/entries/cachyos-eac.conf` for the isolated CachyOS-signed
+/// `systemd-boot` chainload entry using the distro-specific title for `kind`.
+pub fn render_eac_loader_entry_for_distro(
+    kind: crate::distro::DistroKind,
+    eac_release: &str,
+    machine_id: &str,
+    cmdline: &str,
+) -> Result<String, String> {
+    let (title, _, _) = eac_boot_branding_for_distro(kind);
+    render_eac_loader_entry_with_title_and_sort_key(title, eac_release, machine_id, cmdline, None)
+}
+
+/// Renders `/boot/efi/loader/entries/cachyos-eac.conf` for the isolated CachyOS-signed
 /// `systemd-boot` chainload entry.
 pub fn render_eac_loader_entry(
     eac_release: &str,
@@ -1218,6 +1609,22 @@ pub fn render_eac_loader_entry(
 /// unified `systemd-boot` can order it alongside Debian kernels without overwriting user
 /// `loader.conf`.
 pub fn render_eac_loader_entry_with_sort_key(
+    eac_release: &str,
+    machine_id: &str,
+    cmdline: &str,
+    sort_key: Option<&str>,
+) -> Result<String, String> {
+    render_eac_loader_entry_with_title_and_sort_key(
+        "Debian (CachyOS EAC Linux v2)",
+        eac_release,
+        machine_id,
+        cmdline,
+        sort_key,
+    )
+}
+
+fn render_eac_loader_entry_with_title_and_sort_key(
+    title: &str,
     eac_release: &str,
     machine_id: &str,
     cmdline: &str,
@@ -1252,7 +1659,7 @@ pub fn render_eac_loader_entry_with_sort_key(
         None => String::new(),
     };
     Ok(format!(
-        "title   Debian (CachyOS EAC Linux v2)\n\
+        "title   {title}\n\
          version {eac_release}\n\
          {sort_key_line}\
          linux   /{mid}/linux-cachyos-eac/vmlinuz\n\
@@ -1291,18 +1698,22 @@ pub fn ensure_eac_appended_to_boot_order(
     Some(next.join(","))
 }
 
-/// Renders `/etc/grub.d/42_norse_eac_bootnext`:
+/// Renders `/etc/grub.d/42_norse_eac_bootnext` for `kind`:
 /// - On GRUB 2.16+ (`efibootnext.mod` present): emits native `insmod efibootnext; bootnext XXXX; reboot`.
 /// - On GRUB 2.12/2.14 (no `efibootnext.mod`): chains `/EFI/norse-eac/bootnext-eac.efi` which sets
 ///   UEFI `BootNext = XXXX` and calls `RT->ResetSystem(EfiResetCold)` (wiping TPM2 PCR 0-15).
 /// Strictly omits `savedefault` so `GRUB_SAVEDEFAULT=true` never loops back into EAC.
-pub fn render_grub_eac_bootnext_script(eac_bootnum: &str) -> Result<String, String> {
+pub fn render_grub_eac_bootnext_script_for_distro(
+    kind: crate::distro::DistroKind,
+    eac_bootnum: &str,
+) -> Result<String, String> {
     let normalized = eac_bootnum.trim().to_ascii_uppercase();
     if normalized.len() != 4 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
             "invalid 4-hex UEFI BootNum for GRUB efibootnext script: {eac_bootnum:?}"
         ));
     }
+    let (_, menu_title, menu_classes) = eac_boot_branding_for_distro(kind);
     Ok(format!(
         "\
 #!/bin/sh
@@ -1311,15 +1722,15 @@ set -eu
 # Never emits savedefault so GRUB_SAVEDEFAULT=true always returns to the daily kernel next boot.
 if [ -f /boot/grub/x86_64-efi/efibootnext.mod ]; then
 cat <<'EOF'
-menuentry 'Debian (Easy Anti-Cheat)' --class debian --class gnu-linux --id 'norse-cachyos-eac-bootnext' {{
+menuentry '{menu_title}' {menu_classes} --id 'norse-cachyos-eac-bootnext' {{
     insmod efibootnext
     bootnext {normalized}
     reboot
 }}
 EOF
-elif [ -f /boot/efi/EFI/norse-eac/bootnext-eac.efi ]; then
+elif [ -f /boot/efi/EFI/norse-eac/bootnext-eac.efi ] || [ -f /efi/EFI/norse-eac/bootnext-eac.efi ]; then
 cat <<'EOF'
-menuentry 'Debian (Easy Anti-Cheat)' --class debian --class gnu-linux --id 'norse-cachyos-eac-bootnext' {{
+menuentry '{menu_title}' {menu_classes} --id 'norse-cachyos-eac-bootnext' {{
     insmod part_gpt
     insmod fat
     insmod chain
@@ -1330,6 +1741,11 @@ EOF
 fi
 "
     ))
+}
+
+/// Renders `/etc/grub.d/42_norse_eac_bootnext` using Debian defaults.
+pub fn render_grub_eac_bootnext_script(eac_bootnum: &str) -> Result<String, String> {
+    render_grub_eac_bootnext_script_for_distro(crate::distro::DistroKind::Debian, eac_bootnum)
 }
 
 const TRAMPOLINE_MARKER_PREFIX: &[u8] = b"NORSE_EAC_BOOTNEXT_V1:";
@@ -1630,8 +2046,11 @@ pub fn audit_eac_grub_bootnext(root: &SysRoot) -> EacGrubBootnextAudit {
     let script_path = root.path(EAC_GRUB_BOOTNEXT_SCRIPT_PATH);
     let script_text = fs::read_to_string(&script_path).ok();
     let trampoline_path = root.path(EAC_TRAMPOLINE_HOST_PATH);
-    let esp_readable = fs::read_dir(root.path("/boot/efi")).is_ok();
-    let trampoline_bytes = fs::read(&trampoline_path).ok();
+    let esp_readable = fs::read_dir(root.path("/boot/efi")).is_ok()
+        || fs::read_dir(root.path("/efi")).is_ok();
+    let trampoline_bytes = fs::read(&trampoline_path)
+        .or_else(|_| fs::read(root.path("/efi").join(EAC_TRAMPOLINE_ESP_REL)))
+        .ok();
 
     if native_216_capable {
         let mut reasons = Vec::new();
@@ -1798,18 +2217,33 @@ case \"$KVER\" in
     *cachyos-eac*) ;;
     *) exit 0 ;;
 esac
-[ -r /etc/machine-id ] || exit 0
-MACHINE_ID=\"$(tr -d '[:space:]' < /etc/machine-id)\"
+MACHINE_ID=\"\"
+if [ -r /etc/machine-id ]; then
+    MACHINE_ID=\"$(tr -d '[:space:]' < /etc/machine-id)\"
+elif [ -r /var/lib/dbus/machine-id ]; then
+    MACHINE_ID=\"$(tr -d '[:space:]' < /var/lib/dbus/machine-id)\"
+fi
 [ -n \"$MACHINE_ID\" ] || exit 0
-ESP=\"/boot/efi\"
+ESP=\"\"
+for cand in /boot/efi /efi; do
+    if [ -f \"$cand/$MACHINE_ID/linux-cachyos-eac/vmlinuz\" ]; then
+        ESP=\"$cand\"
+        break
+    fi
+done
+[ -n \"$ESP\" ] || exit 0
 DEST_DIR=\"$ESP/$MACHINE_ID/linux-cachyos-eac\"
 [ -f \"$DEST_DIR/vmlinuz\" ] || exit 0
-VMLINUZ=\"/boot/vmlinuz-$KVER\"
+VMLINUZ=\"/usr/lib/modules/$KVER/vmlinuz\"
+if [ ! -f \"$VMLINUZ\" ]; then
+    VMLINUZ=\"/boot/vmlinuz-$KVER\"
+fi
 [ -f \"$VMLINUZ\" ] || exit 0
 [ -f \"$INITRD\" ] || exit 0
 CA=\"/usr/share/norse-eac/cachyos-eac-ca.crt\"
 if [ -f \"$CA\" ] && command -v sbverify >/dev/null 2>&1; then
     sbverify --cert \"$CA\" \"$VMLINUZ\" >/dev/null 2>&1 || exit 0
+    [ \"$(sbverify --list \"$VMLINUZ\" 2>/dev/null | grep -c '^signature ' || true)\" -eq 1 ] || exit 0
 fi
 cp -f \"$VMLINUZ\" \"$DEST_DIR/vmlinuz.new\" && mv -f \"$DEST_DIR/vmlinuz.new\" \"$DEST_DIR/vmlinuz\"
 cp -f \"$INITRD\" \"$DEST_DIR/initramfs.new\" && mv -f \"$DEST_DIR/initramfs.new\" \"$DEST_DIR/initramfs\"
@@ -1831,6 +2265,589 @@ pub fn render_eac_grub_order_dropin(non_eac_vmlinuz_path: &str) -> Result<String
         "# Managed by debian-update (keep daily GRUB off linux-cachyos-eac)\n\
          GRUB_TOP_LEVEL=\"{trimmed}\"\n"
     ))
+}
+
+/// Renders `/usr/libexec/norse-eac/norse-eac-activate`, a persistent multi-session Python 3 (`-I`)
+/// socket activator for Epic's unmodified `/usr/local/bin/easyanticheat_eos` on non-systemd hosts.
+///
+/// Guarantees:
+/// * `#!/usr/bin/python3 -I` (isolated mode: ignores `PYTHON*` env vars and user site-packages)
+/// * 0 idle wakeups via blocking `select.select()` on the abstract `@easyanticheat_eos` socket
+/// * Strict root ownership and non-group/world-writable permission checks before `execve`
+/// * `SO_PASSCRED` `SCM_CREDENTIALS` `sender_pid == child_pid` verification on `NOTIFY_SOCKET`
+/// * `PR_SET_PDEATHSIG(SIGKILL)` so the EAC daemon cannot outlive the activator
+/// * `StartLimitBurst=20` per `10s` sliding window matching upstream `easyanticheat_eos.service`
+#[must_use]
+pub fn render_norse_eac_activate_py() -> String {
+    r#"#!/usr/bin/python3 -I
+# Managed by debian-update (Norse Easy Anti-Cheat Linux v2 non-systemd socket activator)
+import collections
+import ctypes
+import errno
+import os
+import select
+import signal
+import socket
+import stat
+import struct
+import sys
+import time
+
+DAEMON_PATH = "/usr/local/bin/easyanticheat_eos"
+LIBEXEC_DIR = "/usr/libexec/norse-eac"
+BIN_DIR = "/usr/libexec/norse-eac/bin"
+LIB_DIR = "/usr/libexec/norse-eac/lib"
+LIBSYSTEMD_SYMLINK = "/usr/libexec/norse-eac/lib/libsystemd.so.0"
+NOTIFY_DIR = "/run/norse-eac-notify"
+NOTIFY_PATH = "/run/norse-eac-notify/notify"
+ABSTRACT_SOCKET = "\0easyanticheat_eos"
+LISTEN_FDNAMES = "easyanticheat_eos.socket"
+
+START_LIMIT_INTERVAL_SEC = 10.0
+START_LIMIT_BURST = 20
+TIMEOUT_START_SEC = 10.0
+PR_SET_PDEATHSIG = 1
+SO_PASSCRED = getattr(socket, "SO_PASSCRED", 16)
+SCM_CREDENTIALS = getattr(socket, "SCM_CREDENTIALS", 2)
+
+
+def log(msg):
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    sys.stderr.write(f"[{ts}] norse-eac-activate: {msg}\n")
+    sys.stderr.flush()
+
+
+def verify_root_owned_dir(path):
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"{path} is not a directory")
+    if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+        raise PermissionError(f"{path} must be owned by root and not group/world-writable")
+
+
+def verify_root_owned_binary(path):
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise PermissionError(f"{path} must be a regular root-owned file (not a symlink)")
+    if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+        raise PermissionError(f"{path} must be owned by root and not group/world-writable")
+    if (st.st_mode & 0o111) == 0:
+        raise PermissionError(f"{path} is not executable")
+
+
+def has_private_libsystemd():
+    if not os.path.exists(LIBSYSTEMD_SYMLINK):
+        return False
+    try:
+        verify_root_owned_dir(LIBEXEC_DIR)
+        verify_root_owned_dir(LIB_DIR)
+        st = os.lstat(LIBSYSTEMD_SYMLINK)
+        if st.st_uid != 0:
+            return False
+        target_st = os.stat(LIBSYSTEMD_SYMLINK)
+        if target_st.st_uid != 0 or (target_st.st_mode & 0o022) != 0:
+            return False
+        return stat.S_ISREG(target_st.st_mode)
+    except OSError:
+        return False
+
+
+def create_notify_socket():
+    os.makedirs(NOTIFY_DIR, mode=0o700, exist_ok=True)
+    os.chmod(NOTIFY_DIR, 0o700)
+    try:
+        os.unlink(NOTIFY_PATH)
+    except FileNotFoundError:
+        pass
+    ns = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    ns.setsockopt(socket.SOL_SOCKET, SO_PASSCRED, 1)
+    ns.bind(NOTIFY_PATH)
+    os.chmod(NOTIFY_PATH, 0o600)
+    ns.setblocking(False)
+    return ns
+
+
+def wait_for_ready(notify_sock, child_pid):
+    deadline = time.monotonic() + TIMEOUT_START_SEC
+    cmsg_len = socket.CMSG_SPACE(struct.calcsize("iii"))
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            log(f"timeout waiting for READY=1 from pid {child_pid}")
+            return False
+        # Check if child already exited.
+        pid, status = os.waitpid(child_pid, os.WNOHANG)
+        if pid == child_pid:
+            log(f"daemon pid {child_pid} exited before READY=1 (status={status})")
+            return False
+        rlist, _, _ = select.select([notify_sock], [], [], min(remaining, 0.25))
+        if not rlist:
+            continue
+        try:
+            data, ancdata, _, _ = notify_sock.recvmsg(4096, cmsg_len)
+        except BlockingIOError:
+            continue
+        sender_pid = None
+        for cmsg_level, cmsg_type, cmsg_data in ancdata:
+            if cmsg_level == socket.SOL_SOCKET and cmsg_type == SCM_CREDENTIALS:
+                if len(cmsg_data) >= struct.calcsize("iii"):
+                    sender_pid, _, _ = struct.unpack("iii", cmsg_data[: struct.calcsize("iii")])
+        if sender_pid != child_pid:
+            log(f"ignoring sd_notify from unexpected pid={sender_pid} (expected {child_pid})")
+            continue
+        text = data.decode("utf-8", errors="replace")
+        if "READY=1" in text.splitlines():
+            return True
+
+
+def spawn_daemon(listener_fd, use_private_lib):
+    pid = os.fork()
+    if pid != 0:
+        return pid
+
+    # Child process: set PR_SET_PDEATHSIG(SIGKILL) so daemon cannot outlive activator.
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+    except Exception:
+        pass
+
+    try:
+        devnull = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(devnull, 0)
+        if devnull > 2:
+            os.close(devnull)
+        if listener_fd != 3:
+            os.dup2(listener_fd, 3)
+        os.set_inheritable(3, True)
+        os.closerange(4, 65536)
+
+        env = {
+            "PATH": f"{BIN_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "LISTEN_PID": str(os.getpid()),
+            "LISTEN_FDS": "1",
+            "LISTEN_FDNAMES": LISTEN_FDNAMES,
+            "NOTIFY_SOCKET": NOTIFY_PATH,
+            "EAC_MODE_SERVICE": "1",
+        }
+        if use_private_lib:
+            env["LD_LIBRARY_PATH"] = LIB_DIR
+
+        os.execve(DAEMON_PATH, [DAEMON_PATH], env)
+    except Exception as exc:
+        sys.stderr.write(f"norse-eac-activate: execve failed: {exc}\n")
+        os._exit(127)
+
+
+def main():
+    if os.geteuid() != 0:
+        log("must run as root")
+        return 1
+
+    try:
+        verify_root_owned_dir(LIBEXEC_DIR)
+    except PermissionError as exc:
+        log(f"security pre-flight failed: {exc}")
+        return 1
+
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    stop_requested = False
+
+    def handle_signal(_signum, _frame):
+        nonlocal stop_requested
+        stop_requested = True
+        try:
+            os.write(wake_w, b"x")
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        listener.bind(ABSTRACT_SOCKET)
+        listener.listen(16)
+        listener.setblocking(False)
+    except OSError as exc:
+        log(f"failed to bind @easyanticheat_eos: {exc}")
+        return 1
+
+    log("listening on @easyanticheat_eos (0 idle wakeups)")
+    start_times = collections.deque()
+
+    try:
+        while not stop_requested:
+            try:
+                rlist, _, _ = select.select([listener, wake_r], [], [], None)
+            except InterruptedError:
+                continue
+            if wake_r in rlist or stop_requested:
+                break
+            if listener not in rlist:
+                continue
+
+            now = time.monotonic()
+            while start_times and (now - start_times[0]) > START_LIMIT_INTERVAL_SEC:
+                start_times.popleft()
+            if len(start_times) >= START_LIMIT_BURST:
+                log("StartLimitBurst (20 per 10s) reached; pausing 2s")
+                time.sleep(2.0)
+                continue
+
+            if not os.path.exists(DAEMON_PATH):
+                log(f"{DAEMON_PATH} not installed yet; draining connection")
+                try:
+                    conn, _ = listener.accept()
+                    conn.close()
+                except OSError:
+                    pass
+                time.sleep(0.5)
+                continue
+
+            try:
+                verify_root_owned_dir(LIBEXEC_DIR)
+                verify_root_owned_binary(DAEMON_PATH)
+            except PermissionError as exc:
+                log(f"refusing to activate daemon: {exc}")
+                try:
+                    conn, _ = listener.accept()
+                    conn.close()
+                except OSError:
+                    pass
+                time.sleep(1.0)
+                continue
+
+            start_times.append(now)
+            notify_sock = None
+            try:
+                notify_sock = create_notify_socket()
+                use_private_lib = has_private_libsystemd()
+                child_pid = spawn_daemon(listener.fileno(), use_private_lib)
+                wait_for_ready(notify_sock, child_pid)
+                # Wait for the active game session to finish and the daemon to exit.
+                while True:
+                    try:
+                        pid, _ = os.waitpid(child_pid, 0)
+                        if pid == child_pid:
+                            break
+                    except InterruptedError:
+                        if stop_requested:
+                            try:
+                                os.kill(child_pid, signal.SIGTERM)
+                            except OSError:
+                                pass
+            except OSError as exc:
+                if exc.errno != errno.ECHILD:
+                    log(f"activation error: {exc}")
+            finally:
+                if notify_sock is not None:
+                    notify_sock.close()
+                try:
+                    os.unlink(NOTIFY_PATH)
+                except FileNotFoundError:
+                    pass
+    finally:
+        listener.close()
+        os.close(wake_r)
+        os.close(wake_w)
+        try:
+            os.unlink(NOTIFY_PATH)
+        except FileNotFoundError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"#
+    .to_owned()
+}
+
+/// Renders `/usr/libexec/norse-eac/bin/systemctl`, a strictly scoped non-systemd adapter
+/// kept OFF global `PATH` that accepts ONLY `easyanticheat_eos.{socket,service,*}` units
+/// (plus `--version` and `daemon-reload`) and rejects all other units with exit code 2 + syslog.
+#[must_use]
+pub fn render_norse_eac_systemctl_sh() -> String {
+    r#"#!/bin/sh
+set -eu
+# Managed by debian-update (Scoped non-systemd systemctl adapter for Easy Anti-Cheat v2)
+# Strictly scoped to easyanticheat_eos.{socket,service,*}; never installed on global PATH.
+
+INIT_SCRIPT="/etc/init.d/norse-eac-service"
+QUIET=0
+
+log_refusal() {
+    if command -v logger >/dev/null 2>&1; then
+        logger -t norse-eac-systemctl "refused unsupported invocation: $*" || true
+    fi
+    if [ "$QUIET" -eq 0 ]; then
+        echo "norse-eac-systemctl: unsupported unit or action: $*" >&2
+    fi
+    exit 2
+}
+
+is_eac_socket_listening() {
+    [ -r /proc/net/unix ] && awk '$NF == "@easyanticheat_eos" && ($6 == "01" || NF < 7) { found=1 } END { exit(found ? 0 : 1) }' /proc/net/unix
+}
+
+is_allowed_unit() {
+    case "$1" in
+        easyanticheat_eos.socket|easyanticheat_eos.service|easyanticheat_eos.\*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+ACTION=""
+UNIT=""
+RAW_ARGS="$*"
+
+for arg in "$@"; do
+    case "$arg" in
+        --version)
+            echo "systemd 255 (norse-eac non-systemd socket adapter)"
+            echo "+PAM +AUDIT +SELINUX -SYSTEMD-PID1"
+            exit 0
+            ;;
+        --quiet|-q)
+            QUIET=1
+            ;;
+        --no-pager|--full|--no-block|--now|--system)
+            ;;
+        -*)
+            log_refusal "$RAW_ARGS"
+            ;;
+        *)
+            if [ -z "$ACTION" ]; then
+                ACTION="$arg"
+            elif [ -z "$UNIT" ]; then
+                UNIT="$arg"
+            else
+                log_refusal "$RAW_ARGS"
+            fi
+            ;;
+    esac
+done
+
+case "$ACTION" in
+    daemon-reload)
+        if [ -f /usr/lib/systemd/system/easyanticheat_eos.socket ] && ! is_eac_socket_listening; then
+            [ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" start >/dev/null 2>&1 || true
+        fi
+        exit 0
+        ;;
+    start)
+        [ -n "$UNIT" ] && is_allowed_unit "$UNIT" || log_refusal "$RAW_ARGS"
+        if [ "$UNIT" = "easyanticheat_eos.socket" ] || [ "$UNIT" = "easyanticheat_eos.*" ]; then
+            [ -x "$INIT_SCRIPT" ] || exit 1
+            "$INIT_SCRIPT" start >/dev/null 2>&1 || true
+            i=0
+            while [ "$i" -lt 40 ]; do
+                if is_eac_socket_listening; then
+                    exit 0
+                fi
+                sleep 0.25
+                i=$((i + 1))
+            done
+            exit 1
+        fi
+        # easyanticheat_eos.service is socket-activated on demand.
+        exit 0
+        ;;
+    stop)
+        [ -n "$UNIT" ] && is_allowed_unit "$UNIT" || log_refusal "$RAW_ARGS"
+        [ -x "$INIT_SCRIPT" ] || exit 0
+        if [ "$UNIT" = "easyanticheat_eos.service" ]; then
+            "$INIT_SCRIPT" stop-daemon-only >/dev/null 2>&1 || true
+            exit 0
+        fi
+        "$INIT_SCRIPT" stop >/dev/null 2>&1 || true
+        exit 0
+        ;;
+    restart)
+        [ -n "$UNIT" ] && is_allowed_unit "$UNIT" || log_refusal "$RAW_ARGS"
+        [ -x "$INIT_SCRIPT" ] || exit 1
+        if [ "$UNIT" = "easyanticheat_eos.service" ]; then
+            "$INIT_SCRIPT" stop-daemon-only >/dev/null 2>&1 || true
+            exit 0
+        fi
+        "$INIT_SCRIPT" restart >/dev/null 2>&1 || exit 1
+        exit 0
+        ;;
+    is-active|status)
+        [ -n "$UNIT" ] && is_allowed_unit "$UNIT" || log_refusal "$RAW_ARGS"
+        if [ "$UNIT" = "easyanticheat_eos.socket" ] || [ "$UNIT" = "easyanticheat_eos.*" ]; then
+            if is_eac_socket_listening; then
+                [ "$QUIET" -eq 0 ] && echo "active"
+                exit 0
+            fi
+            [ "$QUIET" -eq 0 ] && echo "inactive"
+            exit 3
+        fi
+        if pgrep -x easyanticheat_eos >/dev/null 2>&1; then
+            [ "$QUIET" -eq 0 ] && echo "active"
+            exit 0
+        fi
+        [ "$QUIET" -eq 0 ] && echo "inactive"
+        exit 3
+        ;;
+    enable)
+        [ -n "$UNIT" ] && is_allowed_unit "$UNIT" || log_refusal "$RAW_ARGS"
+        if command -v update-rc.d >/dev/null 2>&1 && [ -x "$INIT_SCRIPT" ]; then
+            update-rc.d norse-eac-service defaults >/dev/null 2>&1 || true
+        fi
+        exit 0
+        ;;
+    disable)
+        [ -n "$UNIT" ] && is_allowed_unit "$UNIT" || log_refusal "$RAW_ARGS"
+        if command -v update-rc.d >/dev/null 2>&1; then
+            update-rc.d -f norse-eac-service remove >/dev/null 2>&1 || true
+        fi
+        exit 0
+        ;;
+    is-enabled)
+        [ -n "$UNIT" ] && is_allowed_unit "$UNIT" || log_refusal "$RAW_ARGS"
+        if [ -x "$INIT_SCRIPT" ]; then
+            [ "$QUIET" -eq 0 ] && echo "enabled"
+            exit 0
+        fi
+        [ "$QUIET" -eq 0 ] && echo "disabled"
+        exit 1
+        ;;
+    *)
+        log_refusal "$RAW_ARGS"
+        ;;
+esac
+"#
+    .to_owned()
+}
+
+/// Renders `/usr/libexec/norse-eac/bin/systemd-run`, a scoped diagnostic stub that logs
+/// any unexpected `systemd-run` invocation to syslog and exits with status 1.
+#[must_use]
+pub fn render_norse_eac_systemd_run_stub_sh() -> String {
+    r#"#!/bin/sh
+set -eu
+# Managed by debian-update (Diagnostic stub for Easy Anti-Cheat v2 non-systemd adapter)
+if command -v logger >/dev/null 2>&1; then
+    logger -t norse-eac-systemd-run "systemd-run is not supported on non-systemd EAC adapter: $*" || true
+fi
+echo "norse-eac-systemd-run: systemd-run is unsupported on non-systemd hosts (logged to syslog)." >&2
+exit 1
+"#
+    .to_owned()
+}
+
+/// Renders `/etc/init.d/norse-eac-service`, an LSB SysVinit script for MX Linux 25 / Devuan.
+///
+/// Includes:
+/// * Dual-init guard (`if [ -d /run/systemd/system ]; then exit 0; fi`) so MX Linux 25 hosts
+///   booted under systemd never collide with real `systemd` on `@easyanticheat_eos`.
+/// * `ensure_eac_kernel_mounts_and_dirs` for `securityfs`, `efivarfs`, `bpffs` (mode 0700),
+///   and vendor directories expected by `easyanticheat_eos_setup`.
+/// * `stop-daemon-only` mode to terminate an active `easyanticheat_eos` daemon without closing
+///   the listening `@easyanticheat_eos` socket.
+#[must_use]
+pub fn render_norse_eac_sysvinit_script() -> String {
+    r#"#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          norse-eac-service easyanticheat_eos
+# Required-Start:    $local_fs $syslog elogind dbus
+# Required-Stop:     $local_fs $syslog
+# Should-Start:      udev
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Norse Easy Anti-Cheat Linux v2 socket activator (non-systemd)
+# Description:       Holds @easyanticheat_eos SOCK_SEQPACKET socket with 0 idle wakeups
+#                    and activates /usr/local/bin/easyanticheat_eos on game launch.
+### END INIT INFO
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# Dual-init guard: never run if booted under real systemd PID 1 (e.g. MX Linux 25 systemd boot).
+if [ -d /run/systemd/system ]; then
+    exit 0
+fi
+
+DAEMON="/usr/libexec/norse-eac/norse-eac-activate"
+PIDFILE="/run/norse-eac-activate.pid"
+LOGFILE="/var/log/norse-eac-service.log"
+
+[ -x "$DAEMON" ] || exit 0
+if [ -r /lib/lsb/init-functions ]; then
+    . /lib/lsb/init-functions
+else
+    log_daemon_msg() { echo "$*"; }
+    log_end_msg() { return "${1:-0}"; }
+fi
+
+ensure_eac_kernel_mounts_and_dirs() {
+    # 1. securityfs (/sys/kernel/security) — required for lockdown, bpf LSM, and TPM0 event log
+    if [ -d /sys/kernel/security ] && ! mountpoint -q /sys/kernel/security 2>/dev/null; then
+        mount -t securityfs securityfs /sys/kernel/security 2>/dev/null || true
+    fi
+    # 2. efivarfs (/sys/firmware/efi/efivars) — required for SecureBoot / db attestation
+    if [ -d /sys/firmware/efi/efivars ] && ! mountpoint -q /sys/firmware/efi/efivars 2>/dev/null; then
+        mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null || true
+    fi
+    # 3. bpffs (/sys/fs/bpf) — mounted 0700 root-only for eBPF parity with systemd hosts
+    if [ -d /sys/fs/bpf ] && ! mountpoint -q /sys/fs/bpf 2>/dev/null; then
+        mount -t bpf -o mode=0700 bpf /sys/fs/bpf 2>/dev/null || true
+    fi
+    # 4. Vendor unit target dirs expected by easyanticheat_eos_setup install standalone
+    install -d -o root -g root -m 0755 /usr/local/bin /usr/lib/systemd/system/sockets.target.d
+}
+
+case "${1:-}" in
+    start)
+        log_daemon_msg "Starting Easy Anti-Cheat socket activator" "norse-eac-service"
+        ensure_eac_kernel_mounts_and_dirs
+        touch "$LOGFILE" && chmod 0600 "$LOGFILE"
+        start-stop-daemon --start --quiet --oknodo --background \
+            --make-pidfile --pidfile "$PIDFILE" \
+            --startas /bin/sh -- -c "exec \"$DAEMON\" >>\"$LOGFILE\" 2>&1"
+        log_end_msg $?
+        ;;
+    stop)
+        log_daemon_msg "Stopping Easy Anti-Cheat socket activator" "norse-eac-service"
+        start-stop-daemon --stop --quiet --oknodo --retry=TERM/35/KILL/5 --pidfile "$PIDFILE"
+        rm -f "$PIDFILE"
+        pkill -TERM -x -f "/usr/local/bin/easyanticheat_eos" 2>/dev/null || true
+        log_end_msg 0
+        ;;
+    stop-daemon-only)
+        # Called by scoped systemctl --quiet stop easyanticheat_eos.service:
+        # terminates any active EAC daemon while keeping @easyanticheat_eos listening.
+        pkill -TERM -x -f "/usr/local/bin/easyanticheat_eos" 2>/dev/null || true
+        ;;
+    restart|force-reload)
+        "$0" stop
+        "$0" start
+        ;;
+    status)
+        if command -v status_of_proc >/dev/null 2>&1; then
+            status_of_proc -p "$PIDFILE" /usr/bin/python3 "norse-eac-service" && exit 0 || exit $?
+        fi
+        if [ -r "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+            echo "norse-eac-service is running"
+            exit 0
+        fi
+        echo "norse-eac-service is not running"
+        exit 3
+        ;;
+    *)
+        echo "Usage: /etc/init.d/norse-eac-service {start|stop|stop-daemon-only|restart|status}" >&2
+        exit 2
+        ;;
+esac
+"#
+    .to_owned()
 }
 
 /// Decodes the first `-----BEGIN CERTIFICATE-----` ... `-----END CERTIFICATE-----` PEM block
@@ -2093,7 +3110,7 @@ pub fn find_eac_bootnum_for_esp(stdout: &str, esp_partuuid: Option<&str>) -> Opt
             continue;
         }
 
-        if lower.contains("debian") {
+        if lower.contains("debian") || lower.contains("ubuntu") || lower.contains("linux mint") {
             return Some(bootnum);
         }
         if fallback.is_none() {
@@ -2228,43 +3245,41 @@ fn read_dpkg_nvidia_version(root: &SysRoot) -> Option<String> {
     let mut current_pkg: Option<&str> = None;
     let mut installed = false;
     let mut version: Option<&str> = None;
+    let mut arch: Option<&str> = None;
+    let mut packages = Vec::new();
 
     for line in text.lines().chain(std::iter::once("")) {
         if line.trim().is_empty() {
             if installed
                 && let (Some(pkg), Some(ver)) = (current_pkg, version)
-                && matches!(
-                    pkg,
-                    "nvidia-driver"
-                        | "nvidia-open"
-                        | "nvidia-utils"
-                        | "cachyos-nvidia-userspace-norse"
-                )
             {
-                return Some(extract_upstream_nvidia_ver(ver));
+                packages.push(crate::dpkg::Package {
+                    name: pkg.to_owned(),
+                    version: ver.to_owned(),
+                    arch: arch.unwrap_or_default().to_owned(),
+                    status: "ii ".to_owned(),
+                    source: String::new(),
+                });
             }
             current_pkg = None;
             installed = false;
             version = None;
+            arch = None;
             continue;
         }
         if let Some(pkg) = line.strip_prefix("Package: ") {
             current_pkg = Some(pkg.trim());
         } else if let Some(st) = line.strip_prefix("Status: ") {
-            installed = st.contains("install ok installed");
+            let mut parts = st.split_whitespace();
+            let _want = parts.next();
+            installed = parts.next() == Some("ok") && parts.next() == Some("installed");
         } else if let Some(ver) = line.strip_prefix("Version: ") {
             version = Some(ver.trim());
+        } else if let Some(a) = line.strip_prefix("Architecture: ") {
+            arch = Some(a.trim());
         }
     }
-    None
-}
-
-fn extract_upstream_nvidia_ver(deb_ver: &str) -> String {
-    let no_epoch = deb_ver.split_once(':').map_or(deb_ver, |(_, rest)| rest);
-    no_epoch
-        .split_once('-')
-        .map_or(no_epoch, |(upstream, _)| upstream)
-        .to_owned()
+    nvidia::detect_nvidia_userspace_version(&packages)
 }
 
 fn classify_nvidia_branch(version: Option<&str>) -> EacNvidiaBranch {
@@ -2303,11 +3318,29 @@ fn probe_eac_nvidia_module_version(
 }
 
 fn detect_unguarded_signing_hook(root: &SysRoot) -> bool {
-    let hook = root.path("/etc/kernel/postinst.d/zz-sbctl");
-    let Some(text) = read_small_text(&hook) else {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = root.path("/etc/kernel/postinst.d");
+    let Ok(entries) = fs::read_dir(&dir) else {
         return false;
     };
-    text.contains("sbctl sign") && !text.contains("cachyos-eac")
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || (meta.permissions().mode() & 0o111) == 0 {
+            continue;
+        }
+        let Some(text) = read_small_text(&path) else {
+            continue;
+        };
+        let calls_signer = text.contains("sbsign") || text.contains("sbctl sign");
+        if calls_signer && !text.contains("cachyos-eac") {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -2589,20 +3622,210 @@ mod tests {
     }
 
     #[test]
-    fn non_systemd_init_blocks_eac_readiness() {
+    fn non_systemd_init_plans_adapter_step_and_community_warning() {
         let (tmp, root, runner) = make_ready_root("eac-non-systemd");
         fs::remove_dir_all(tmp.path().join("run/systemd/system")).expect("rm systemd");
 
+        // Without adapter staged: NeedsSetup with stage-nonsystemd-eac-adapter step + Warn finding.
         let snap = probe_eac_readiness(&root, &runner);
         assert!(!snap.init_is_systemd);
+        assert_eq!(snap.init_runtime, EacInitRuntime::NonSystemdNeedsAdapter);
+        assert!(snap.securityfs_mounted);
+        assert!(!snap.eac_socket_listening);
+        assert!(!snap.eac_daemon_installed);
+        assert!(can_stage_nonsystemd_eac_adapter(&snap).is_ok());
 
         let plan = plan_eac_setup(&snap);
-        assert_eq!(plan.verdict, EacVerdict::Blocked);
+        assert_eq!(plan.verdict, EacVerdict::NeedsSetup);
+        assert!(plan.findings.iter().any(|f| {
+            f.kind == EacFindingKind::NonSystemdInitAdapter
+                && f.severity == EacFindingSeverity::Warn
+                && f.summary.contains("v0.1.7")
+        }));
         assert!(
-            plan.findings
+            plan.steps
                 .iter()
-                .any(|f| f.kind == EacFindingKind::NonSystemdInitBlocker)
+                .any(|s| s.id == "stage-nonsystemd-eac-adapter" && s.automated)
         );
+
+        // Once adapter files, socket listener, and daemon are present: Ready (with honest Warn).
+        write(&root, NORSE_EAC_SYSVINIT_PATH, b"#!/bin/sh\n");
+        write(&root, NORSE_EAC_ACTIVATE_PATH, b"#!/usr/bin/python3 -I\n");
+        write(&root, EPIC_EAC_DAEMON_PATH, b"ELF");
+        write(
+            &root,
+            "/proc/net/unix",
+            b"Num       RefCount Protocol Flags    Type St Inode Path\n\
+              0000000000000000: 00000002 00000000 00010000 0005 01 12345 @easyanticheat_eos\n",
+        );
+
+        let ready_snap = probe_eac_readiness(&root, &runner);
+        assert_eq!(
+            ready_snap.init_runtime,
+            EacInitRuntime::NonSystemdAdapterReady
+        );
+        assert!(ready_snap.eac_socket_listening);
+        assert!(ready_snap.eac_daemon_installed);
+
+        let ready_plan = plan_eac_setup(&ready_snap);
+        assert_eq!(ready_plan.verdict, EacVerdict::Ready);
+        assert!(
+            !ready_plan
+                .steps
+                .iter()
+                .any(|s| s.id == "stage-nonsystemd-eac-adapter")
+        );
+        assert!(ready_plan.findings.iter().any(|f| {
+            f.kind == EacFindingKind::NonSystemdInitAdapter
+                && f.severity == EacFindingSeverity::Warn
+        }));
+    }
+
+    #[test]
+    fn can_stage_nonsystemd_eac_adapter_fails_closed_on_all_guardrails() {
+        let (tmp, root, runner) = make_ready_root("eac-gate");
+        // Systemd host must be rejected.
+        let systemd_snap = probe_eac_readiness(&root, &runner);
+        assert_eq!(systemd_snap.init_runtime, EacInitRuntime::SystemdNative);
+        assert!(can_stage_nonsystemd_eac_adapter(&systemd_snap).is_err());
+
+        // Non-systemd UEFI host passes.
+        fs::remove_dir_all(tmp.path().join("run/systemd/system")).expect("rm systemd");
+        let base_snap = probe_eac_readiness(&root, &runner);
+        assert!(can_stage_nonsystemd_eac_adapter(&base_snap).is_ok());
+
+        // Non-UEFI fails closed.
+        let mut non_uefi = base_snap.clone();
+        non_uefi.uefi_booted = false;
+        assert!(can_stage_nonsystemd_eac_adapter(&non_uefi).is_err());
+
+        // Signature overwrite risk fails closed.
+        let mut sig_risk = base_snap.clone();
+        sig_risk.signature_overwrite_risk = true;
+        assert!(can_stage_nonsystemd_eac_adapter(&sig_risk).is_err());
+
+        // Unsupported bootloader fails closed.
+        let mut bad_bl = base_snap.clone();
+        bad_bl.bootloader_tier = BootloaderTier::Unsupported;
+        assert!(can_stage_nonsystemd_eac_adapter(&bad_bl).is_err());
+
+        // Legacy NVIDIA GPU fails closed.
+        let mut legacy_nv = base_snap.clone();
+        legacy_nv.nvidia_gpu_present = true;
+        legacy_nv.nvidia_gpu_branch = Some(EacNvidiaBranch::UnsupportedLegacy);
+        assert!(can_stage_nonsystemd_eac_adapter(&legacy_nv).is_err());
+
+        // Low ESP space fails closed.
+        let mut low_esp = base_snap;
+        low_esp.esp_free_mb = Some(MIN_EAC_ESP_FREE_MB - 1);
+        assert!(can_stage_nonsystemd_eac_adapter(&low_esp).is_err());
+    }
+
+    #[test]
+    fn probe_securityfs_unmounted_and_machine_id_fallback() {
+        let tmp = TempDir::new("eac-secfs-mid").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+        fs::create_dir_all(root.path("/sys/kernel/security")).expect("mkdir security");
+        let runner = FakeRunner::new();
+
+        let snap = probe_eac_readiness(&root, &runner);
+        assert!(!snap.securityfs_mounted);
+        let plan = plan_eac_setup(&snap);
+        assert!(plan.steps.iter().any(|s| s.id == "mount-securityfs"));
+
+        // Machine-id fallback to /var/lib/dbus/machine-id
+        assert_eq!(read_machine_id(&root), None);
+        write(
+            &root,
+            "/var/lib/dbus/machine-id",
+            b"abcdef0123456789abcdef0123456789\n",
+        );
+        assert_eq!(
+            read_machine_id(&root).as_deref(),
+            Some("abcdef0123456789abcdef0123456789")
+        );
+        // /etc/machine-id takes precedence when present.
+        write(
+            &root,
+            "/etc/machine-id",
+            b"0123456789abcdef0123456789abcdef\n",
+        );
+        assert_eq!(
+            read_machine_id(&root).as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+
+        // Connected client socket (St=03) must not count as a listening socket.
+        write(
+            &root,
+            "/proc/net/unix",
+            b"Num       RefCount Protocol Flags    Type St Inode Path\n\
+              0000000000000000: 00000002 00000000 00000000 0005 03 99999 @easyanticheat_eos\n",
+        );
+        assert!(!is_eac_socket_listening(&root));
+    }
+
+    #[test]
+    fn derive_eac_cmdline_preserves_only_validated_init_tokens() {
+        let sysv = derive_eac_cmdline("root=UUID=1111 ro init=/sbin/init quiet", false, false);
+        assert!(sysv.contains("init=/sbin/init"));
+
+        let sd_lib = derive_eac_cmdline(
+            "root=UUID=1111 ro init=/lib/systemd/systemd quiet",
+            false,
+            false,
+        );
+        assert!(sd_lib.contains("init=/lib/systemd/systemd"));
+
+        let sd_usr = derive_eac_cmdline(
+            "root=UUID=1111 ro init=/usr/lib/systemd/systemd quiet",
+            false,
+            false,
+        );
+        assert!(sd_usr.contains("init=/usr/lib/systemd/systemd"));
+
+        let untrusted = derive_eac_cmdline("root=UUID=1111 ro init=/bin/sh quiet", false, false);
+        assert!(!untrusted.contains("init=/bin/sh"));
+    }
+
+    #[test]
+    fn render_nonsystemd_eac_adapter_scripts_meet_security_invariants() {
+        let py = render_norse_eac_activate_py();
+        assert!(py.starts_with("#!/usr/bin/python3 -I\n"));
+        assert!(py.contains("select.select([listener, wake_r], [], [], None)"));
+        assert!(py.contains("SO_PASSCRED"));
+        assert!(py.contains("sender_pid != child_pid"));
+        assert!(py.contains("PR_SET_PDEATHSIG"));
+        assert!(py.contains("START_LIMIT_BURST = 20"));
+        assert!(py.contains("START_LIMIT_INTERVAL_SEC = 10.0"));
+        assert!(py.contains("st.st_uid != 0 or (st.st_mode & 0o022) != 0"));
+        assert!(py.contains("SOCK_SEQPACKET"));
+        assert!(py.contains(r#""\0easyanticheat_eos""#));
+
+        let ctl = render_norse_eac_systemctl_sh();
+        assert!(ctl.starts_with("#!/bin/sh\nset -eu\n"));
+        assert!(ctl.contains("easyanticheat_eos.socket|easyanticheat_eos.service|easyanticheat_eos.\\*"));
+        assert!(ctl.contains("logger -t norse-eac-systemctl"));
+        assert!(ctl.contains("exit 2"));
+        assert!(ctl.contains("stop-daemon-only"));
+
+        let sd_run = render_norse_eac_systemd_run_stub_sh();
+        assert!(sd_run.starts_with("#!/bin/sh\nset -eu\n"));
+        assert!(sd_run.contains("logger -t norse-eac-systemd-run"));
+        assert!(sd_run.contains("exit 1"));
+
+        let initd = render_norse_eac_sysvinit_script();
+        assert!(initd.starts_with("#!/bin/sh\n### BEGIN INIT INFO\n"));
+        assert!(initd.contains("if [ -d /run/systemd/system ]; then\n    exit 0\nfi"));
+        assert!(initd.contains("ensure_eac_kernel_mounts_and_dirs"));
+        assert!(initd.contains("mount -t securityfs"));
+        assert!(initd.contains("mount -t efivarfs"));
+        assert!(initd.contains("mount -t bpf -o mode=0700"));
+        assert!(initd.contains("stop-daemon-only)"));
+        assert!(initd.contains("/usr/lib/systemd/system/sockets.target.d"));
+
+        let hook = render_eac_initramfs_post_hook();
+        assert!(hook.contains("/var/lib/dbus/machine-id"));
     }
 
     #[test]
@@ -2761,6 +3984,8 @@ mod tests {
         assert!(hook.starts_with("#!/bin/sh\nset -eu\n"));
         assert!(hook.contains("*cachyos-eac*"));
         assert!(hook.contains("DEST_DIR=\"$ESP/$MACHINE_ID/linux-cachyos-eac\""));
+        assert!(hook.contains("VMLINUZ=\"/usr/lib/modules/$KVER/vmlinuz\""));
+        assert!(hook.contains("grep -c '^signature '"));
 
         let grub_dropin =
             render_eac_grub_order_dropin("/boot/vmlinuz-7.3.3+deb14-amd64").expect("render dropin");
@@ -2779,6 +4004,77 @@ Boot0007* CachyOS EAC\tHD(1,GPT,bbb)/File(\\EFI\\cachyos-eac\\systemd-bootx64.ef
             Some("0007")
         );
         assert_eq!(find_eac_bootnum_from_efibootmgr("Boot0003* debian\n"), None);
+
+        // Ubuntu shimx64.efi detection + distro-aware labels / scripts / dpkg nvidia version.
+        let esp_tmp = TempDir::new("eac-ubuntu-detect").expect("tmp");
+        let esp_root = SysRoot::at(esp_tmp.path());
+        write(&esp_root, "/boot/efi/EFI/ubuntu/shimx64.efi", b"MZ");
+        assert_eq!(
+            detect_active_bootloader(&esp_root, Some(Path::new("/boot/efi")), true),
+            ActiveBootloader::Grub
+        );
+        assert_eq!(
+            eac_uefi_label_for_distro(crate::distro::DistroKind::Ubuntu),
+            "Ubuntu CachyOS EAC"
+        );
+        assert_eq!(
+            eac_uefi_label_for_distro(crate::distro::DistroKind::Zorin),
+            "Ubuntu CachyOS EAC"
+        );
+        assert_eq!(
+            eac_uefi_label_for_distro(crate::distro::DistroKind::LinuxMint),
+            "Linux Mint CachyOS EAC"
+        );
+        assert_eq!(
+            eac_uefi_label_for_distro(crate::distro::DistroKind::Debian),
+            "Debian CachyOS EAC"
+        );
+        let u_entry = render_eac_loader_entry_for_distro(
+            crate::distro::DistroKind::Ubuntu,
+            "6.18.0-2-cachyos-eac",
+            "0123456789abcdef0123456789abcdef",
+            "root=UUID=1234 ro lockdown=integrity",
+        )
+        .expect("ubuntu entry");
+        assert!(u_entry.contains("title   Ubuntu (CachyOS EAC Linux v2)"));
+        let u_script = render_grub_eac_bootnext_script_for_distro(
+            crate::distro::DistroKind::LinuxMint,
+            "000B",
+        )
+        .expect("mint script");
+        assert!(u_script.contains("menuentry 'Linux Mint (Easy Anti-Cheat)' --class linuxmint"));
+        assert!(u_script.contains("/efi/EFI/norse-eac/bootnext-eac.efi"));
+        assert!(hook.contains("for cand in /boot/efi /efi; do"));
+
+        write(
+            &esp_root,
+            "/var/lib/dpkg/status",
+            b"Package: nvidia-driver-550\nStatus: install ok installed\nVersion: 550.120-0ubuntu0.24.04.1\n\n",
+        );
+        assert_eq!(
+            read_dpkg_nvidia_version(&esp_root).as_deref(),
+            Some("550.120")
+        );
+
+        write(
+            &esp_root,
+            "/var/lib/dpkg/status",
+            b"Package: nvidia-driver-610-open\nStatus: install ok installed\nArchitecture: amd64\nVersion: 615.78.08-0ubuntu1.26.10.1\n\n\
+              Package: nvidia-driver-620-open\nStatus: install ok installed\nArchitecture: amd64\nVersion: 620.73.04-0ubuntu0.26.10.1\n\n\
+              Package: nvidia-utils-620\nStatus: install ok installed\nArchitecture: amd64\nVersion: 620.73.04-0ubuntu0.26.10.1\n\n",
+        );
+        assert_eq!(
+            read_dpkg_nvidia_version(&esp_root).as_deref(),
+            Some("620.73.04")
+        );
+        let ubuntu_efi = "\
+Boot0005* CachyOS EAC\tHD(1,GPT,11111111-1111-1111-1111-111111111111)/\\EFI\\cachyos-eac\\systemd-bootx64.efi
+Boot0008* Ubuntu CachyOS EAC\tHD(1,GPT,22222222-2222-2222-2222-222222222222)/\\EFI\\cachyos-eac\\systemd-bootx64.efi
+";
+        assert_eq!(
+            find_eac_bootnum_from_efibootmgr(ubuntu_efi).as_deref(),
+            Some("0008")
+        );
     }
 
     #[test]
@@ -3198,5 +4494,163 @@ Boot0006* Debian CachyOS EAC\tHD(8,GPT,d6bc1b31-77e8-4808-92dc-cdeac0e8cb80,0x38
             vars_bytes.windows(needle.len()).any(|w| w == needle),
             "OVMF_VARS did not contain UTF-16LE BootNext=0x000A after trampoline execution!"
         );
+    }
+
+    #[test]
+    fn pristine_eac_vmlinuz_source_and_verify_single_signature() {
+        let tmp = TempDir::new("eac-pristine-vmlinuz").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+        let rel = "6.18.0-2-cachyos-eac";
+
+        write(&root, "/boot/vmlinuz-6.18.0-2-cachyos-eac", b"boot-vmlinuz");
+        assert_eq!(
+            pristine_eac_vmlinuz_source(&root, rel),
+            root.path("/boot/vmlinuz-6.18.0-2-cachyos-eac")
+        );
+
+        write(
+            &root,
+            "/usr/lib/modules/6.18.0-2-cachyos-eac/vmlinuz",
+            b"modules-vmlinuz",
+        );
+        assert_eq!(
+            pristine_eac_vmlinuz_source(&root, rel),
+            root.path("/usr/lib/modules/6.18.0-2-cachyos-eac/vmlinuz")
+        );
+
+        let vmlinuz = Path::new("/usr/lib/modules/6.18.0-2-cachyos-eac/vmlinuz");
+        let ca = Path::new("/usr/share/norse-eac/cachyos-eac-ca.crt");
+
+        // 1 sig -> Ok(())
+        let ok_runner = FakeRunner::new()
+            .on(
+                &[
+                    "sbverify",
+                    "--cert",
+                    "/usr/share/norse-eac/cachyos-eac-ca.crt",
+                    "/usr/lib/modules/6.18.0-2-cachyos-eac/vmlinuz",
+                ],
+                Fixture {
+                    id: "sbverify-cert-ok".into(),
+                    stdout: b"Signature verification OK\n".to_vec(),
+                    stderr: Vec::new(),
+                    code: 0,
+                },
+            )
+            .on(
+                &[
+                    "sbverify",
+                    "--list",
+                    "/usr/lib/modules/6.18.0-2-cachyos-eac/vmlinuz",
+                ],
+                Fixture {
+                    id: "sbverify-list-1".into(),
+                    stdout: b"signature 1\nimage signature issuers:\n - /CN=CachyOS EAC CA\n"
+                        .to_vec(),
+                    stderr: Vec::new(),
+                    code: 0,
+                },
+            );
+        assert!(verify_pristine_eac_vmlinuz(&ok_runner, vmlinuz, ca).is_ok());
+
+        // 2 sigs (double-signed) -> Err
+        let two_sigs_runner = FakeRunner::new()
+            .on(
+                &[
+                    "sbverify",
+                    "--cert",
+                    "/usr/share/norse-eac/cachyos-eac-ca.crt",
+                    "/usr/lib/modules/6.18.0-2-cachyos-eac/vmlinuz",
+                ],
+                Fixture {
+                    id: "sbverify-cert-ok".into(),
+                    stdout: b"Signature verification OK\n".to_vec(),
+                    stderr: Vec::new(),
+                    code: 0,
+                },
+            )
+            .on(
+                &[
+                    "sbverify",
+                    "--list",
+                    "/usr/lib/modules/6.18.0-2-cachyos-eac/vmlinuz",
+                ],
+                Fixture {
+                    id: "sbverify-list-2".into(),
+                    stdout: b"signature 1\nimage signature issuers:\n - /CN=CachyOS EAC CA\nsignature 2\nimage signature issuers:\n - /CN=Local MOK\n".to_vec(),
+                    stderr: Vec::new(),
+                    code: 0,
+                },
+            );
+        let err2 = verify_pristine_eac_vmlinuz(&two_sigs_runner, vmlinuz, ca)
+            .expect_err("2 signatures must be rejected");
+        assert!(err2.contains("found 2"), "{err2}");
+
+        // 0 sigs -> Err
+        let zero_sigs_runner = FakeRunner::new()
+            .on(
+                &[
+                    "sbverify",
+                    "--cert",
+                    "/usr/share/norse-eac/cachyos-eac-ca.crt",
+                    "/usr/lib/modules/6.18.0-2-cachyos-eac/vmlinuz",
+                ],
+                Fixture {
+                    id: "sbverify-cert-ok".into(),
+                    stdout: b"Signature verification OK\n".to_vec(),
+                    stderr: Vec::new(),
+                    code: 0,
+                },
+            )
+            .on(
+                &[
+                    "sbverify",
+                    "--list",
+                    "/usr/lib/modules/6.18.0-2-cachyos-eac/vmlinuz",
+                ],
+                Fixture {
+                    id: "sbverify-list-0".into(),
+                    stdout: b"No signature table present\n".to_vec(),
+                    stderr: Vec::new(),
+                    code: 0,
+                },
+            );
+        let err0 = verify_pristine_eac_vmlinuz(&zero_sigs_runner, vmlinuz, ca)
+            .expect_err("0 signatures must be rejected");
+        assert!(err0.contains("found 0"), "{err0}");
+    }
+
+    #[test]
+    fn detect_unguarded_signing_hook_scans_postinst_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new("eac-postinst-hooks").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+
+        // Non-executable file with sbsign -> ignored
+        let non_exec = root.path("/etc/kernel/postinst.d/99-disabled");
+        write(&root, "/etc/kernel/postinst.d/99-disabled", b"#!/bin/sh\nsbsign --key k --cert c \"$2\"\n");
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        assert!(!detect_unguarded_signing_hook(&root));
+
+        // Guarded executable mentioning cachyos-eac -> safe
+        let guarded = root.path("/etc/kernel/postinst.d/99-guarded");
+        write(
+            &root,
+            "/etc/kernel/postinst.d/99-guarded",
+            b"#!/bin/sh\ncase \"$1\" in *cachyos-eac*) exit 0 ;; esac\nsbsign --key k --cert c \"$2\"\n",
+        );
+        fs::set_permissions(&guarded, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        assert!(!detect_unguarded_signing_hook(&root));
+
+        // Unguarded executable with sbsign (not named zz-sbctl) -> detected!
+        let unguarded = root.path("/etc/kernel/postinst.d/zz-custom-sbsign");
+        write(
+            &root,
+            "/etc/kernel/postinst.d/zz-custom-sbsign",
+            b"#!/bin/sh\nsbsign --key /root/mok.key --cert /root/mok.pem --output \"$2\" \"$2\"\n",
+        );
+        fs::set_permissions(&unguarded, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        assert!(detect_unguarded_signing_hook(&root));
     }
 }

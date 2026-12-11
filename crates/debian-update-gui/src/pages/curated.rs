@@ -8,20 +8,24 @@
 //! controls return [`CuratedPageAction`] intent values and never execute shell
 //! commands. Every colour comes from [`theme::Tokens`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use debian_update_core::curated::{
     self as core_curated, CURATED_INSTALL_OPEN, CuratedApp, CuratedCategory, CuratedConfigProfile,
-    GpuProfile, HyprlandComponentStatus, HyprlandSessionReadiness, ResolveArchiveInfo,
-    ResolveEdition, SourceRank, UserConfigAction, UserConfigDeployPlan,
+    CuratedEntryView, GpuProfile, HyprConfigStyle, HyprlandComponentStatus, HyprlandDistroRecipe,
+    HyprlandRecipeTier, HyprlandSessionReadiness, ResolveArchiveInfo, ResolveEdition, SourceRank,
+    UserConfigAction, UserConfigDeployPlan,
 };
 use debian_update_core::curated_apps::{
-    CuratedAppSpec, CuratedAppView, DmemCgroupProbe, IsolationStrategy,
+    CuratedAppSpec, CuratedAppView, DesktopKind, DmemCgroupProbe, IsolationStrategy,
 };
+use debian_update_core::distro::{DebianBase, DistroKind, DistroProfile};
 use debian_update_core::extrepo::{DebGetOrigin, DebGetPackage, ExtrepoEntry};
 use debian_update_core::noctalia_sync::{
     DEFAULT_HYPRLAND_REFERENCE, HyprlandNoctaliaPairing, PairingVerdict,
 };
+use debian_update_core::shield::{self, ShieldVerdict};
 use eframe::egui::{
     self, Align, Align2, Area, CornerRadius, Frame, Id, Key, Layout, Margin, Modifiers, Order,
     Role, Sense, Shadow, Stroke, TextEdit, Ui, WidgetInfo, vec2,
@@ -126,6 +130,8 @@ pub struct HyprlandDesktopOverview {
     pub installing_hyprland_noctalia: bool,
     /// Optional error message from the most recent Noctalia upstream check.
     pub noctalia_check_error: Option<String>,
+    /// True when the bundled `Norse-Cursor-Type-1` cursor theme is installed on disk.
+    pub norse_cursor_installed: bool,
 }
 
 /// Companion view model for [`show_curated_page_with_desktop`].
@@ -145,6 +151,8 @@ pub struct CuratedOverviewModel<'a> {
     pub dmem_probe: Option<DmemCgroupProbe>,
     /// Read-only installed state used to show Installed / Install / Remove / Replace controls.
     pub installed: CuratedInstalledState,
+    /// Optional host [`DistroProfile`] for distro-aware recipes, labels, and RustGuard gating.
+    pub distro_profile: Option<DistroProfile>,
 }
 
 impl<'a> CuratedOverviewModel<'a> {
@@ -158,6 +166,7 @@ impl<'a> CuratedOverviewModel<'a> {
             gaming_apps: Vec::new(),
             dmem_probe: None,
             installed: CuratedInstalledState::default(),
+            distro_profile: None,
         }
     }
 
@@ -182,6 +191,12 @@ impl<'a> CuratedOverviewModel<'a> {
     /// Attaches read-only installed APT, Flatpak (`--system`), and `/opt` bundle state.
     pub fn with_installed(mut self, installed: CuratedInstalledState) -> Self {
         self.installed = installed;
+        self
+    }
+
+    /// Attaches the detected host [`DistroProfile`] for distro-aware catalog & recipe display.
+    pub fn with_distro_profile(mut self, profile: Option<DistroProfile>) -> Self {
+        self.distro_profile = profile;
         self
     }
 }
@@ -245,6 +260,7 @@ pub fn show_curated_page_with_desktop(
         show_curated_page_inner(
             ui,
             model,
+            model.distro_profile.as_ref(),
             &mut category,
             &mut search_query,
             &mut installed_only,
@@ -271,9 +287,21 @@ pub fn show_curated_page_with_state(
     model: &CuratedOverviewModel<'_>,
     state: &mut CuratedPageState,
 ) -> CuratedPageAction {
+    show_curated_page_with_profile(ui, model, state, model.distro_profile.as_ref())
+}
+
+/// Renders the Curated Apps & External Sources page with caller-managed
+/// [`CuratedPageState`] and an explicit host [`DistroProfile`].
+pub fn show_curated_page_with_profile(
+    ui: &mut Ui,
+    model: &CuratedOverviewModel<'_>,
+    state: &mut CuratedPageState,
+    profile: Option<&DistroProfile>,
+) -> CuratedPageAction {
     show_curated_page_inner(
         ui,
         model,
+        profile.or(model.distro_profile.as_ref()),
         &mut state.category,
         &mut state.search_query,
         &mut state.installed_only,
@@ -283,10 +311,32 @@ pub fn show_curated_page_with_state(
     )
 }
 
+fn is_pure_debian_sid(profile: Option<&DistroProfile>) -> bool {
+    profile.is_none_or(|p| {
+        p.kind == DistroKind::Debian
+            && p.base == DebianBase::Sid
+            && !p.track.is_franken_mixed()
+    })
+}
+
+fn is_ubuntu_family_profile(profile: Option<&DistroProfile>) -> bool {
+    profile.is_some_and(|p| p.kind.is_ubuntu_family() || p.base.is_ubuntu_base())
+}
+
+fn shield_block_reason(verdict: &ShieldVerdict) -> Option<&str> {
+    match verdict {
+        ShieldVerdict::HardBlock { reason, .. } | ShieldVerdict::Hide { reason } => {
+            Some(reason.as_str())
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_curated_page_inner(
     ui: &mut Ui,
     model: &CuratedOverviewModel<'_>,
+    profile: Option<&DistroProfile>,
     selected_category: &mut Option<CuratedCategory>,
     search_query: &mut String,
     installed_only: &mut bool,
@@ -297,22 +347,34 @@ fn show_curated_page_inner(
     let t = theme::tokens_of(ui);
     let mut action = CuratedPageAction::None;
 
+    let i18n = crate::i18n_of(ui);
+    let subtitle = match profile {
+        Some(p) if !p.kind.is_pure_debian() => i18n.fmt(
+            debian_update_i18n::Key::GUI_CURATED_SUB_DISTRO,
+            &[("distro", &p.kind.display_name())],
+        ),
+        _ => i18n.get(debian_update_i18n::Key::GUI_CURATED_SUB_DEBIAN).to_owned(),
+    };
+
     head(
         ui,
-        "Curated apps and external sources",
-        Some(
-            "Verified gaming, desktop, and performance tools for Debian testing/sid, with one-click curated configs where relevant.",
-        ),
+        i18n.get(debian_update_i18n::Key::GUI_CURATED_TITLE),
+        Some(subtitle.as_str()),
         |ui| {
             // Right-to-left layout: first button added appears rightmost.
-            let refresh =
-                widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small);
+            let refresh = widgets::button(
+                ui,
+                i18n.get(debian_update_i18n::Key::GUI_COMMON_REFRESH),
+                Some(Icon::Restart),
+                Kind::Ghost,
+                Size::Small,
+            );
             help_card::attach(
                 &refresh,
                 &HelpCardSpec {
                     title: "Refresh curated catalog".to_owned(),
                     plain_summary: "Re-scans installed APT, Flatpak, /opt bundles, extrepo sources, and Hyprland desktop readiness.".to_owned(),
-                    badges: vec!["Read-only".to_owned()],
+                    badges: vec![i18n.get(debian_update_i18n::Key::GUI_COMMON_READ_ONLY).to_owned()],
                     tech_detail: None,
                     related_command: None,
                 },
@@ -322,7 +384,7 @@ fn show_curated_page_inner(
             }
             let search = widgets::button(
                 ui,
-                "Search catalog",
+                i18n.get(debian_update_i18n::Key::GUI_CURATED_SEARCH_CATALOG),
                 Some(Icon::Search),
                 Kind::Normal,
                 Size::Small,
@@ -343,7 +405,18 @@ fn show_curated_page_inner(
         },
     );
 
-    let entries = build_unified_entries(model);
+    let entries = build_unified_entries_for_distro(model, profile);
+    let mut detected_desktops = BTreeSet::new();
+    if model.installed.apt_packages.contains_key("cosmic-greeter")
+        || model
+            .installed
+            .apt_packages
+            .contains_key("xdg-desktop-portal-cosmic")
+    {
+        detected_desktops.insert(DesktopKind::Cosmic);
+    }
+    let hyprland_recipe =
+        profile.map(|p| core_curated::plan_hyprland_noctalia_recipe(p, &detected_desktops));
     let nvidia_present = model.desktop.as_ref().is_some_and(|d| {
         matches!(
             d.gpu_profile,
@@ -357,9 +430,11 @@ fn show_curated_page_inner(
         .filter_map(|entry| {
             let ctrl = match entry.source {
                 UnifiedEntrySource::Catalog(app) => {
-                    catalog_row_control(app, &model.installed, nvidia_present)
+                    catalog_row_control_for_distro(app, &model.installed, nvidia_present, profile)
                 }
-                UnifiedEntrySource::ExtraGaming(view) => gaming_row_control(view, &model.installed),
+                UnifiedEntrySource::ExtraGaming(view) => {
+                    gaming_row_control_for_distro(view, &model.installed, profile)
+                }
             };
             is_batch_installable_curated(&ctrl).then_some(entry.id)
         })
@@ -368,7 +443,14 @@ fn show_curated_page_inner(
 
     body(ui, "curated-page", |ui| {
         if let Some(desktop) = &model.desktop
-            && let Some(a) = show_hyprland_desktop_section(ui, desktop, config_modal_app_id, &t)
+            && let Some(a) = show_hyprland_desktop_section(
+                ui,
+                desktop,
+                profile,
+                hyprland_recipe.as_ref(),
+                config_modal_app_id,
+                &t,
+            )
         {
             action = a;
         }
@@ -385,6 +467,7 @@ fn show_curated_page_inner(
                 icon_cache,
                 &model.installed,
                 nvidia_present,
+                profile,
                 model.desktop.is_none(),
                 &t,
             ) {
@@ -417,10 +500,10 @@ fn show_curated_page_inner(
                     }
                     let ctrl = match entry.source {
                         UnifiedEntrySource::Catalog(app) => {
-                            catalog_row_control(app, &model.installed, nvidia_present)
+                            catalog_row_control_for_distro(app, &model.installed, nvidia_present, profile)
                         }
                         UnifiedEntrySource::ExtraGaming(view) => {
-                            gaming_row_control(view, &model.installed)
+                            gaming_row_control_for_distro(view, &model.installed, profile)
                         }
                     };
                     if is_batch_installable_curated(&ctrl) {
@@ -496,6 +579,8 @@ fn pairing_verdict_badge(verdict: PairingVerdict) -> (&'static str, Tone, Option
 fn show_hyprland_desktop_section(
     ui: &mut Ui,
     desktop: &HyprlandDesktopOverview,
+    profile: Option<&DistroProfile>,
+    recipe: Option<&HyprlandDistroRecipe>,
     config_modal_app_id: &mut Option<&'static str>,
     t: &Tokens,
 ) -> Option<CuratedPageAction> {
@@ -511,12 +596,17 @@ fn show_hyprland_desktop_section(
         || desktop.pairing.installed_hyprland.is_some();
     let not_installed = !hyprland_installed && !r.noctalia_present;
 
+    let recipe_blocked_reason = recipe
+        .filter(|rec| rec.tier == HyprlandRecipeTier::Blocked)
+        .and_then(|rec| shield_block_reason(&rec.verdict).or_else(|| rec.notes.first().map(String::as_str)));
+    let is_blocked = recipe_blocked_reason.is_some();
+
     let kms_off = r.nvidia_drm_modeset_enabled == Some(false);
     let has_critical = !not_installed && (!r.base.critical_guard_warnings.is_empty() || kms_off);
     let has_alerts =
         !not_installed && (!r.missing.is_empty() || !r.warnings.is_empty() || !r.session_ready);
 
-    let tile_tone = if not_installed {
+    let tile_tone = if is_blocked || not_installed {
         Tone::Neutral
     } else if has_critical {
         Tone::Bad
@@ -526,7 +616,9 @@ fn show_hyprland_desktop_section(
         Tone::Ok
     };
 
-    let (badge_text, badge_tone, badge_icon) = if not_installed {
+    let (badge_text, badge_tone, badge_icon) = if is_blocked {
+        ("Blocked", Tone::Warn, Some(Icon::Lock))
+    } else if not_installed {
         ("Not installed", Tone::Neutral, None)
     } else if kms_off {
         ("NVIDIA KMS off", Tone::Bad, Some(Icon::Gpu))
@@ -584,30 +676,44 @@ fn show_hyprland_desktop_section(
                     .installed_hyprland
                     .as_deref()
                     .unwrap_or(DEFAULT_HYPRLAND_REFERENCE);
-                widgets::label(
-                    ui,
-                    format!("Hyprland {hypr_ver} (Debian main, Rank 1)"),
-                    Txt::Small,
-                    t.text,
-                );
+                let config_style = recipe
+                    .map(|rec| match rec.config_style {
+                        HyprConfigStyle::Lua => "Lua",
+                        HyprConfigStyle::Conf => ".conf",
+                    })
+                    .unwrap_or("Lua");
+                let hypr_source_line = match recipe {
+                    Some(rec) if rec.tier == HyprlandRecipeTier::Blocked => {
+                        if profile.is_some_and(|p| p.kind == DistroKind::PopOs) {
+                            "Hyprland + Noctalia v5 blocked on Pop!_OS (COSMIC)".to_owned()
+                        } else {
+                            "Hyprland + Noctalia v5 unavailable (Compile yourself / upgrade)".to_owned()
+                        }
+                    }
+                    _ => format!("Hyprland {hypr_ver} + Noctalia v5 ({config_style})"),
+                };
+                widgets::label(ui, hypr_source_line, Txt::Small, t.text);
+                if let Some(reason) = recipe_blocked_reason {
+                    widgets::label(ui, reason, Txt::Small, t.text_muted);
+                }
                 let noctalia_line = match (
                     desktop.pairing.installed_noctalia.as_deref(),
                     desktop.pairing.latest_upstream_tag.as_deref(),
                 ) {
                     (Some(inst), Some(tag)) => format!(
-                        "Noctalia v{} (installed: {inst}, latest upstream: {tag}, mmdebstrap .deb, Rank 3)",
+                        "Noctalia v{} (installed: {inst}, latest upstream: {tag})",
                         desktop.pairing.target_noctalia
                     ),
                     (Some(inst), None) => format!(
-                        "Noctalia v{} (installed: {inst}, pinned release, mmdebstrap .deb, Rank 3)",
+                        "Noctalia v{} (installed: {inst})",
                         desktop.pairing.target_noctalia
                     ),
                     (None, Some(tag)) => format!(
-                        "Noctalia v{} (latest upstream: {tag}, mmdebstrap .deb, Rank 3)",
+                        "Noctalia v{} (latest upstream: {tag}, builds local .deb)",
                         desktop.pairing.target_noctalia
                     ),
                     (None, None) => format!(
-                        "Noctalia v{} (github.com/noctalia-dev/noctalia pinned release tag, built cleanly in mmdebstrap .deb, Rank 3)",
+                        "Noctalia v{} (builds a local .deb from the pinned release tag)",
                         desktop.pairing.target_noctalia
                     ),
                 };
@@ -635,49 +741,71 @@ fn show_hyprland_desktop_section(
                         t.danger,
                     );
                 }
-                widgets::label(
-                    ui,
-                    "Norse Cursor Type 1 (Norse-Cursor-Type-1, bundled)",
-                    Txt::Small,
-                    t.text_muted,
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::SM;
+                    widgets::label(ui, "Norse Cursor Type 1", Txt::Small, t.text_muted);
+                    if desktop.norse_cursor_installed {
+                        widgets::badge(ui, "Installed", Tone::Neutral, Some(Icon::Check));
+                    } else {
+                        widgets::label(ui, "(bundled)", Txt::Small, t.text_muted);
+                    }
+                });
             });
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = space::MD;
-                let install_label = if desktop.installing_hyprland_noctalia {
+                let install_enabled = !desktop.installing_hyprland_noctalia && !is_blocked;
+                let install_label = if is_blocked {
+                    "Blocked"
+                } else if desktop.installing_hyprland_noctalia {
                     "Installing Hyprland + Noctalia..."
                 } else {
                     "Install Hyprland + Noctalia"
                 };
-                if ui
-                    .add_enabled_ui(!desktop.installing_hyprland_noctalia, |ui| {
+                let install_resp = ui
+                    .add_enabled_ui(install_enabled, |ui| {
                         widgets::button(
                             ui,
                             install_label,
                             Some(Icon::Package),
-                            Kind::Primary,
+                            if install_enabled {
+                                Kind::Primary
+                            } else {
+                                Kind::Ghost
+                            },
                             Size::Small,
                         )
                     })
-                    .inner
-                    .clicked()
-                {
+                    .inner;
+                let install_resp = if let Some(reason) = recipe_blocked_reason {
+                    install_resp.on_disabled_hover_text(reason)
+                } else {
+                    install_resp
+                };
+                if install_resp.clicked() {
                     triggered = Some(CuratedPageAction::InstallHyprlandNoctalia);
                 }
-                if ui
-                    .add_enabled_ui(!desktop.installing_hyprland_noctalia, |ui| {
+                let barebones_resp = ui
+                    .add_enabled_ui(install_enabled, |ui| {
                         widgets::button(
                             ui,
                             "Install Hyprland (barebones)",
                             Some(Icon::Package),
-                            Kind::Normal,
+                            if install_enabled {
+                                Kind::Normal
+                            } else {
+                                Kind::Ghost
+                            },
                             Size::Small,
                         )
                     })
-                    .inner
-                    .clicked()
-                {
+                    .inner;
+                let barebones_resp = if let Some(reason) = recipe_blocked_reason {
+                    barebones_resp.on_disabled_hover_text(reason)
+                } else {
+                    barebones_resp
+                };
+                if barebones_resp.clicked() {
                     triggered = Some(CuratedPageAction::InstallApt {
                         id: "hyprland-barebones",
                         packages: vec!["hyprland".to_owned()],
@@ -690,7 +818,7 @@ fn show_hyprland_desktop_section(
                     Kind::Normal,
                     Size::Small,
                 )
-                .on_hover_text("Preview and apply curated Hyprland + Noctalia v5 config with .bak backups")
+                .on_hover_text("Preview and apply desktop settings (keeps backups)")
                 .clicked()
                 {
                     *config_modal_app_id = Some("hyprland-noctalia");
@@ -816,6 +944,28 @@ fn show_hyprland_desktop_section(
                         }
                     }
 
+                    if let Some(rec) = recipe {
+                        if rec.tier == HyprlandRecipeTier::IsolatedOptBundle {
+                            widgets::label(
+                                ui,
+                                "Isolated /opt/norse-apps/hyprland-noctalia/ bundle",
+                                Txt::Small,
+                                t.text_muted,
+                            );
+                        }
+                        for note in &rec.notes {
+                            widgets::label(ui, note, Txt::Small, t.text_muted);
+                        }
+                        if !rec.omitted_packages.is_empty() {
+                            widgets::label(
+                                ui,
+                                format!("Omitted packages: {}", rec.omitted_packages.join(", ")),
+                                Txt::Small,
+                                t.text_muted,
+                            );
+                        }
+                    }
+
                     if !CURATED_INSTALL_OPEN {
                         widgets::label(
                             ui,
@@ -861,6 +1011,7 @@ struct RowControl {
     tooltip: String,
     action: CuratedPageAction,
     reinstall: Option<RowAction>,
+    blocked_reason: Option<String>,
 }
 
 fn is_stale_debian_goverlay(ver: &str) -> bool {
@@ -912,17 +1063,110 @@ fn format_gaming_app_guide(view: &CuratedAppView) -> String {
     lines.join("\n")
 }
 
+fn blocked_row_control(
+    id: &'static str,
+    name: &str,
+    reason: String,
+) -> RowControl {
+    RowControl {
+        installed: false,
+        installed_note: None,
+        button_label: "Blocked",
+        button_kind: Kind::Ghost,
+        enabled: false,
+        tooltip: reason.clone(),
+        action: CuratedPageAction::ShowAppGuide {
+            id,
+            title: format!("{name} blocked by RustGuard"),
+            body: reason.clone(),
+        },
+        reinstall: None,
+        blocked_reason: Some(reason),
+    }
+}
+
 fn cachyos_curated_app_row_control(
     app: crate::actions::CachyosCuratedApp,
     flatpak_id: Option<&str>,
     installed: &CuratedInstalledState,
     stale_check: Option<fn(&str) -> bool>,
+    profile: Option<&DistroProfile>,
 ) -> RowControl {
     let id = app.catalog_id();
     let deb = app.deb_name();
     let label = app.display_name();
+    let is_sid = is_pure_debian_sid(profile);
+    let distro_block = profile.and_then(|p| {
+        shield_block_reason(&shield::allows_curated_app(p, id)).map(str::to_owned)
+    });
+
+    if !is_sid && app == crate::actions::CachyosCuratedApp::ProtonPlus {
+        if let Some(fp) = flatpak_id.filter(|fp| installed.flatpak_apps.contains(*fp)) {
+            return RowControl {
+                installed: true,
+                installed_note: Some("Flatpak".to_owned()),
+                button_label: "Remove",
+                button_kind: Kind::Ghost,
+                enabled: installed.flatpak_available,
+                tooltip: format!("Remove {fp} from system Flatpaks"),
+                action: CuratedPageAction::RemoveFlatpak {
+                    id,
+                    app_id: fp.to_owned(),
+                },
+                reinstall: Some(RowAction {
+                    button_label: "Reinstall",
+                    button_kind: Kind::Normal,
+                    enabled: installed.flatpak_available && distro_block.is_none(),
+                    tooltip: distro_block.clone().unwrap_or_else(|| {
+                        format!(
+                            "Reinstall ProtonPlus via Flathub (--system Flatpak {PROTONPLUS_FLATPAK_ID})"
+                        )
+                    }),
+                    action: CuratedPageAction::InstallFlatpak {
+                        id,
+                        app_id: PROTONPLUS_FLATPAK_ID.to_owned(),
+                    },
+                }),
+                blocked_reason: distro_block,
+            };
+        }
+        if let Some(reason) = distro_block {
+            return blocked_row_control(id, label, reason);
+        }
+        return RowControl {
+            installed: false,
+            installed_note: None,
+            button_label: "Install",
+            button_kind: Kind::Normal,
+            enabled: installed.flatpak_available,
+            tooltip: if installed.flatpak_available {
+                format!(
+                    "Install ProtonPlus via Flathub (--system Flatpak {PROTONPLUS_FLATPAK_ID})"
+                )
+            } else {
+                "Flatpak is not installed on this system.".to_owned()
+            },
+            action: CuratedPageAction::InstallFlatpak {
+                id,
+                app_id: PROTONPLUS_FLATPAK_ID.to_owned(),
+            },
+            reinstall: None,
+            blocked_reason: None,
+        };
+    }
+
     if let Some(ver) = installed.apt_packages.get(deb) {
-        let stale = stale_check.is_some_and(|f| f(ver));
+        let stale = is_sid && stale_check.is_some_and(|f| f(ver));
+        let reinstall_tip = if !is_sid {
+            if app == crate::actions::CachyosCuratedApp::GOverlay {
+                "Reinstall native APT goverlay package (CachyOS Arch repacks blocked outside Debian Sid)"
+                    .to_owned()
+            } else {
+                format!("Download and reinstall upstream {label} GitHub .deb release")
+            }
+        } else {
+            format!("Download and reinstall {label} .deb")
+        };
         RowControl {
             installed: true,
             installed_note: Some(ver.clone()),
@@ -932,7 +1176,7 @@ fn cachyos_curated_app_row_control(
             tooltip: if stale {
                 format!("Replace stale Debian {deb} ({ver}) with {label} .deb")
             } else {
-                format!("Remove {deb} via Debian APT")
+                format!("Remove {deb} via APT")
             },
             action: if stale {
                 CuratedPageAction::InstallCachyosApp(app)
@@ -945,11 +1189,11 @@ fn cachyos_curated_app_row_control(
             reinstall: Some(RowAction {
                 button_label: if stale { "Remove" } else { "Reinstall" },
                 button_kind: if stale { Kind::Ghost } else { Kind::Normal },
-                enabled: true,
+                enabled: distro_block.is_none() || stale,
                 tooltip: if stale {
-                    format!("Remove {deb} via Debian APT")
+                    format!("Remove {deb} via APT")
                 } else {
-                    format!("Download and reinstall {label} .deb")
+                    distro_block.clone().unwrap_or(reinstall_tip)
                 },
                 action: if stale {
                     CuratedPageAction::RemoveApt {
@@ -960,8 +1204,15 @@ fn cachyos_curated_app_row_control(
                     CuratedPageAction::InstallCachyosApp(app)
                 },
             }),
+            blocked_reason: distro_block,
         }
     } else if let Some(fp) = flatpak_id.filter(|fp| installed.flatpak_apps.contains(*fp)) {
+        let alt_label = if is_sid { "Install CachyOS" } else { "Install .deb" };
+        let alt_tip = if is_sid {
+            format!("Download and install {label} .deb")
+        } else {
+            format!("Download and install upstream {label} GitHub .deb release")
+        };
         RowControl {
             installed: true,
             installed_note: Some("Flatpak".to_owned()),
@@ -974,91 +1225,191 @@ fn cachyos_curated_app_row_control(
                 app_id: fp.to_owned(),
             },
             reinstall: Some(RowAction {
-                button_label: "Install CachyOS",
+                button_label: alt_label,
                 button_kind: Kind::Normal,
-                enabled: true,
-                tooltip: format!("Download and install {label} .deb"),
+                enabled: distro_block.is_none(),
+                tooltip: distro_block.clone().unwrap_or(alt_tip),
                 action: CuratedPageAction::InstallCachyosApp(app),
             }),
+            blocked_reason: distro_block,
         }
     } else {
+        if let Some(reason) = distro_block {
+            return blocked_row_control(id, label, reason);
+        }
         let is_opt = installed.opt_bundles.contains(id);
+        let install_btn_label = if is_opt && is_sid {
+            "Install CachyOS"
+        } else {
+            "Install"
+        };
+        let install_tip = if !is_sid {
+            if app == crate::actions::CachyosCuratedApp::GOverlay {
+                "Install native goverlay package (CachyOS Arch repacks blocked outside Debian Sid)"
+                    .to_owned()
+            } else {
+                format!("Download and install upstream {label} GitHub .deb release")
+            }
+        } else {
+            format!("Download and install {label} .deb")
+        };
         RowControl {
             installed: is_opt,
             installed_note: is_opt.then(|| format!("/opt/norse-apps/{id}")),
-            button_label: if is_opt { "Install CachyOS" } else { "Install" },
+            button_label: install_btn_label,
             button_kind: Kind::Normal,
             enabled: true,
-            tooltip: format!("Download and install {label} .deb"),
+            tooltip: install_tip,
             action: CuratedPageAction::InstallCachyosApp(app),
             reinstall: None,
+            blocked_reason: None,
         }
     }
 }
 
+#[allow(dead_code)]
 fn gaming_row_control(view: &CuratedAppView, installed: &CuratedInstalledState) -> RowControl {
-    let spec: &'static CuratedAppSpec = view.spec;
-    match spec.id {
-        "mangohud" => {
-            if let Some(ver) = installed.apt_packages.get("mangohud") {
-                let pkgs = mangohud_remove_packages(installed);
-                RowControl {
-                    installed: true,
-                    installed_note: Some(ver.clone()),
-                    button_label: "Remove",
-                    button_kind: Kind::Ghost,
-                    enabled: true,
-                    tooltip: format!("Remove {} via Debian APT", pkgs.join(", ")),
-                    action: CuratedPageAction::RemoveApt {
-                        id: spec.id,
-                        packages: pkgs,
-                    },
-                    reinstall: Some(RowAction {
-                        button_label: "Reinstall",
-                        button_kind: Kind::Normal,
-                        enabled: true,
-                        tooltip: "Download and install CachyOS MangoHud (64-bit + 32-bit) .deb"
-                            .to_owned(),
-                        action: CuratedPageAction::InstallCachyosMangohud,
-                    }),
-                }
-            } else {
-                RowControl {
-                    installed: false,
-                    installed_note: None,
-                    button_label: "Install",
-                    button_kind: Kind::Normal,
-                    enabled: true,
-                    tooltip: "Download and install CachyOS MangoHud (64-bit + 32-bit) .deb"
-                        .to_owned(),
-                    action: CuratedPageAction::InstallCachyosMangohud,
-                    reinstall: None,
-                }
-            }
+    gaming_row_control_for_distro(view, installed, None)
+}
+
+fn mangohud_row_control(
+    id: &'static str,
+    installed: &CuratedInstalledState,
+    profile: Option<&DistroProfile>,
+) -> RowControl {
+    let is_sid = is_pure_debian_sid(profile);
+    let distro_block = profile.and_then(|p| {
+        shield_block_reason(&shield::allows_curated_app(p, id)).map(str::to_owned)
+    });
+    let upstream_apt_ver = installed
+        .apt_packages
+        .get("norse-app-mangohud")
+        .or_else(|| {
+            installed
+                .apt_packages
+                .get("mangohud")
+                .filter(|v| v.contains("cachyos"))
+        });
+    let opt_installed = installed.opt_bundles.contains("mangohud");
+    let install_tip = if is_sid {
+        "Download and install CachyOS MangoHud (64-bit + 32-bit) .deb".to_owned()
+    } else {
+        "Install PPA-free MangoHud (/opt/norse-apps/mangohud GitHub release or native APT)"
+            .to_owned()
+    };
+
+    if let Some(ver) = upstream_apt_ver {
+        let mut pkgs = mangohud_remove_packages(installed);
+        if installed.apt_packages.contains_key("norse-app-mangohud")
+            && !pkgs.iter().any(|p| p == "norse-app-mangohud")
+        {
+            pkgs.push("norse-app-mangohud".to_owned());
         }
+        RowControl {
+            installed: true,
+            installed_note: Some(ver.clone()),
+            button_label: "Remove",
+            button_kind: Kind::Ghost,
+            enabled: true,
+            tooltip: format!("Remove {} via APT", pkgs.join(", ")),
+            action: CuratedPageAction::RemoveApt { id, packages: pkgs },
+            reinstall: Some(RowAction {
+                button_label: "Reinstall",
+                button_kind: Kind::Normal,
+                enabled: distro_block.is_none(),
+                tooltip: distro_block.clone().unwrap_or(install_tip),
+                action: CuratedPageAction::InstallCachyosMangohud,
+            }),
+            blocked_reason: distro_block,
+        }
+    } else if opt_installed {
+        RowControl {
+            installed: true,
+            installed_note: Some("/opt/norse-apps/mangohud".to_owned()),
+            button_label: "Reinstall",
+            button_kind: Kind::Normal,
+            enabled: distro_block.is_none(),
+            tooltip: distro_block.clone().unwrap_or(install_tip),
+            action: CuratedPageAction::InstallCachyosMangohud,
+            reinstall: None,
+            blocked_reason: distro_block,
+        }
+    } else if let Some(distro_ver) = installed.apt_packages.get("mangohud") {
+        let pkgs = mangohud_remove_packages(installed);
+        RowControl {
+            installed: false,
+            installed_note: Some(format!(
+                "Distro package ({distro_ver}) — upstream available"
+            )),
+            button_label: "Switch to upstream",
+            button_kind: Kind::Normal,
+            enabled: distro_block.is_none(),
+            tooltip: distro_block.clone().unwrap_or(install_tip),
+            action: CuratedPageAction::InstallCachyosMangohud,
+            reinstall: Some(RowAction {
+                button_label: "Remove",
+                button_kind: Kind::Ghost,
+                enabled: true,
+                tooltip: format!("Remove {} via APT", pkgs.join(", ")),
+                action: CuratedPageAction::RemoveApt { id, packages: pkgs },
+            }),
+            blocked_reason: distro_block,
+        }
+    } else if let Some(reason) = distro_block {
+        blocked_row_control(id, "MangoHud", reason)
+    } else {
+        RowControl {
+            installed: false,
+            installed_note: None,
+            button_label: "Install",
+            button_kind: Kind::Normal,
+            enabled: true,
+            tooltip: install_tip,
+            action: CuratedPageAction::InstallCachyosMangohud,
+            reinstall: None,
+            blocked_reason: None,
+        }
+    }
+}
+
+fn gaming_row_control_for_distro(
+    view: &CuratedAppView,
+    installed: &CuratedInstalledState,
+    profile: Option<&DistroProfile>,
+) -> RowControl {
+    let spec: &'static CuratedAppSpec = view.spec;
+    let distro_block = profile.and_then(|p| {
+        shield_block_reason(&shield::allows_curated_app(p, spec.id)).map(str::to_owned)
+    });
+    match spec.id {
+        "mangohud" => mangohud_row_control(spec.id, installed, profile),
         "goverlay" => cachyos_curated_app_row_control(
             crate::actions::CachyosCuratedApp::GOverlay,
             None,
             installed,
             Some(is_stale_debian_goverlay),
+            profile,
         ),
         "heroic" => cachyos_curated_app_row_control(
             crate::actions::CachyosCuratedApp::HeroicGamesLauncher,
             Some(HEROIC_FLATPAK_ID),
             installed,
             None,
+            profile,
         ),
         "lutris" => cachyos_curated_app_row_control(
             crate::actions::CachyosCuratedApp::Lutris,
             Some(LUTRIS_FLATPAK_ID),
             installed,
             None,
+            profile,
         ),
         "faugus-launcher" => cachyos_curated_app_row_control(
             crate::actions::CachyosCuratedApp::FaugusLauncher,
             Some(FAUGUS_FLATPAK_ID),
             installed,
             None,
+            profile,
         ),
         _ => {
             if let Some(ver) = installed.apt_packages.get(spec.id) {
@@ -1068,7 +1419,7 @@ fn gaming_row_control(view: &CuratedAppView, installed: &CuratedInstalledState) 
                     button_label: "Remove",
                     button_kind: Kind::Ghost,
                     enabled: true,
-                    tooltip: format!("Remove {} via Debian APT", spec.id),
+                    tooltip: format!("Remove {} via APT", spec.id),
                     action: CuratedPageAction::RemoveApt {
                         id: spec.id,
                         packages: vec![spec.id.to_owned()],
@@ -1076,14 +1427,19 @@ fn gaming_row_control(view: &CuratedAppView, installed: &CuratedInstalledState) 
                     reinstall: Some(RowAction {
                         button_label: "Reinstall",
                         button_kind: Kind::Normal,
-                        enabled: true,
-                        tooltip: format!("Reinstall curated {} via Debian APT", spec.id),
+                        enabled: distro_block.is_none(),
+                        tooltip: distro_block
+                            .clone()
+                            .unwrap_or_else(|| format!("Reinstall curated {} via APT", spec.id)),
                         action: CuratedPageAction::InstallApt {
                             id: spec.id,
                             packages: vec![spec.id.to_owned()],
                         },
                     }),
+                    blocked_reason: distro_block,
                 }
+            } else if let Some(reason) = distro_block {
+                blocked_row_control(spec.id, spec.display_name, reason)
             } else {
                 let is_opt = installed.opt_bundles.contains(spec.id);
                 RowControl {
@@ -1100,6 +1456,7 @@ fn gaming_row_control(view: &CuratedAppView, installed: &CuratedInstalledState) 
                         body: format_gaming_app_guide(view),
                     },
                     reinstall: None,
+                    blocked_reason: None,
                 }
             }
         }
@@ -1153,7 +1510,9 @@ struct UnifiedCatalogEntry<'a> {
     id: &'static str,
     name: &'static str,
     summary: &'a str,
-    source_hint: &'a str,
+    source_hint: Cow<'a, str>,
+    package_or_ref: Cow<'a, str>,
+    notes: Cow<'a, str>,
     category: CuratedCategory,
     category_label: &'a str,
     source_pill: &'static str,
@@ -1161,56 +1520,161 @@ struct UnifiedCatalogEntry<'a> {
 }
 
 /// Compact neutral source pill label for a curated catalog entry (Norse Calm Glass).
+#[allow(dead_code)]
 fn compact_source_pill(app: &CuratedApp) -> &'static str {
+    compact_source_pill_for_distro(app, None)
+}
+
+fn compact_source_pill_for_distro(
+    app: &CuratedApp,
+    profile: Option<&DistroProfile>,
+) -> &'static str {
+    let is_sid = is_pure_debian_sid(profile);
+    if is_sid {
+        return match app.id {
+            "mangohud"
+            | "ananicy-cpp"
+            | "scx"
+            | "goverlay"
+            | "faugus-launcher"
+            | "heroic"
+            | "lutris"
+            | "protonplus" => "CachyOS",
+            "epic-games-launcher" => "Official .deb",
+            "davinci-resolve" => "Official",
+            "norse-vecpixel" => "AppImage",
+            "lact" => "Vendor .deb",
+            "noctalia" => "Local .deb",
+            _ => match app.rank {
+                SourceRank::Rank1DebianRepo => "Debian",
+                SourceRank::Rank2SignedExtrepoOrVendorPin => "Official .deb",
+                SourceRank::Rank3LocalChrootDeb => "CachyOS",
+                SourceRank::Rank4FlatpakOrAppImage => "Flatpak",
+            },
+        };
+    }
+    let is_ubuntu = is_ubuntu_family_profile(profile);
+    if profile.is_some_and(|p| shield::allows_curated_app(p, app.id).is_blocked()) {
+        return "Blocked";
+    }
     match app.id {
-        "mangohud"
-        | "ananicy-cpp"
-        | "scx"
-        | "goverlay"
-        | "faugus-launcher"
-        | "heroic"
-        | "lutris"
-        | "protonplus" => "CachyOS",
+        "mangohud" => "GitHub / APT",
+        "goverlay" => "/opt / APT",
+        "faugus-launcher" | "heroic" | "lutris" => "GitHub / Flatpak",
+        "protonplus" => "Flatpak",
+        "ananicy-cpp" | "scx" | "noctalia" => "Local .deb",
         "epic-games-launcher" => "Official .deb",
         "davinci-resolve" => "Official",
         "norse-vecpixel" => "AppImage",
         "lact" => "Vendor .deb",
-        "noctalia" => "Local .deb",
+        "hyprland" | "gamemode" | "gamescope" | "steam" => {
+            if is_ubuntu {
+                "Ubuntu"
+            } else {
+                "Debian"
+            }
+        }
         _ => match app.rank {
-            SourceRank::Rank1DebianRepo => "Debian",
+            SourceRank::Rank1DebianRepo => {
+                if is_ubuntu {
+                    "Ubuntu"
+                } else {
+                    "Debian"
+                }
+            }
             SourceRank::Rank2SignedExtrepoOrVendorPin => "Official .deb",
-            SourceRank::Rank3LocalChrootDeb => "CachyOS",
+            SourceRank::Rank3LocalChrootDeb => "Local .deb",
             SourceRank::Rank4FlatpakOrAppImage => "Flatpak",
         },
     }
 }
 
-fn compact_gaming_source_pill(strategy: IsolationStrategy) -> &'static str {
-    match strategy {
-        IsolationStrategy::DebianNative => "Debian",
+fn compact_gaming_source_pill_for_distro(
+    spec: &CuratedAppSpec,
+    profile: Option<&DistroProfile>,
+) -> &'static str {
+    let is_sid = is_pure_debian_sid(profile);
+    let is_ubuntu = is_ubuntu_family_profile(profile);
+    if !is_sid {
+        if profile.is_some_and(|p| shield::allows_curated_app(p, spec.id).is_blocked()) {
+            return "Blocked";
+        }
+        match spec.id {
+            "mangohud" => return "GitHub / APT",
+            "goverlay" => return "/opt / APT",
+            "faugus-launcher" | "heroic" | "lutris" => return "GitHub / Flatpak",
+            "protonplus" => return "Flatpak",
+            _ => {}
+        }
+    }
+    match spec.isolation {
+        IsolationStrategy::DebianNative => {
+            if is_ubuntu {
+                "Ubuntu"
+            } else {
+                "Debian"
+            }
+        }
         IsolationStrategy::VendorPinDeb => "Official .deb",
-        IsolationStrategy::ChrootDeb => "CachyOS",
+        IsolationStrategy::ChrootDeb => {
+            if is_sid {
+                "CachyOS"
+            } else {
+                "Local .deb"
+            }
+        }
         IsolationStrategy::SystemFlatpak => "Flatpak",
         IsolationStrategy::PrivateOptBundle => "Isolated",
     }
 }
 
+#[allow(dead_code)]
 fn build_unified_entries<'a>(model: &'a CuratedOverviewModel<'a>) -> Vec<UnifiedCatalogEntry<'a>> {
+    build_unified_entries_for_distro(model, model.distro_profile.as_ref())
+}
+
+fn build_unified_entries_for_distro<'a>(
+    model: &'a CuratedOverviewModel<'a>,
+    profile: Option<&DistroProfile>,
+) -> Vec<UnifiedCatalogEntry<'a>> {
     let mut seen = BTreeSet::new();
     let mut entries = Vec::new();
+    let distro_views: BTreeMap<&'static str, CuratedEntryView> = profile
+        .map(|p| {
+            core_curated::catalog_for_distro(p)
+                .into_iter()
+                .map(|v| (v.id, v))
+                .collect()
+        })
+        .unwrap_or_default();
 
     for app in model.catalog {
         if HIDDEN_VRAM_BOOSTERS.contains(&app.id) || !seen.insert(app.id) {
             continue;
         }
+        let (source_hint, package_or_ref, notes) = if let Some(view) = distro_views.get(app.id) {
+            (
+                Cow::Owned(view.source_hint.clone()),
+                Cow::Owned(view.package_or_ref.clone()),
+                Cow::Owned(view.notes.clone()),
+            )
+        } else {
+            (
+                Cow::Borrowed(app.source_hint),
+                Cow::Borrowed(app.package_or_ref),
+                Cow::Borrowed(app.notes),
+            )
+        };
         entries.push(UnifiedCatalogEntry {
             id: app.id,
             name: app.name,
             summary: app.summary,
-            source_hint: app.source_hint,
+            source_hint,
+            package_or_ref,
+            notes,
             category: app.category,
             category_label: app.category.label(),
-            source_pill: compact_source_pill(app),
+            source_pill: compact_source_pill_for_distro(app, profile),
             source: UnifiedEntrySource::Catalog(app),
         });
     }
@@ -1224,10 +1688,12 @@ fn build_unified_entries<'a>(model: &'a CuratedOverviewModel<'a>) -> Vec<Unified
             id: spec.id,
             name: spec.display_name,
             summary: spec.summary,
-            source_hint: spec.isolation.label(),
+            source_hint: Cow::Borrowed(spec.isolation.label()),
+            package_or_ref: Cow::Borrowed(spec.cachyos_pkg_ref),
+            notes: Cow::Borrowed(spec.zero_frankendebian_note),
             category: CuratedCategory::Gaming,
             category_label: spec.category_label,
-            source_pill: compact_gaming_source_pill(spec.isolation),
+            source_pill: compact_gaming_source_pill_for_distro(spec, profile),
             source: UnifiedEntrySource::ExtraGaming(view),
         });
     }
@@ -1259,16 +1725,29 @@ fn show_unified_catalog_section(
     icon_cache: &mut AppIconCache,
     installed: &CuratedInstalledState,
     nvidia_present: bool,
+    profile: Option<&DistroProfile>,
     first: bool,
     t: &Tokens,
 ) -> Option<CuratedPageAction> {
+    let i18n = crate::i18n_of(ui);
     let mut triggered = None;
-    widgets::section_cap(ui, "Curated application catalog", first);
+    widgets::section_cap(
+        ui,
+        i18n.get(debian_update_i18n::Key::GUI_CURATED_CATALOG_CAP),
+        first,
+    );
 
     // Row 1: Category filter tabs.
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = space::XS;
-        if widgets::tab(ui, "All", Some(entries.len()), selected_category.is_none()).clicked() {
+        if widgets::tab(
+            ui,
+            i18n.get(debian_update_i18n::Key::GUI_COMMON_ALL),
+            Some(entries.len()),
+            selected_category.is_none(),
+        )
+        .clicked()
+        {
             *selected_category = None;
         }
         let categories = [
@@ -1297,9 +1776,11 @@ fn show_unified_catalog_section(
         .map(|entry| {
             let ctrl = match entry.source {
                 UnifiedEntrySource::Catalog(app) => {
-                    catalog_row_control(app, installed, nvidia_present)
+                    catalog_row_control_for_distro(app, installed, nvidia_present, profile)
                 }
-                UnifiedEntrySource::ExtraGaming(view) => gaming_row_control(view, installed),
+                UnifiedEntrySource::ExtraGaming(view) => {
+                    gaming_row_control_for_distro(view, installed, profile)
+                }
             };
             (entry, ctrl)
         })
@@ -1338,7 +1819,9 @@ fn show_unified_catalog_section(
         let search_w = ui.available_width().clamp(180.0, 260.0);
         let input = ui.add_sized(
             [search_w, size::CONTROL_SM],
-            TextEdit::singleline(search_query).hint_text("Filter apps..."),
+            TextEdit::singleline(search_query).hint_text(
+                i18n.get(debian_update_i18n::Key::GUI_CURATED_CARDS_SEARCH_PLACEHOLDER),
+            ),
         );
         input.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Filter curated apps"));
 
@@ -1349,7 +1832,7 @@ fn show_unified_catalog_section(
         };
         let installed_btn = widgets::button(
             ui,
-            "Installed only",
+            i18n.get(debian_update_i18n::Key::GUI_CURATED_CARDS_INSTALLED_ONLY),
             if *installed_only {
                 Some(Icon::Check)
             } else {
@@ -1373,9 +1856,13 @@ fn show_unified_catalog_section(
         }
 
         let count_text = if filtered.len() == 1 {
-            "1 curated app".to_owned()
+            i18n.get(debian_update_i18n::Key::GUI_CURATED_CARDS_COUNT_ONE)
+                .to_owned()
         } else {
-            format!("{} curated apps", filtered.len())
+            i18n.fmt(
+                debian_update_i18n::Key::GUI_CURATED_CARDS_COUNT,
+                &[("count", &filtered.len())],
+            )
         };
         widgets::label_line(ui, count_text, Txt::Small, t.text_muted);
     });
@@ -1385,7 +1872,7 @@ fn show_unified_catalog_section(
         widgets::card(ui, Margin::same(space::XL as i8), radius::LG, |ui| {
             widgets::label(
                 ui,
-                "No matching curated apps. Try clearing the search filter or toggling Installed only.",
+                i18n.get(debian_update_i18n::Key::GUI_CURATED_CARDS_NO_MATCHES),
                 Txt::Small,
                 t.text_muted,
             );
@@ -1531,9 +2018,13 @@ fn show_curated_app_card(
             // Subtle version / source line.
             let meta_line = match &ctrl.installed_note {
                 Some(ver) if ctrl.installed => format!("{ver} - {}", entry.source_hint),
-                _ => entry.source_hint.to_owned(),
+                Some(note) => note.clone(),
+                None => entry.source_hint.as_ref().to_owned(),
             };
             widgets::label(ui, meta_line, Txt::Mono, t.text_muted);
+            if let Some(reason) = ctrl.blocked_reason.as_deref() {
+                widgets::label(ui, reason, Txt::Small, t.text_muted);
+            }
 
             // Optional collapsible technical details.
             if open {
@@ -1547,14 +2038,14 @@ fn show_curated_app_card(
                         ui.spacing_mut().item_spacing.y = space::XS;
                         match entry.source {
                             UnifiedEntrySource::Catalog(app) => {
-                                widgets::label(ui, app.package_or_ref, Txt::Mono, t.text_muted);
+                                widgets::label(ui, entry.package_or_ref.as_ref(), Txt::Mono, t.text_muted);
                                 widgets::label(
                                     ui,
-                                    format!("{} - {}", app.rank.label(), app.source_hint),
+                                    format!("{} - {}", app.rank.label(), entry.source_hint),
                                     Txt::Small,
                                     t.text_muted,
                                 );
-                                widgets::label(ui, app.notes, Txt::Small, t.text_muted);
+                                widgets::label(ui, entry.notes.as_ref(), Txt::Small, t.text_muted);
                             }
                             UnifiedEntrySource::ExtraGaming(view) => {
                                 let spec = view.spec;
@@ -1601,7 +2092,7 @@ fn show_curated_app_card(
                         Kind::Normal,
                         Size::Small,
                     )
-                    .on_hover_text("Preview and apply curated config with automatic .bak backup");
+                    .on_hover_text("Preview and apply app settings (keeps backups)");
                     help_card::attach(
                         &cfg_btn,
                         &HelpCardSpec {
@@ -1617,16 +2108,16 @@ fn show_curated_app_card(
                     }
                 }
                 let exp = widgets::expander(ui, "Details", open);
-                help_card::attach(
-                    &exp,
-                    &HelpCardSpec {
-                        title: entry.name.to_owned(),
-                        plain_summary: entry.summary.to_owned(),
-                        badges: vec![entry.source_pill.to_owned(), entry.category_label.to_owned()],
-                        tech_detail: Some(entry.source_hint.to_owned()),
-                        related_command: None,
-                    },
-                );
+                    help_card::attach(
+                        &exp,
+                        &HelpCardSpec {
+                            title: entry.name.to_owned(),
+                            plain_summary: entry.summary.to_owned(),
+                            badges: vec![entry.source_pill.to_owned(), entry.category_label.to_owned()],
+                            tech_detail: Some(entry.source_hint.as_ref().to_owned()),
+                            related_command: None,
+                        },
+                    );
                 if exp.clicked() {
                     toggle_expander(ui, details_id, open);
                 }
@@ -1792,7 +2283,11 @@ fn show_curated_config_modal(
 }
 
 fn show_trust_ranking(ui: &mut Ui, t: &Tokens, first: bool) {
-    widgets::section_cap(ui, "Source trust ranking", first);
+    widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_CURATED_TRUST_CAP),
+        first,
+    );
 
     const TIERS: [(&str, &str, Icon, Tone); 4] = [
         (
@@ -1842,7 +2337,11 @@ fn show_trust_ranking(ui: &mut Ui, t: &Tokens, first: bool) {
 }
 
 fn show_extrepo_section(ui: &mut Ui, extrepos: &[ExtrepoEntry], t: &Tokens) {
-    widgets::section_cap(ui, "Signed external repositories (extrepo)", false);
+    widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_CURATED_EXTREPO_CAP),
+        false,
+    );
 
     if extrepos.is_empty() {
         widgets::label(
@@ -1918,7 +2417,11 @@ fn version_summary(pkg: &DebGetPackage) -> String {
 }
 
 fn show_debget_section(ui: &mut Ui, debget_pkgs: &[DebGetPackage], t: &Tokens) {
-    widgets::section_cap(ui, "Third-party packages (deb-get)", false);
+    widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_CURATED_DEBGET_CAP),
+        false,
+    );
 
     if debget_pkgs.is_empty() {
         widgets::label(
@@ -2007,7 +2510,7 @@ fn show_debget_section(ui: &mut Ui, debget_pkgs: &[DebGetPackage], t: &Tokens) {
     }
 }
 
-fn format_resolve_guide(nvidia_present: bool) -> String {
+fn format_resolve_guide(nvidia_present: bool, profile: Option<&DistroProfile>) -> String {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let discovered = core_curated::discover_resolve_archives(
         home.as_deref(),
@@ -2033,12 +2536,20 @@ fn format_resolve_guide(nvidia_present: bool) -> String {
             "Download the official Blackmagic Design Linux installer archive (Free or Studio) into ~/Downloads (also scans $HOME and mounted data drives).".to_owned(),
         )
     };
-    let plan = core_curated::plan_resolve_setup(&archive, nvidia_present);
+    let plan = match profile {
+        Some(p) => core_curated::plan_resolve_setup_for_distro(&archive, nvidia_present, p),
+        None => core_curated::plan_resolve_setup(&archive, nvidia_present),
+    };
+    let dep_label = if is_ubuntu_family_profile(profile) {
+        "Ubuntu runtime dependencies"
+    } else {
+        "Debian runtime dependencies"
+    };
     let mut lines = vec![
         header_line,
         String::new(),
         format!(
-            "1. Debian runtime dependencies: {}",
+            "1. {dep_label}: {}",
             plan.apt_dependencies.join(", ")
         ),
         format!(
@@ -2069,11 +2580,26 @@ fn format_catalog_app_guide(app: &CuratedApp) -> String {
     )
 }
 
+#[allow(dead_code)]
 fn catalog_row_control(
     app: &CuratedApp,
     installed: &CuratedInstalledState,
     nvidia_present: bool,
 ) -> RowControl {
+    catalog_row_control_for_distro(app, installed, nvidia_present, None)
+}
+
+fn catalog_row_control_for_distro(
+    app: &CuratedApp,
+    installed: &CuratedInstalledState,
+    nvidia_present: bool,
+    profile: Option<&DistroProfile>,
+) -> RowControl {
+    let is_ubuntu = is_ubuntu_family_profile(profile);
+    let distro_block = profile.and_then(|p| {
+        shield_block_reason(&shield::allows_curated_app(p, app.id)).map(str::to_owned)
+    });
+
     match app.id {
         "hyprland" => {
             if let Some(ver) = installed.apt_packages.get("hyprland") {
@@ -2083,8 +2609,7 @@ fn catalog_row_control(
                     button_label: "Remove",
                     button_kind: Kind::Ghost,
                     enabled: true,
-                    tooltip: "Remove hyprland via Debian APT (protected by critical-app guard)"
-                        .to_owned(),
+                    tooltip: "Remove hyprland via APT (protected by critical-app guard)".to_owned(),
                     action: CuratedPageAction::RemoveApt {
                         id: app.id,
                         packages: vec!["hyprland".to_owned()],
@@ -2092,23 +2617,33 @@ fn catalog_row_control(
                     reinstall: Some(RowAction {
                         button_label: "Install Curated",
                         button_kind: Kind::Normal,
-                        enabled: true,
-                        tooltip:
+                        enabled: distro_block.is_none(),
+                        tooltip: distro_block.clone().unwrap_or_else(|| {
                             "Install/reinstall the curated Hyprland + Noctalia v5 session over existing setup"
-                                .to_owned(),
+                                .to_owned()
+                        }),
                         action: CuratedPageAction::InstallHyprlandNoctalia,
                     }),
+                    blocked_reason: distro_block,
                 }
+            } else if let Some(reason) = distro_block {
+                blocked_row_control(app.id, app.name, reason)
             } else {
+                let tooltip = if profile.is_some_and(|p| p.base == DebianBase::UbuntuNoble2404) {
+                    "Install isolated /opt/norse-apps/hyprland-noctalia/ bundle + Ubuntu universe session plumbing".to_owned()
+                } else {
+                    "Run the 1-flow Hyprland + Noctalia v5 installation".to_owned()
+                };
                 RowControl {
                     installed: false,
                     installed_note: None,
                     button_label: "Install",
                     button_kind: Kind::Normal,
                     enabled: true,
-                    tooltip: "Run the 1-flow Hyprland + Noctalia v5 installation".to_owned(),
+                    tooltip,
                     action: CuratedPageAction::InstallHyprlandNoctalia,
                     reinstall: None,
+                    blocked_reason: None,
                 }
             }
         }
@@ -2120,8 +2655,7 @@ fn catalog_row_control(
                     button_label: "Remove",
                     button_kind: Kind::Ghost,
                     enabled: true,
-                    tooltip: "Remove noctalia via Debian APT (checked by session lifeline guard)"
-                        .to_owned(),
+                    tooltip: "Remove noctalia via APT (checked by session lifeline guard)".to_owned(),
                     action: CuratedPageAction::RemoveApt {
                         id: app.id,
                         packages: vec!["noctalia".to_owned()],
@@ -2129,77 +2663,63 @@ fn catalog_row_control(
                     reinstall: Some(RowAction {
                         button_label: "Reinstall",
                         button_kind: Kind::Normal,
-                        enabled: true,
-                        tooltip:
+                        enabled: distro_block.is_none(),
+                        tooltip: distro_block.clone().unwrap_or_else(|| {
                             "Rebuild and reinstall the curated Noctalia v5 .deb over the existing installation"
-                                .to_owned(),
+                                .to_owned()
+                        }),
                         action: CuratedPageAction::InstallHyprlandNoctalia,
                     }),
+                    blocked_reason: distro_block,
                 }
+            } else if let Some(reason) = distro_block {
+                blocked_row_control(app.id, app.name, reason)
             } else {
+                let tooltip = match profile.map(|p| p.base) {
+                    Some(DebianBase::UbuntuNoble2404) => {
+                        "Install Noctalia v5 via isolated /opt/norse-apps/hyprland-noctalia/ bundle"
+                    }
+                    Some(DebianBase::UbuntuResolute2604) => {
+                        "Install Noctalia v5 via noctalia-resolute.sources or mmdebstrap resolute"
+                    }
+                    Some(DebianBase::UbuntuStonking2610) => {
+                        "Install Noctalia v5 via noctalia-stonking.sources or mmdebstrap stonking"
+                    }
+                    _ => "Build Noctalia v5 .deb in isolated mmdebstrap chroot and install via helper",
+                }
+                .to_owned();
                 RowControl {
                     installed: false,
                     installed_note: None,
                     button_label: "Install",
                     button_kind: Kind::Normal,
                     enabled: true,
-                    tooltip:
-                        "Build Noctalia v5 .deb in isolated mmdebstrap chroot and install via helper"
-                            .to_owned(),
+                    tooltip,
                     action: CuratedPageAction::InstallHyprlandNoctalia,
                     reinstall: None,
+                    blocked_reason: None,
                 }
             }
         }
-        "mangohud" => {
-            if let Some(ver) = installed.apt_packages.get("mangohud") {
-                let pkgs = mangohud_remove_packages(installed);
-                RowControl {
-                    installed: true,
-                    installed_note: Some(ver.clone()),
-                    button_label: "Remove",
-                    button_kind: Kind::Ghost,
-                    enabled: true,
-                    tooltip: format!("Remove {} via Debian APT", pkgs.join(", ")),
-                    action: CuratedPageAction::RemoveApt {
-                        id: app.id,
-                        packages: pkgs,
-                    },
-                    reinstall: Some(RowAction {
-                        button_label: "Reinstall",
-                        button_kind: Kind::Normal,
-                        enabled: true,
-                        tooltip: "Download and install CachyOS MangoHud (64-bit + 32-bit) .deb"
-                            .to_owned(),
-                        action: CuratedPageAction::InstallCachyosMangohud,
-                    }),
-                }
-            } else {
-                RowControl {
-                    installed: false,
-                    installed_note: None,
-                    button_label: "Install",
-                    button_kind: Kind::Normal,
-                    enabled: true,
-                    tooltip: "Download and install CachyOS MangoHud (64-bit + 32-bit) .deb"
-                        .to_owned(),
-                    action: CuratedPageAction::InstallCachyosMangohud,
-                    reinstall: None,
-                }
-            }
-        }
+        "mangohud" => mangohud_row_control(app.id, installed, profile),
         "goverlay" => cachyos_curated_app_row_control(
             crate::actions::CachyosCuratedApp::GOverlay,
             None,
             installed,
             Some(is_stale_debian_goverlay),
+            profile,
         ),
         "steam" => {
-            let steam_pkgs: Vec<String> = ["steam-installer", "steam"]
+            let steam_pkgs: Vec<String> = ["steam-installer", "steam-launcher", "steam"]
                 .into_iter()
                 .filter(|p| installed.apt_packages.contains_key(*p))
                 .map(str::to_owned)
                 .collect();
+            let repo_label = if is_ubuntu {
+                "Ubuntu multiverse APT"
+            } else {
+                "Debian APT"
+            };
             if !steam_pkgs.is_empty() {
                 let ver = installed
                     .apt_packages
@@ -2211,7 +2731,7 @@ fn catalog_row_control(
                     button_label: "Remove",
                     button_kind: Kind::Ghost,
                     enabled: true,
-                    tooltip: format!("Remove {} via Debian APT", steam_pkgs.join(", ")),
+                    tooltip: format!("Remove {} via {repo_label}", steam_pkgs.join(", ")),
                     action: CuratedPageAction::RemoveApt {
                         id: app.id,
                         packages: steam_pkgs,
@@ -2219,15 +2739,19 @@ fn catalog_row_control(
                     reinstall: Some(RowAction {
                         button_label: "Reinstall",
                         button_kind: Kind::Normal,
-                        enabled: true,
-                        tooltip: "Install/reinstall curated steam-installer via Debian APT"
-                            .to_owned(),
+                        enabled: distro_block.is_none(),
+                        tooltip: distro_block.clone().unwrap_or_else(|| {
+                            format!("Install/reinstall curated steam-installer via {repo_label}")
+                        }),
                         action: CuratedPageAction::InstallApt {
                             id: app.id,
                             packages: vec!["steam-installer".to_owned()],
                         },
                     }),
+                    blocked_reason: distro_block,
                 }
+            } else if let Some(reason) = distro_block {
+                blocked_row_control(app.id, app.name, reason)
             } else {
                 RowControl {
                     installed: false,
@@ -2235,12 +2759,13 @@ fn catalog_row_control(
                     button_label: "Install",
                     button_kind: Kind::Normal,
                     enabled: true,
-                    tooltip: "Install steam-installer via Debian APT".to_owned(),
+                    tooltip: format!("Install steam-installer via {repo_label}"),
                     action: CuratedPageAction::InstallApt {
                         id: app.id,
                         packages: vec!["steam-installer".to_owned()],
                     },
                     reinstall: None,
+                    blocked_reason: None,
                 }
             }
         }
@@ -2252,7 +2777,7 @@ fn catalog_row_control(
                     button_label: "Remove",
                     button_kind: Kind::Ghost,
                     enabled: true,
-                    tooltip: "Remove epic-games-launcher via Debian APT".to_owned(),
+                    tooltip: "Remove epic-games-launcher via APT".to_owned(),
                     action: CuratedPageAction::RemoveApt {
                         id: app.id,
                         packages: vec!["epic-games-launcher".to_owned()],
@@ -2260,12 +2785,17 @@ fn catalog_row_control(
                     reinstall: Some(RowAction {
                         button_label: "Reinstall",
                         button_kind: Kind::Normal,
-                        enabled: true,
-                        tooltip: "Download and reinstall official native Epic Games Launcher .deb"
-                            .to_owned(),
+                        enabled: distro_block.is_none(),
+                        tooltip: distro_block.clone().unwrap_or_else(|| {
+                            "Download and reinstall official native Epic Games Launcher .deb"
+                                .to_owned()
+                        }),
                         action: CuratedPageAction::InstallEpicGamesLauncher,
                     }),
+                    blocked_reason: distro_block,
                 }
+            } else if let Some(reason) = distro_block {
+                blocked_row_control(app.id, app.name, reason)
             } else {
                 RowControl {
                     installed: false,
@@ -2277,6 +2807,7 @@ fn catalog_row_control(
                         .to_owned(),
                     action: CuratedPageAction::InstallEpicGamesLauncher,
                     reinstall: None,
+                    blocked_reason: None,
                 }
             }
         }
@@ -2285,6 +2816,7 @@ fn catalog_row_control(
             Some(PROTONPLUS_FLATPAK_ID),
             installed,
             None,
+            profile,
         ),
         "norse-vecpixel" => {
             if let Some(ver) = installed.appimage_apps.get("norse-vecpixel") {
@@ -2302,12 +2834,17 @@ fn catalog_row_control(
                     reinstall: Some(RowAction {
                         button_label: "Update",
                         button_kind: Kind::Normal,
-                        enabled: true,
-                        tooltip: "Download and install the latest SHA256SUMS-verified Norse Vecpixel AppImage"
-                            .to_owned(),
+                        enabled: distro_block.is_none(),
+                        tooltip: distro_block.clone().unwrap_or_else(|| {
+                            "Download and install the latest SHA256SUMS-verified Norse Vecpixel AppImage"
+                                .to_owned()
+                        }),
                         action: CuratedPageAction::InstallCuratedAppImage { id: app.id },
                     }),
+                    blocked_reason: distro_block,
                 }
+            } else if let Some(reason) = distro_block {
+                blocked_row_control(app.id, app.name, reason)
             } else {
                 RowControl {
                     installed: false,
@@ -2319,24 +2856,31 @@ fn catalog_row_control(
                         .to_owned(),
                     action: CuratedPageAction::InstallCuratedAppImage { id: app.id },
                     reinstall: None,
+                    blocked_reason: None,
                 }
             }
         }
         "davinci-resolve" => {
             let is_installed = installed.opt_bundles.contains("davinci-resolve");
+            let guide_title = if is_ubuntu {
+                "DaVinci Resolve Ubuntu setup guide"
+            } else {
+                "DaVinci Resolve Debian setup guide"
+            };
             RowControl {
                 installed: is_installed,
                 installed_note: is_installed.then(|| "/opt/resolve".to_owned()),
                 button_label: "Guide",
                 button_kind: Kind::Ghost,
                 enabled: true,
-                tooltip: "Open guided DaVinci Resolve Debian setup plan".to_owned(),
+                tooltip: "Open guided DaVinci Resolve setup plan".to_owned(),
                 action: CuratedPageAction::ShowAppGuide {
                     id: app.id,
-                    title: "DaVinci Resolve Debian setup guide".to_owned(),
-                    body: format_resolve_guide(nvidia_present),
+                    title: guide_title.to_owned(),
+                    body: format_resolve_guide(nvidia_present, profile),
                 },
                 reinstall: None,
+                blocked_reason: None,
             }
         }
         "faugus-launcher" => cachyos_curated_app_row_control(
@@ -2344,18 +2888,21 @@ fn catalog_row_control(
             Some(FAUGUS_FLATPAK_ID),
             installed,
             None,
+            profile,
         ),
         "heroic" => cachyos_curated_app_row_control(
             crate::actions::CachyosCuratedApp::HeroicGamesLauncher,
             Some(HEROIC_FLATPAK_ID),
             installed,
             None,
+            profile,
         ),
         "lutris" => cachyos_curated_app_row_control(
             crate::actions::CachyosCuratedApp::Lutris,
             Some(LUTRIS_FLATPAK_ID),
             installed,
             None,
+            profile,
         ),
         "lact" | "scx" | "ananicy-cpp" => {
             if let Some(ver) = installed.apt_packages.get(app.package_or_ref) {
@@ -2365,7 +2912,7 @@ fn catalog_row_control(
                     button_label: "Remove",
                     button_kind: Kind::Ghost,
                     enabled: true,
-                    tooltip: format!("Remove {} via Debian APT", app.package_or_ref),
+                    tooltip: format!("Remove {} via APT", app.package_or_ref),
                     action: CuratedPageAction::RemoveApt {
                         id: app.id,
                         packages: vec![app.package_or_ref.to_owned()],
@@ -2373,14 +2920,19 @@ fn catalog_row_control(
                     reinstall: Some(RowAction {
                         button_label: "Reinstall",
                         button_kind: Kind::Normal,
-                        enabled: true,
-                        tooltip: format!("Reinstall curated {} via helper", app.name),
+                        enabled: distro_block.is_none(),
+                        tooltip: distro_block
+                            .clone()
+                            .unwrap_or_else(|| format!("Reinstall curated {} via helper", app.name)),
                         action: CuratedPageAction::InstallApt {
                             id: app.id,
                             packages: vec![app.package_or_ref.to_owned()],
                         },
                     }),
+                    blocked_reason: distro_block,
                 }
+            } else if let Some(reason) = distro_block {
+                blocked_row_control(app.id, app.name, reason)
             } else {
                 RowControl {
                     installed: false,
@@ -2394,6 +2946,7 @@ fn catalog_row_control(
                         packages: vec![app.package_or_ref.to_owned()],
                     },
                     reinstall: None,
+                    blocked_reason: None,
                 }
             }
         }
@@ -2406,7 +2959,7 @@ fn catalog_row_control(
                         button_label: "Remove",
                         button_kind: Kind::Ghost,
                         enabled: true,
-                        tooltip: format!("Remove {} via Debian APT", app.package_or_ref),
+                        tooltip: format!("Remove {} via APT", app.package_or_ref),
                         action: CuratedPageAction::RemoveApt {
                             id: app.id,
                             packages: vec![app.package_or_ref.to_owned()],
@@ -2414,17 +2967,19 @@ fn catalog_row_control(
                         reinstall: Some(RowAction {
                             button_label: "Reinstall",
                             button_kind: Kind::Normal,
-                            enabled: true,
-                            tooltip: format!(
-                                "Reinstall curated {} via Debian APT",
-                                app.package_or_ref
-                            ),
+                            enabled: distro_block.is_none(),
+                            tooltip: distro_block.clone().unwrap_or_else(|| {
+                                format!("Reinstall curated {} via APT", app.package_or_ref)
+                            }),
                             action: CuratedPageAction::InstallApt {
                                 id: app.id,
                                 packages: vec![app.package_or_ref.to_owned()],
                             },
                         }),
+                        blocked_reason: distro_block,
                     }
+                } else if let Some(reason) = distro_block {
+                    blocked_row_control(app.id, app.name, reason)
                 } else {
                     RowControl {
                         installed: false,
@@ -2432,12 +2987,13 @@ fn catalog_row_control(
                         button_label: "Install",
                         button_kind: Kind::Normal,
                         enabled: true,
-                        tooltip: format!("Install {} via Debian APT", app.package_or_ref),
+                        tooltip: format!("Install {} via APT", app.package_or_ref),
                         action: CuratedPageAction::InstallApt {
                             id: app.id,
                             packages: vec![app.package_or_ref.to_owned()],
                         },
                         reinstall: None,
+                        blocked_reason: None,
                     }
                 }
             }
@@ -2457,17 +3013,19 @@ fn catalog_row_control(
                         reinstall: Some(RowAction {
                             button_label: "Reinstall",
                             button_kind: Kind::Normal,
-                            enabled: installed.flatpak_available,
-                            tooltip: format!(
-                                "Reinstall/update curated {} via system Flatpak",
-                                app.name
-                            ),
+                            enabled: installed.flatpak_available && distro_block.is_none(),
+                            tooltip: distro_block.clone().unwrap_or_else(|| {
+                                format!("Reinstall/update curated {} via system Flatpak", app.name)
+                            }),
                             action: CuratedPageAction::InstallFlatpak {
                                 id: app.id,
                                 app_id: app.package_or_ref.to_owned(),
                             },
                         }),
+                        blocked_reason: distro_block,
                     }
+                } else if let Some(reason) = distro_block {
+                    blocked_row_control(app.id, app.name, reason)
                 } else {
                     RowControl {
                         installed: false,
@@ -2485,6 +3043,7 @@ fn catalog_row_control(
                             app_id: app.package_or_ref.to_owned(),
                         },
                         reinstall: None,
+                        blocked_reason: None,
                     }
                 }
             }
@@ -2496,7 +3055,7 @@ fn catalog_row_control(
                         button_label: "Remove",
                         button_kind: Kind::Ghost,
                         enabled: true,
-                        tooltip: format!("Remove {} via Debian APT", app.package_or_ref),
+                        tooltip: format!("Remove {} via APT", app.package_or_ref),
                         action: CuratedPageAction::RemoveApt {
                             id: app.id,
                             packages: vec![app.package_or_ref.to_owned()],
@@ -2504,16 +3063,16 @@ fn catalog_row_control(
                         reinstall: Some(RowAction {
                             button_label: "Reinstall",
                             button_kind: Kind::Normal,
-                            enabled: true,
-                            tooltip: format!(
-                                "Reinstall curated {} via Debian APT",
-                                app.package_or_ref
-                            ),
+                            enabled: distro_block.is_none(),
+                            tooltip: distro_block.clone().unwrap_or_else(|| {
+                                format!("Reinstall curated {} via APT", app.package_or_ref)
+                            }),
                             action: CuratedPageAction::InstallApt {
                                 id: app.id,
                                 packages: vec![app.package_or_ref.to_owned()],
                             },
                         }),
+                        blocked_reason: distro_block,
                     }
                 } else {
                     let is_opt = installed.opt_bundles.contains(app.id);
@@ -2530,6 +3089,7 @@ fn catalog_row_control(
                             body: format_catalog_app_guide(app),
                         },
                         reinstall: None,
+                        blocked_reason: distro_block,
                     }
                 }
             }
@@ -2790,6 +3350,7 @@ mod tests {
             checking_noctalia_latest: false,
             installing_hyprland_noctalia: false,
             noctalia_check_error: None,
+            norse_cursor_installed: false,
         };
 
         let mut h = Harness::builder()
@@ -2803,6 +3364,7 @@ mod tests {
                     gaming_apps: Vec::new(),
                     dmem_probe: None,
                     installed: CuratedInstalledState::default(),
+                    distro_profile: None,
                 };
                 let action = show_curated_page_with_desktop(ui, &model);
                 assert_eq!(action, CuratedPageAction::None);
@@ -2884,6 +3446,7 @@ mod tests {
             checking_noctalia_latest: false,
             installing_hyprland_noctalia: false,
             noctalia_check_error: None,
+            norse_cursor_installed: false,
         };
 
         let mut h = Harness::builder()
@@ -2897,6 +3460,7 @@ mod tests {
                     gaming_apps: Vec::new(),
                     dmem_probe: None,
                     installed: CuratedInstalledState::default(),
+                    distro_profile: None,
                 };
                 let _ = show_curated_page_with_desktop(ui, &model);
             });
@@ -2940,6 +3504,7 @@ mod tests {
             checking_noctalia_latest: false,
             installing_hyprland_noctalia: false,
             noctalia_check_error: None,
+            norse_cursor_installed: false,
         };
 
         let mut h = Harness::builder()
@@ -2953,6 +3518,7 @@ mod tests {
                     gaming_apps: Vec::new(),
                     dmem_probe: None,
                     installed: CuratedInstalledState::default(),
+                    distro_profile: None,
                 };
                 let _ = show_curated_page_with_desktop(ui, &model);
             });
@@ -3143,6 +3709,7 @@ mod tests {
             checking_noctalia_latest: false,
             installing_hyprland_noctalia: false,
             noctalia_check_error: None,
+            norse_cursor_installed: false,
         };
 
         let last_action = std::rc::Rc::new(std::cell::RefCell::new(CuratedPageAction::None));
@@ -3159,6 +3726,7 @@ mod tests {
                     gaming_apps: Vec::new(),
                     dmem_probe: None,
                     installed: CuratedInstalledState::default(),
+                    distro_profile: None,
                 };
                 let act = show_curated_page_with_desktop(ui, &model);
                 if act != CuratedPageAction::None {
@@ -3257,6 +3825,7 @@ mod tests {
             checking_noctalia_latest: false,
             installing_hyprland_noctalia: false,
             noctalia_check_error: None,
+            norse_cursor_installed: false,
         };
 
         let last_action = std::rc::Rc::new(std::cell::RefCell::new(CuratedPageAction::None));
@@ -3478,7 +4047,7 @@ mod tests {
         let installed = CuratedInstalledState {
             apt_packages: BTreeMap::from([
                 ("gamemode".to_owned(), "1.8.2-1".to_owned()),
-                ("mangohud".to_owned(), "0.8.0-1".to_owned()),
+                ("mangohud".to_owned(), "0.8.4+dfsg.cachyos1.1-1".to_owned()),
                 ("hyprland".to_owned(), "0.57.2-1".to_owned()),
                 ("noctalia".to_owned(), "5.6.0-1".to_owned()),
                 ("heroic".to_owned(), "2.15.0".to_owned()),
@@ -3718,6 +4287,223 @@ mod tests {
         assert!(
             remaining.contains("norse-vecpixel"),
             "uninstalled norse-vecpixel should remain selected"
+        );
+    }
+
+    #[test]
+    fn curated_distro_controls_adapt_for_ubuntu_noble_resolute_and_popos() {
+        use debian_update_core::distro::DebianBase;
+        use debian_update_core::sysroot::SysRoot;
+        use debian_update_core::testkit::TempDir;
+
+        let make_profile = |os_rel: &str| {
+            let tmp = TempDir::new("curated-c2-prof").expect("tmp");
+            let root = SysRoot::at(tmp.path());
+            std::fs::create_dir_all(root.path("/etc")).expect("mkdir");
+            std::fs::write(root.path("/etc/os-release"), os_rel).expect("os-release");
+            DistroProfile::detect(&root)
+        };
+
+        let noble = make_profile(
+            "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n",
+        );
+        assert_eq!(noble.base, DebianBase::UbuntuNoble2404);
+        let mut installed = CuratedInstalledState::default();
+        installed.flatpak_available = true;
+
+        let mangohud = core_curated::find_app("mangohud").expect("mangohud");
+        let mh = catalog_row_control_for_distro(mangohud, &installed, false, Some(&noble));
+        assert!(mh.enabled);
+        assert!(!mh.tooltip.contains("CachyOS"));
+        assert!(mh.tooltip.contains("/opt/norse-apps/mangohud"));
+
+        let proton = core_curated::find_app("protonplus").expect("protonplus");
+        let pp = catalog_row_control_for_distro(proton, &installed, false, Some(&noble));
+        assert!(pp.enabled);
+        assert_eq!(
+            pp.action,
+            CuratedPageAction::InstallFlatpak {
+                id: "protonplus",
+                app_id: "com.vysp3r.ProtonPlus".to_owned(),
+            }
+        );
+
+        let goverlay = core_curated::find_app("goverlay").expect("goverlay");
+        let gov = catalog_row_control_for_distro(goverlay, &installed, false, Some(&noble));
+        assert!(gov.enabled);
+        assert!(!gov.tooltip.contains("Install CachyOS"));
+
+        let steam = core_curated::find_app("steam").expect("steam");
+        let mut steam_inst = installed.clone();
+        steam_inst
+            .apt_packages
+            .insert("steam-launcher".to_owned(), "1:1.0.0.81".to_owned());
+        let st_ctrl = catalog_row_control_for_distro(steam, &steam_inst, false, Some(&noble));
+        assert!(st_ctrl.installed);
+        assert!(st_ctrl.tooltip.contains("Ubuntu multiverse"));
+
+        let pop = {
+            let tmp = TempDir::new("curated-c2-pop").expect("tmp");
+            let root = SysRoot::at(tmp.path());
+            std::fs::create_dir_all(root.path("/etc")).expect("mkdir");
+            std::fs::create_dir_all(root.path("/usr/bin")).expect("mkdir bin");
+            std::fs::write(
+                root.path("/etc/os-release"),
+                "ID=pop\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\nPRETTY_NAME=\"Pop!_OS 24.04 LTS\"\n",
+            )
+            .expect("os-release");
+            std::fs::write(root.path("/usr/bin/system76-scheduler"), "").expect("sched");
+            DistroProfile::detect(&root)
+        };
+        let ananicy = core_curated::find_app("ananicy-cpp").expect("ananicy-cpp");
+        let an_ctrl = catalog_row_control_for_distro(ananicy, &installed, false, Some(&pop));
+        assert!(!an_ctrl.enabled);
+        assert_eq!(an_ctrl.button_label, "Blocked");
+        let hypr = core_curated::find_app("hyprland").expect("hyprland");
+        let hy_ctrl = catalog_row_control_for_distro(hypr, &installed, false, Some(&pop));
+        assert!(!hy_ctrl.enabled);
+        assert_eq!(hy_ctrl.button_label, "Blocked");
+    }
+
+    #[test]
+    fn mangohud_distro_dfsg_offers_switch_to_upstream_while_norse_and_cachyos_report_installed() {
+        let mangohud_app = core_curated::find_app("mangohud").expect("mangohud catalog entry");
+        let mangohud_view = CuratedAppView {
+            spec: debian_update_core::curated_apps::curated_gaming_apps()
+                .iter()
+                .find(|s| s.id == "mangohud")
+                .expect("mangohud gaming spec"),
+            eligible: true,
+            status_note: "ready".to_owned(),
+        };
+
+        let mut distro_only = CuratedInstalledState::default();
+        distro_only
+            .apt_packages
+            .insert("mangohud".to_owned(), "0.8.4+dfsg-1".to_owned());
+
+        for ctrl in [
+            catalog_row_control(mangohud_app, &distro_only, false),
+            gaming_row_control(&mangohud_view, &distro_only),
+        ] {
+            assert!(!ctrl.installed);
+            assert_eq!(
+                ctrl.installed_note.as_deref(),
+                Some("Distro package (0.8.4+dfsg-1) — upstream available")
+            );
+            assert_eq!(ctrl.button_label, "Switch to upstream");
+            assert_eq!(ctrl.action, CuratedPageAction::InstallCachyosMangohud);
+            let remove = ctrl.reinstall.expect("secondary Remove action");
+            assert_eq!(remove.button_label, "Remove");
+            assert_eq!(
+                remove.action,
+                CuratedPageAction::RemoveApt {
+                    id: "mangohud",
+                    packages: vec!["mangohud".to_owned()],
+                }
+            );
+        }
+
+        let mut norse_pkg = CuratedInstalledState::default();
+        norse_pkg
+            .apt_packages
+            .insert("norse-app-mangohud".to_owned(), "0.8.4-1".to_owned());
+        assert!(catalog_row_control(mangohud_app, &norse_pkg, false).installed);
+        assert!(gaming_row_control(&mangohud_view, &norse_pkg).installed);
+
+        let mut sid_cachy = CuratedInstalledState::default();
+        sid_cachy.apt_packages.insert(
+            "mangohud".to_owned(),
+            "0.8.4+dfsg.cachyos1.1-1".to_owned(),
+        );
+        assert!(catalog_row_control(mangohud_app, &sid_cachy, false).installed);
+        assert!(gaming_row_control(&mangohud_view, &sid_cachy).installed);
+    }
+
+    #[test]
+    fn hyprland_card_hides_tmi_until_details_and_shows_norse_cursor_installed_badge() {
+        use debian_update_core::sysroot::SysRoot;
+        use debian_update_core::testkit::TempDir;
+
+        let tmp = TempDir::new("curated-hypr-stonking").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+        std::fs::create_dir_all(root.path("/etc/apt/sources.list.d")).expect("mkdir");
+        std::fs::write(
+            root.path("/etc/os-release"),
+            "ID=ubuntu\nVERSION_ID=\"26.10\"\nVERSION_CODENAME=stonking\nPRETTY_NAME=\"Ubuntu 26.10\"\n",
+        )
+        .expect("os-release");
+        std::fs::write(
+            root.path("/etc/apt/sources.list.d/ubuntu.sources"),
+            "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: stonking\nComponents: main universe\n",
+        )
+        .expect("ubuntu.sources");
+        let stonking_profile = DistroProfile::detect(&root);
+
+        let readiness =
+            assess_hyprland_session_readiness(&full_hyprland_packages(), &root, true);
+        let desktop = HyprlandDesktopOverview {
+            readiness,
+            gpu_profile: GpuProfile::SingleNvidia,
+            deploy_plan: None,
+            pairing: assess_hyprland_noctalia_pairing(
+                Some("0.56.2+ds-1"),
+                Some("5.6.0-1~norse1"),
+                None,
+            ),
+            checking_noctalia_latest: false,
+            installing_hyprland_noctalia: false,
+            noctalia_check_error: None,
+            norse_cursor_installed: true,
+        };
+
+        let mut h = Harness::builder()
+            .with_size([960.0, 1200.0])
+            .build_ui(move |ui| {
+                let model = CuratedOverviewModel {
+                    extrepos: &[],
+                    debget_pkgs: &[],
+                    desktop: Some(desktop.clone()),
+                    catalog: &[],
+                    gaming_apps: Vec::new(),
+                    dmem_probe: None,
+                    installed: CuratedInstalledState::default(),
+                    distro_profile: Some(stonking_profile.clone()),
+                };
+                let _ = show_curated_page_with_desktop(ui, &model);
+            });
+        h.run();
+        assert_all_controls_named(&h);
+
+        assert!(
+            h.query_by_label("Hyprland 0.56.2+ds-1 + Noctalia v5 (Lua)")
+                .is_some()
+        );
+        assert!(h.query_by_label("Norse Cursor Type 1").is_some());
+        assert!(
+            h.query_by_role_and_label(Role::Label, "Installed")
+                .is_some()
+        );
+        assert!(
+            h.query_by_label_contains("noctalia-stonking.sources")
+                .is_none(),
+            "collapsed card must not expose .sources filenames"
+        );
+        assert!(
+            h.query_by_label_contains("mmdebstrap fallback").is_none(),
+            "collapsed card must not expose mmdebstrap fallback details"
+        );
+        assert!(
+            h.query_by_label_contains("desktop-base omitted").is_none(),
+            "collapsed card must not expose desktop-base omitted rationale"
+        );
+
+        h.get_by_role_and_label(Role::Button, "Details").click();
+        h.run();
+        assert!(
+            h.query_by_label_contains("noctalia-stonking.sources")
+                .is_some(),
+            "expanded Details must reveal technical recipe notes"
         );
     }
 }

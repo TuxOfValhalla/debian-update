@@ -10,8 +10,14 @@ use std::collections::BTreeMap;
 
 use debian_update_core::bootverify::{TriadReport, TriadVerdict};
 use debian_update_core::cachyos::{self, CpuLevel, KernelKind, RetentionPlan};
+use debian_update_core::distro::DistroProfile;
+use debian_update_core::eac;
 use debian_update_core::kernel::KernelRelease;
 use debian_update_core::secureboot::{CachyOsLockdownRisk, KeyPair, MokState, SecureBoot};
+use debian_update_core::shield::{
+    self, CachyosKernelStageAndApply, EacNonSystemdAdapterWrite, EacSystemdSetupWrite,
+    ShieldVerdict,
+};
 use eframe::egui::{Align, Layout, Rect, Sense, Stroke, Ui, vec2};
 
 use super::bootloader::EacBootloaderStatus;
@@ -144,24 +150,39 @@ pub fn show_kernels_page_with_cachyos(
     model: &KernelPageModel,
     cachyos_state: &mut KernelCachyOsState,
 ) -> KernelPageAction {
+    show_kernels_page_with_profile(ui, model, cachyos_state, None)
+}
+
+/// Renders the Kernels & Secure Boot page with [`DistroProfile`] RustGuard gating.
+pub fn show_kernels_page_with_profile(
+    ui: &mut Ui,
+    model: &KernelPageModel,
+    cachyos_state: &mut KernelCachyOsState,
+    profile: Option<&DistroProfile>,
+) -> KernelPageAction {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let t = theme::tokens_of(ui);
     let mut action = KernelPageAction::None;
 
     head(
         ui,
-        "Kernels",
-        Some(
-            "Manage installed kernels, CachyOS flavors, Anti-Cheat (EAC) mode, boot space, graphics driver status, and Secure Boot.",
-        ),
+        i18n.get(Key::GUI_KRN_TITLE),
+        Some(i18n.get(Key::GUI_KRN_SUB)),
         |ui| {
-            let refresh =
-                widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small);
+            let refresh = widgets::button(
+                ui,
+                i18n.get(Key::GUI_COMMON_REFRESH),
+                Some(Icon::Restart),
+                Kind::Ghost,
+                Size::Small,
+            );
             help_card::attach(
                 &refresh,
                 &HelpCardSpec {
                     title: "Refresh kernel probe".to_owned(),
                     plain_summary: "Re-reads installed kernels, /boot free space, CPU ISA level, Secure Boot MOK state, and EAC readiness.".to_owned(),
-                    badges: vec!["Read-only".to_owned()],
+                    badges: vec![i18n.get(Key::GUI_COMMON_READ_ONLY).to_owned()],
                     tech_detail: None,
                     related_command: Some("uname -r".to_owned()),
                 },
@@ -178,14 +199,17 @@ pub fn show_kernels_page_with_cachyos(
             ui.add_space(size::PAGE_PAD_X);
             ui.spacing_mut().item_spacing.x = space::SM;
             for (tab, label) in [
-                (KernelsTab::Kernels, "Kernels"),
-                (KernelsTab::Eac, "Anti-Cheat (EAC)"),
+                (KernelsTab::Kernels, i18n.get(Key::GUI_KRN_TITLE)),
+                (KernelsTab::Eac, i18n.get(Key::GUI_KRN_TAB_EAC)),
             ] {
                 let r = widgets::tab(ui, label, None, cachyos_state.active_tab == tab);
+                let distro_label = profile
+                    .map(|p| p.kind.display_name())
+                    .unwrap_or("distribution");
                 let tab_help = match tab {
                     KernelsTab::Kernels => HelpCardSpec {
                         title: "Kernels overview".to_owned(),
-                        plain_summary: "Manage Debian and CachyOS kernels, mirror checks, retention cleanup, and Secure Boot MOK status.".to_owned(),
+                        plain_summary: format!("Manage {distro_label} and CachyOS kernels, mirror checks, retention cleanup, and Secure Boot MOK status."),
                         badges: vec!["Kernels".to_owned()],
                         tech_detail: None,
                         related_command: None,
@@ -215,9 +239,9 @@ pub fn show_kernels_page_with_cachyos(
     match cachyos_state.active_tab {
         KernelsTab::Kernels => {
             body(ui, "kernels-page", |ui| {
-                show_platform_and_retention(ui, model, &t);
+                show_platform_and_retention(ui, model, profile, &t);
 
-                if let Some(a) = show_cachyos_track_card(ui, model, cachyos_state, &t) {
+                if let Some(a) = show_cachyos_track_card(ui, model, cachyos_state, profile, &t) {
                     action = a;
                 }
 
@@ -234,7 +258,8 @@ pub fn show_kernels_page_with_cachyos(
         }
         KernelsTab::Eac => {
             body(ui, "kernels-eac-page", |ui| {
-                if let Some(eac_action) = show_eac_kernel_tab(ui, model, cachyos_state, &t) {
+                if let Some(eac_action) = show_eac_kernel_tab(ui, model, cachyos_state, profile, &t)
+                {
                     action = eac_action;
                 }
             });
@@ -244,16 +269,47 @@ pub fn show_kernels_page_with_cachyos(
     action
 }
 
+fn shield_verdict_block_info(verdict: &ShieldVerdict) -> Option<(&str, Option<&str>)> {
+    match verdict {
+        ShieldVerdict::HardBlock {
+            reason,
+            recommended_alternative,
+            ..
+        } => Some((reason.as_str(), *recommended_alternative)),
+        ShieldVerdict::Hide { reason } => Some((reason.as_str(), None)),
+        _ => None,
+    }
+}
+
 fn show_eac_kernel_tab(
     ui: &mut Ui,
     model: &KernelPageModel,
     state: &mut KernelCachyOsState,
+    profile: Option<&DistroProfile>,
     t: &Tokens,
 ) -> Option<KernelPageAction> {
     let mut action = None;
     let eac = model.eac.as_ref();
+    let is_non_debian = profile.is_some_and(|p| !p.kind.is_pure_debian());
+    let grub_label = if is_non_debian {
+        "system GRUB"
+    } else {
+        "Debian GRUB"
+    };
+    let eac_verdict = profile.map(|p| {
+        if p.init.is_systemd() {
+            shield::evaluate_shield::<EacSystemdSetupWrite>(p)
+        } else {
+            shield::evaluate_shield::<EacNonSystemdAdapterWrite>(p)
+        }
+    });
+    let eac_blocked = eac_verdict.as_ref().and_then(shield_verdict_block_info);
 
-    widgets::section_cap(ui, "Easy Anti-Cheat Linux v2 (alongside GRUB)", false);
+    widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_KRN_EAC_CAP),
+        false,
+    );
 
     let (badge_label, badge_tone) = match eac {
         Some(status) => status.effective_badge(),
@@ -276,14 +332,29 @@ fn show_eac_kernel_tab(
 
         let summary = match eac.and_then(|e| e.eac_kernel_installed.as_deref()) {
             Some(rel) if eac.is_some_and(|e| e.eac_boot_entry_staged) => format!(
-                "CachyOS EAC kernel {rel} is installed and staged in /boot/efi/EFI/cachyos-eac. Your daily Debian GRUB remains default; use one-time BootNext to enter EAC mode."
+                "CachyOS EAC kernel {rel} is installed and staged in /boot/efi/EFI/cachyos-eac. Your daily {grub_label} remains default; use one-time BootNext to enter EAC mode."
             ),
             Some(rel) => format!(
                 "CachyOS EAC kernel {rel} is installed, but the isolated systemd-boot ESP entry is not staged yet. Run 'Set up EAC boot entry' to finish."
             ),
-            None => "Installs linux-cachyos-eac with matching CachyOS prebuilt NVIDIA modules (zero local DKMS, never MOK-signed) alongside your untouched Debian GRUB boot menu.".to_owned(),
+            None => format!(
+                "Installs linux-cachyos-eac with matching CachyOS prebuilt NVIDIA modules (zero local DKMS, never MOK-signed) alongside your untouched {grub_label} boot menu."
+            ),
         };
         widgets::label(ui, summary, Txt::Body, t.text_muted);
+
+        if let Some((reason, alt)) = eac_blocked {
+            widgets::notice(ui, Tone::Info, Icon::Shield, |ui| {
+                ui.spacing_mut().item_spacing.y = space::XS;
+                widgets::label(ui, "EAC Linux v2 unavailable on this distribution", Txt::Label, t.text);
+                widgets::label(ui, reason, Txt::Small, t.text_muted);
+                if let Some(alt_text) = alt {
+                    widgets::label(ui, alt_text, Txt::Small, t.text_muted);
+                }
+            });
+        } else if let Some(ShieldVerdict::WarnGate { reason, .. }) = eac_verdict.as_ref() {
+            widgets::label(ui, reason, Txt::Small, t.text_muted);
+        }
 
         if let Some(eac_status) = eac {
             let checks = [
@@ -380,8 +451,9 @@ fn show_eac_kernel_tab(
                 }
             });
 
-            let can_boot_eac = eac_installed_and_staged && eac_cert_enrolled;
-            let setup_kind = if !can_boot_eac {
+            let can_setup_eac = eac_blocked.is_none();
+            let can_boot_eac = can_setup_eac && eac_installed_and_staged && eac_cert_enrolled;
+            let setup_kind = if can_setup_eac && !can_boot_eac {
                 Kind::Primary
             } else {
                 Kind::Normal
@@ -391,15 +463,23 @@ fn show_eac_kernel_tab(
             } else {
                 "Set up CachyOS EAC mode"
             };
-            if widgets::button(
-                ui,
-                setup_label,
-                Some(Icon::Kernel),
-                setup_kind,
-                Size::Small,
-            )
-            .clicked()
-            {
+            let setup_resp = ui
+                .add_enabled_ui(can_setup_eac, |ui| {
+                    widgets::button(
+                        ui,
+                        setup_label,
+                        Some(Icon::Kernel),
+                        setup_kind,
+                        Size::Small,
+                    )
+                })
+                .inner;
+            let setup_resp = if let Some((reason, _)) = eac_blocked {
+                setup_resp.on_disabled_hover_text(reason)
+            } else {
+                setup_resp
+            };
+            if setup_resp.clicked() {
                 state.selected_track = CachyOsTrack::Eac;
                 action = Some(KernelPageAction::EacSetupGrub);
             }
@@ -410,35 +490,52 @@ fn show_eac_kernel_tab(
                 Kind::Normal
             };
             ui.add_enabled_ui(can_boot_eac, |ui| {
-                if widgets::button(
+                let btn = widgets::button(
                     ui,
                     "Reboot into EAC mode (once)",
                     Some(Icon::Restart),
                     boot_kind,
                     Size::Small,
-                )
-                .clicked()
-                {
+                );
+                let btn = if let Some((reason, _)) = eac_blocked {
+                    btn.on_disabled_hover_text(reason)
+                } else {
+                    btn
+                };
+                if btn.clicked() {
                     action = Some(KernelPageAction::EacBootNextReboot);
                 }
             });
 
-            if eac_installed_and_staged
-                && widgets::button(
-                    ui,
-                    "Remove EAC mode",
-                    Some(Icon::Shield),
-                    Kind::Ghost,
-                    Size::Small,
-                )
-                .clicked()
-            {
-                action = Some(KernelPageAction::EacRollback);
+            let eac_removable =
+                eac.is_some_and(|e| e.eac_boot_entry_staged || e.eac_kernel_installed.is_some());
+            let running_eac = model
+                .running
+                .as_ref()
+                .is_some_and(|k| eac::is_eac_kernel_release(&k.release));
+            if eac_removable {
+                ui.add_enabled_ui(!running_eac, |ui| {
+                    let btn = widgets::button(
+                        ui,
+                        "Remove EAC mode",
+                        Some(Icon::Shield),
+                        Kind::Ghost,
+                        Size::Small,
+                    )
+                    .on_disabled_hover_text("Reboot into a normal kernel before removing EAC mode");
+                    if btn.clicked() {
+                        action = Some(KernelPageAction::EacRollback);
+                    }
+                });
             }
         });
     });
 
-    widgets::section_cap(ui, "How EAC mode stays safe", true);
+    widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_KRN_EAC_SAFE_CAP),
+        true,
+    );
     widgets::card(ui, widgets::pad(), radius::LG, |ui| {
         ui.spacing_mut().item_spacing.y = space::SM;
         widgets::label(
@@ -455,7 +552,9 @@ fn show_eac_kernel_tab(
         );
         widgets::label(
             ui,
-            "- Daily boots always stay on Debian GRUB. Reboot into EAC uses UEFI BootNext for a single session only.",
+            format!(
+                "- Daily boots always stay on {grub_label}. Reboot into EAC uses UEFI BootNext for a single session only."
+            ),
             Txt::Small,
             t.text_muted,
         );
@@ -468,10 +567,17 @@ fn show_cachyos_track_card(
     ui: &mut Ui,
     model: &KernelPageModel,
     state: &mut KernelCachyOsState,
+    profile: Option<&DistroProfile>,
     t: &Tokens,
 ) -> Option<KernelPageAction> {
     let mut action = None;
-    widgets::section_cap(ui, "CachyOS kernel flavors", false);
+    widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_KRN_FLAVORS_CAP),
+        false,
+    );
+    let cachyos_verdict = profile.map(shield::evaluate_shield::<CachyosKernelStageAndApply>);
+    let cachyos_blocked = cachyos_verdict.as_ref().and_then(shield_verdict_block_info);
 
     let deckify_visible = is_deckify_visible(model);
     // Keep the daily flavor selector focused on non-EAC flavors (EAC has its own tab) and
@@ -563,6 +669,26 @@ fn show_cachyos_track_card(
             );
         }
 
+        if let Some((reason, alt)) = cachyos_blocked {
+            widgets::notice(ui, Tone::Info, Icon::Shield, |ui| {
+                ui.spacing_mut().item_spacing.y = space::XS;
+                widgets::label(
+                    ui,
+                    "CachyOS kernels blocked by RustGuard",
+                    Txt::Label,
+                    t.text,
+                );
+                widgets::label(ui, reason, Txt::Small, t.text_muted);
+                if let Some(alt_text) = alt {
+                    widgets::label(ui, alt_text, Txt::Small, t.text_muted);
+                }
+            });
+        } else if let Some(ShieldVerdict::WarnGate { reason, .. }) = cachyos_verdict.as_ref() {
+            widgets::label(ui, reason, Txt::Small, t.text_muted);
+        } else if let Some(ShieldVerdict::AllowWithNote { note, .. }) = cachyos_verdict.as_ref() {
+            widgets::label(ui, note, Txt::Small, t.text_muted);
+        }
+
         if let Some(summary) = &state.active_mirror_summary {
             widgets::label(ui, summary, Txt::Small, t.text_muted);
         }
@@ -629,20 +755,41 @@ fn show_cachyos_track_card(
                 "Install / update CachyOS ({})",
                 state.selected_track.label()
             );
-            let install_btn = widgets::button(
-                ui,
-                &install_label,
-                Some(Icon::Kernel),
-                Kind::Primary,
-                Size::Small,
-            );
+            let install_enabled = cachyos_blocked.is_none();
+            let install_btn = ui
+                .add_enabled_ui(install_enabled, |ui| {
+                    widgets::button(
+                        ui,
+                        &install_label,
+                        Some(Icon::Kernel),
+                        if install_enabled {
+                            Kind::Primary
+                        } else {
+                            Kind::Ghost
+                        },
+                        Size::Small,
+                    )
+                })
+                .inner;
+            let install_btn = if let Some((reason, _)) = cachyos_blocked {
+                install_btn.on_disabled_hover_text(reason)
+            } else {
+                install_btn
+            };
             help_card::attach(
                 &install_btn,
                 &HelpCardSpec {
                     title: format!("Install CachyOS ({})", state.selected_track.label()),
                     plain_summary: "Stages verified CachyOS kernel packages without root, builds a hostonly initramfs, and installs atomically without removing your running kernel.".to_owned(),
                     badges: vec!["CachyOS".to_owned(), "RustGuard".to_owned()],
-                    tech_detail: Some("Includes matching prebuilt NVIDIA modules when an NVIDIA GPU is present.".to_owned()),
+                    tech_detail: Some(
+                        if profile.is_some_and(|p| p.kind.is_ubuntu_family()) {
+                            "CachyOS NVIDIA Master will be enforced on NVIDIA GPUs."
+                        } else {
+                            "Includes matching prebuilt NVIDIA modules when an NVIDIA GPU is present."
+                        }
+                        .to_owned(),
+                    ),
                     related_command: None,
                 },
             );
@@ -663,7 +810,11 @@ fn expander_open(ui: &mut Ui, key: &str, default_open: bool) -> bool {
     let open = ui
         .ctx()
         .data_mut(|d| d.get_temp::<bool>(id).unwrap_or(default_open));
-    let exp = widgets::expander(ui, "Details", open);
+    let exp = widgets::expander(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_COMMON_DETAILS),
+        open,
+    );
     help_card::attach(
         &exp,
         &HelpCardSpec {
@@ -705,10 +856,18 @@ fn cpu_level_badge(level: CpuLevel) -> (&'static str, Tone) {
     }
 }
 
-fn track_label(running: Option<&KernelRelease>, installed: &[KernelRelease]) -> String {
+fn distro_short_name(profile: Option<&DistroProfile>) -> &'static str {
+    profile.map(|p| p.kind.display_name()).unwrap_or("Debian")
+}
+
+fn track_label(
+    running: Option<&KernelRelease>,
+    installed: &[KernelRelease],
+    profile: Option<&DistroProfile>,
+) -> String {
     let primary = running.or_else(|| installed.last());
     match primary.map(cachyos::classify_kernel) {
-        Some(KernelKind::DebianStock) => "Debian stock".to_owned(),
+        Some(KernelKind::DebianStock) => format!("{} stock", distro_short_name(profile)),
         Some(KernelKind::CachyOs(flavor)) => format!("CachyOS ({flavor})"),
         Some(KernelKind::Other(flavor)) if !flavor.is_empty() => format!("Custom ({flavor})"),
         Some(KernelKind::Other(_)) => "Custom kernel".to_owned(),
@@ -716,7 +875,12 @@ fn track_label(running: Option<&KernelRelease>, installed: &[KernelRelease]) -> 
     }
 }
 
-fn show_platform_and_retention(ui: &mut Ui, model: &KernelPageModel, t: &Tokens) {
+fn show_platform_and_retention(
+    ui: &mut Ui,
+    model: &KernelPageModel,
+    profile: Option<&DistroProfile>,
+    t: &Tokens,
+) {
     let incomplete_triads: Vec<&TriadReport> = model
         .boot_triads
         .values()
@@ -736,7 +900,7 @@ fn show_platform_and_retention(ui: &mut Ui, model: &KernelPageModel, t: &Tokens)
     }
 
     let has_warning = !incomplete_triads.is_empty() || lockdown_at_risk;
-    let track = track_label(model.running.as_ref(), &model.installed);
+    let track = track_label(model.running.as_ref(), &model.installed, profile);
     let retention_summary = match &model.retention {
         Some(plan) if plan.purge_candidates.is_empty() => {
             format!("{} kept", plan.keep.len())
@@ -790,8 +954,15 @@ fn show_platform_and_retention(ui: &mut Ui, model: &KernelPageModel, t: &Tokens)
             .iter()
             .chain(model.running.iter())
             .any(|k| matches!(cachyos::classify_kernel(k), KernelKind::CachyOs(_)));
+        let is_non_debian = profile.is_some_and(|p| !p.kind.is_pure_debian());
         let policy_note = if has_cachyos {
-            "Policy: keep 2 newest CachyOS kernels + 1 Debian fallback."
+            if is_non_debian {
+                "Policy: keep 2 newest CachyOS kernels + 1 system fallback."
+            } else {
+                "Policy: keep 2 newest CachyOS kernels + 1 Debian fallback."
+            }
+        } else if is_non_debian {
+            "Policy: keep 2 newest system kernels."
         } else {
             "Policy: keep 2 newest Debian kernels."
         };
@@ -898,7 +1069,11 @@ fn show_installed_kernels(
     let mut selected = None;
     let running_release = model.running.as_ref().map(|r| r.release.as_str());
 
-    widgets::section_cap(ui, "Installed kernels", true);
+    widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_KRN_INSTALLED_CAP),
+        true,
+    );
 
     let mut rows: Vec<&KernelRelease> = Vec::new();
     if let Some(r) = &model.running
@@ -1000,7 +1175,11 @@ fn show_installed_kernels(
 }
 
 fn show_boot_space(ui: &mut Ui, model: &KernelPageModel, t: &Tokens) {
-    widgets::section_cap(ui, "Boot space", false);
+    widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_KRN_BOOT_SPACE_CAP),
+        false,
+    );
 
     let low = model.boot_free_bytes.is_some_and(|b| b < BOOT_LOW_BYTES);
 
@@ -1012,7 +1191,12 @@ fn show_boot_space(ui: &mut Ui, model: &KernelPageModel, t: &Tokens) {
             widgets::tile(ui, Icon::Disk, tone, true, size::TILE);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = space::XS;
-                widgets::label(ui, "Start files partition (/boot)", Txt::Title, t.text);
+                widgets::label(
+                    ui,
+                    crate::tr(ui, debian_update_i18n::Key::GUI_KRN_BOOT_PART_TITLE),
+                    Txt::Title,
+                    t.text,
+                );
                 match (model.boot_free_bytes, model.boot_total_bytes) {
                     (Some(free), Some(total)) => {
                         widgets::label(
@@ -1059,7 +1243,12 @@ fn show_boot_space(ui: &mut Ui, model: &KernelPageModel, t: &Tokens) {
 
         if low {
             widgets::notice(ui, Tone::Warn, Icon::Disk, |ui| {
-                widgets::label(ui, "Low free space in /boot", Txt::Label, t.text);
+                widgets::label(
+                ui,
+                crate::tr(ui, debian_update_i18n::Key::GUI_KRN_BOOT_LOW),
+                Txt::Label,
+                t.text,
+            );
                 widgets::label(
                     ui,
                     "Less than 250 MB is free in /boot. Future kernel updates may fail until older kernels are cleaned up.",
@@ -1090,7 +1279,11 @@ fn paint_usage_bar(ui: &mut Ui, fraction: f32, warn: bool, t: &Tokens) {
 }
 
 fn show_nvidia_coherence(ui: &mut Ui, model: &KernelPageModel, t: &Tokens) {
-    widgets::section_cap(ui, "NVIDIA driver", false);
+    widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_NV_TITLE),
+        false,
+    );
 
     widgets::card(ui, widgets::pad(), radius::LG, |ui| {
         ui.spacing_mut().item_spacing.y = space::MD;
@@ -1260,7 +1453,11 @@ fn show_mok_three_steps(ui: &mut Ui, model: &KernelPageModel, t: &Tokens) {
 
 fn show_secure_boot(ui: &mut Ui, model: &KernelPageModel, t: &Tokens) -> bool {
     let mut enroll_requested = false;
-    widgets::section_cap(ui, "Secure Boot and MOK", false);
+    widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_KRN_SECURE_BOOT_CAP),
+        false,
+    );
 
     let needs_attention = mok_needs_attention(model);
 
@@ -1287,7 +1484,12 @@ fn show_secure_boot(ui: &mut Ui, model: &KernelPageModel, t: &Tokens) -> bool {
 
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = space::MD;
-                    widgets::label_line(ui, "Secure Boot & MOK signing", Txt::Title, t.text);
+                    widgets::label_line(
+                    ui,
+                    crate::tr(ui, debian_update_i18n::Key::GUI_KRN_SECURE_BOOT_TITLE),
+                    Txt::Title,
+                    t.text,
+                );
                     if let Some(sb) = &model.secureboot {
                         let (sb_text, sb_tone) = secure_boot_badge(sb.secure_boot);
                         let (mok_text, mok_tone) = mok_badge(sb.mok_state);
@@ -1372,7 +1574,7 @@ fn show_secure_boot(ui: &mut Ui, model: &KernelPageModel, t: &Tokens) -> bool {
                 Size::Small,
             )
             .on_hover_text(
-                "Start 3-step MOK enrollment and DKMS module signing via the privileged helper.",
+                "Set up Secure Boot signing for custom kernel modules",
             );
             if resp.clicked() {
                 enroll_requested = true;
@@ -1745,5 +1947,156 @@ mod tests {
         h2.run();
         assert_all_controls_named(&h2);
         assert!(h2.query_by_role_and_label(Role::Tab, "Deckify").is_some());
+    }
+
+    #[test]
+    fn kernels_page_enables_ubuntu_noble_cachyos_and_blocks_popos_kernelstub() {
+        use debian_update_core::sysroot::SysRoot;
+        use debian_update_core::testkit::TempDir;
+
+        let noble_tmp = TempDir::new("kernels-noble").expect("tmp");
+        let noble_root = SysRoot::at(noble_tmp.path());
+        std::fs::create_dir_all(noble_root.path("/etc")).expect("mkdir");
+        std::fs::write(
+            noble_root.path("/etc/os-release"),
+            "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n",
+        )
+        .expect("os-release");
+        let noble_profile = DistroProfile::detect(&noble_root);
+
+        let model = KernelPageModel {
+            cpu_level: Some(CpuLevel::V3),
+            ..KernelPageModel::default()
+        };
+        let mut h_noble = Harness::builder()
+            .with_size([960.0, 900.0])
+            .build_ui(move |ui| {
+                let mut st = KernelCachyOsState::default();
+                let _ = show_kernels_page_with_profile(ui, &model, &mut st, Some(&noble_profile));
+            });
+        h_noble.run();
+        assert_all_controls_named(&h_noble);
+        let install_btn = h_noble
+            .query_by_role_and_label(Role::Button, "Install / update CachyOS (Standard)")
+            .expect("CachyOS install button");
+        assert!(!install_btn.accesskit_node().is_disabled());
+
+        let pop_tmp = TempDir::new("kernels-popos").expect("tmp");
+        let pop_root = SysRoot::at(pop_tmp.path());
+        std::fs::create_dir_all(pop_root.path("/etc/kernelstub")).expect("mkdir");
+        std::fs::write(
+            pop_root.path("/etc/os-release"),
+            "ID=pop\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\nPRETTY_NAME=\"Pop!_OS 24.04 LTS\"\n",
+        )
+        .expect("os-release");
+        std::fs::write(pop_root.path("/etc/kernelstub/configuration"), "{}").expect("cfg");
+        let pop_profile = DistroProfile::detect(&pop_root);
+
+        let model_pop = KernelPageModel {
+            cpu_level: Some(CpuLevel::V3),
+            ..KernelPageModel::default()
+        };
+        let mut h_pop = Harness::builder()
+            .with_size([960.0, 900.0])
+            .build_ui(move |ui| {
+                let mut st = KernelCachyOsState::default();
+                let _ = show_kernels_page_with_profile(ui, &model_pop, &mut st, Some(&pop_profile));
+            });
+        h_pop.run();
+        assert_all_controls_named(&h_pop);
+        let pop_install_btn = h_pop
+            .query_by_role_and_label(Role::Button, "Install / update CachyOS (Standard)")
+            .expect("CachyOS install button");
+        assert!(pop_install_btn.accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn kernels_page_shows_distro_stock_track_and_disables_eac_remove_when_running_eac() {
+        use debian_update_core::sysroot::SysRoot;
+        use debian_update_core::testkit::TempDir;
+
+        let kubuntu_tmp = TempDir::new("kernels-kubuntu").expect("tmp");
+        let kubuntu_root = SysRoot::at(kubuntu_tmp.path());
+        std::fs::create_dir_all(kubuntu_root.path("/etc")).expect("mkdir");
+        std::fs::create_dir_all(kubuntu_root.path("/var/lib/dpkg")).expect("mkdir dpkg");
+        std::fs::write(
+            kubuntu_root.path("/etc/os-release"),
+            "ID=ubuntu\nVERSION_ID=\"26.10\"\nVERSION_CODENAME=stonking\nPRETTY_NAME=\"Ubuntu 26.10\"\n",
+        )
+        .expect("os-release");
+        std::fs::write(
+            kubuntu_root.path("/var/lib/dpkg/status"),
+            "Package: kubuntu-desktop\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.0\n\n",
+        )
+        .expect("status");
+        let kubuntu_profile = DistroProfile::detect(&kubuntu_root);
+
+        let generic = KernelRelease::parse("7.3.0-11-generic").expect("generic kernel");
+        let stock_model = KernelPageModel {
+            running: Some(generic.clone()),
+            installed: vec![generic],
+            cpu_level: Some(CpuLevel::Znver4),
+            ..KernelPageModel::default()
+        };
+        let mut h_stock = Harness::builder()
+            .with_size([960.0, 900.0])
+            .build_ui(move |ui| {
+                let mut st = KernelCachyOsState::default();
+                let _ = show_kernels_page_with_profile(
+                    ui,
+                    &stock_model,
+                    &mut st,
+                    Some(&kubuntu_profile),
+                );
+            });
+        h_stock.run();
+        assert_all_controls_named(&h_stock);
+        assert!(
+            h_stock
+                .query_by_role_and_label(Role::Label, "Kubuntu stock")
+                .is_some()
+        );
+        assert!(
+            h_stock
+                .query_by_role_and_label(Role::Label, "Debian stock")
+                .is_none()
+        );
+
+        let eac_running =
+            KernelRelease::parse("7.3.7-3-cachyos-eac").expect("eac kernel release");
+        let eac_model = KernelPageModel {
+            running: Some(eac_running),
+            cpu_level: Some(CpuLevel::Znver4),
+            eac: Some(EacBootloaderStatus {
+                verdict: eac::EacVerdict::NeedsSetup,
+                eac_kernel_installed: Some("7.3.7-3-cachyos-eac".to_owned()),
+                cert_enrolled_uefi_db: true,
+                tpm2_present: true,
+                iommu_enforcing: true,
+                secure_boot_enabled: true,
+                recovery_key_risk: false,
+                eac_boot_entry_staged: false,
+                findings: Vec::new(),
+            }),
+            ..KernelPageModel::default()
+        };
+        let mut h_eac = Harness::builder()
+            .with_size([960.0, 900.0])
+            .build_ui(move |ui| {
+                let mut st = KernelCachyOsState {
+                    active_tab: KernelsTab::Eac,
+                    ..KernelCachyOsState::default()
+                };
+                let _ = show_kernels_page_with_cachyos(ui, &eac_model, &mut st);
+            });
+        h_eac.run();
+        assert_all_controls_named(&h_eac);
+        let remove_btn = h_eac
+            .query_by_role_and_label(Role::Button, "Remove EAC mode")
+            .expect("Remove EAC mode button shown when EAC kernel is installed");
+        assert!(
+            remove_btn.accesskit_node().is_disabled(),
+            "Remove EAC mode must be disabled while booted into an EAC kernel"
+        );
     }
 }

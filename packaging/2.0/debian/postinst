@@ -61,7 +61,168 @@ enable_and_start_units() {
     # Only invoke systemd when PID 1 is actually systemd (safe inside containers/chroots)
     if [ -d /run/systemd/system ] && command -v deb-systemd-invoke >/dev/null 2>&1; then
         deb-systemd-invoke start debian-update-check.timer >/dev/null 2>&1 || true
-        deb-systemd-invoke start --no-block debian-update-check.service >/dev/null 2>&1 || true
+        if command -v systemd-run >/dev/null 2>&1; then
+            systemd-run --no-block --on-active=15s --unit=debian-update-check-postinst \
+                deb-systemd-invoke start --no-block debian-update-check.service >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+dpkg_pkg_installed() {
+    local pkg="$1"
+    local status=""
+    if ! command -v dpkg-query >/dev/null 2>&1; then
+        return 1
+    fi
+    status="$(dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null || true)"
+    [ "$status" = "install ok installed" ]
+}
+
+detect_distro_icon_slug() {
+    local os_id=""
+    local os_id_like=""
+    local os_pretty=""
+    local ubuntu_codename=""
+    local debian_codename=""
+    local key=""
+    local val=""
+
+    if [ -r /etc/os-release ]; then
+        while IFS='=' read -r key val; do
+            val="${val%\"}"
+            val="${val#\"}"
+            val="${val%\'}"
+            val="${val#\'}"
+            case "$key" in
+                ID) os_id="${val,,}" ;;
+                ID_LIKE) os_id_like="${val,,}" ;;
+                PRETTY_NAME) os_pretty="$val" ;;
+                UBUNTU_CODENAME) ubuntu_codename="${val,,}" ;;
+                DEBIAN_CODENAME) debian_codename="${val,,}" ;;
+            esac
+        done < /etc/os-release
+    fi
+
+    # 1. Dedicated derivatives (precedence prevents MX / LMDE / Pop!_OS misidentification)
+    if [ -f /etc/mx-version ] || [ "$os_id" = "mx" ]; then
+        echo "mxlinux"
+        return 0
+    fi
+    if [ "$os_id" = "pop" ] || [ -f /etc/pop-os/os-release ] || [ -f /etc/kernelstub/configuration ]; then
+        echo "popos"
+        return 0
+    fi
+    if [ "$os_id" = "linuxmint" ] || [ -f /etc/linuxmint/info ]; then
+        if [ -n "$debian_codename" ] && [ -z "$ubuntu_codename" ]; then
+            echo "lmde"
+            return 0
+        fi
+        if [[ "$os_pretty" == *LMDE* ]] || { [ -r /etc/linuxmint/info ] && grep -Eqi 'LMDE|EDITION=.*Debian' /etc/linuxmint/info 2>/dev/null; }; then
+            echo "lmde"
+            return 0
+        fi
+        if [[ "$os_id_like" == *debian* ]] && [[ "$os_id_like" != *ubuntu* ]] && [ -z "$ubuntu_codename" ]; then
+            echo "lmde"
+            return 0
+        fi
+        echo "linuxmint"
+        return 0
+    fi
+    if [ "$os_id" = "devuan" ] || [ -f /etc/devuan_version ]; then
+        echo "devuan"
+        return 0
+    fi
+    if [ -f /etc/antix-version ] || [ "$os_id" = "antix" ]; then
+        echo "antix"
+        return 0
+    fi
+    if [ "$os_id" = "sparky" ] || [ -f /etc/sparky-version ]; then
+        echo "sparky"
+        return 0
+    fi
+    if [ "$os_id" = "kali" ]; then
+        echo "kali"
+        return 0
+    fi
+    if [ "$os_id" = "zorin" ]; then
+        echo "zorin"
+        return 0
+    fi
+
+    # 2. Explicit Ubuntu flavor IDs and Ubuntu flavor desktop metapackages
+    case "$os_id" in
+        kubuntu) echo "kubuntu"; return 0 ;;
+        xubuntu) echo "xubuntu"; return 0 ;;
+        lubuntu) echo "lubuntu"; return 0 ;;
+        ubuntu-mate) echo "ubuntu-mate"; return 0 ;;
+        ubuntu-budgie) echo "ubuntu-budgie"; return 0 ;;
+        ubuntustudio) echo "ubuntu-studio"; return 0 ;;
+        ubuntucinnamon) echo "ubuntu-cinnamon"; return 0 ;;
+        ubuntu-unity) echo "ubuntu-unity"; return 0 ;;
+        ubuntukylin) echo "ubuntu-kylin"; return 0 ;;
+        edubuntu) echo "edubuntu"; return 0 ;;
+    esac
+
+    if [ "$os_id" = "ubuntu" ]; then
+        if dpkg_pkg_installed kubuntu-desktop || dpkg_pkg_installed kubuntu-settings-desktop || [ -d /usr/share/kubuntu-default-settings ]; then echo "kubuntu"; return 0; fi
+        if dpkg_pkg_installed xubuntu-desktop; then echo "xubuntu"; return 0; fi
+        if dpkg_pkg_installed lubuntu-desktop; then echo "lubuntu"; return 0; fi
+        if dpkg_pkg_installed ubuntu-mate-desktop; then echo "ubuntu-mate"; return 0; fi
+        if dpkg_pkg_installed ubuntu-budgie-desktop; then echo "ubuntu-budgie"; return 0; fi
+        if dpkg_pkg_installed ubuntustudio-desktop; then echo "ubuntu-studio"; return 0; fi
+        if dpkg_pkg_installed ubuntucinnamon-desktop; then echo "ubuntu-cinnamon"; return 0; fi
+        if dpkg_pkg_installed ubuntu-unity-desktop; then echo "ubuntu-unity"; return 0; fi
+        if dpkg_pkg_installed ubuntukylin-desktop; then echo "ubuntu-kylin"; return 0; fi
+        if dpkg_pkg_installed edubuntu-desktop; then echo "edubuntu"; return 0; fi
+        echo "ubuntu"
+        return 0
+    fi
+
+    # 3. Pure Debian & fallback
+    if [ "$os_id" = "debian" ]; then
+        echo "debian"
+        return 0
+    fi
+
+    echo "generic-linux"
+}
+
+configure_app_icon_alternative() {
+    if ! command -v update-alternatives >/dev/null 2>&1; then
+        return 0
+    fi
+
+    local slug=""
+    slug="$(detect_distro_icon_slug || echo "debian")"
+
+    if [ "$slug" = "debian" ]; then
+        # Preserve untouched Debian PNG icon on pure Debian hosts
+        if [ -f /usr/share/icons/hicolor/128x128/apps/debian-update-ok.png ]; then
+            update-alternatives --remove-all debian-update-app-svg >/dev/null 2>&1 || true
+            update-alternatives --install \
+                /usr/share/icons/hicolor/128x128/apps/debian-update-app.png \
+                debian-update-app-png \
+                /usr/share/icons/hicolor/128x128/apps/debian-update-ok.png 100 >/dev/null 2>&1 || true
+            update-alternatives --set \
+                debian-update-app-png \
+                /usr/share/icons/hicolor/128x128/apps/debian-update-ok.png >/dev/null 2>&1 || true
+        fi
+        return 0
+    fi
+
+    local target="/usr/share/icons/hicolor/scalable/apps/debian-update-${slug}.svg"
+    if [ ! -f "$target" ]; then
+        target="/usr/share/icons/hicolor/scalable/apps/debian-update-generic-linux.svg"
+    fi
+    if [ -f "$target" ]; then
+        update-alternatives --remove-all debian-update-app-png >/dev/null 2>&1 || true
+        update-alternatives --install \
+            /usr/share/icons/hicolor/scalable/apps/debian-update-app.svg \
+            debian-update-app-svg \
+            "$target" 100 >/dev/null 2>&1 || true
+        update-alternatives --set \
+            debian-update-app-svg \
+            "$target" >/dev/null 2>&1 || true
     fi
 }
 
@@ -81,6 +242,7 @@ case "${1:-}" in
         fi
         tighten_runtime_paths
         enable_and_start_units
+        configure_app_icon_alternative
         update_desktop_caches
         ;;
     abort-upgrade|abort-remove|abort-deconfigure)

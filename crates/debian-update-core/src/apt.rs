@@ -415,11 +415,80 @@ enum List {
     KeptBack,
     Phased,
     HeldChanged,
+    IgnoredEsm,
     Other,
+}
+
+/// Returns `true` when `line` is an Ubuntu Pro / ESM promotional notice injected by
+/// `/etc/apt/apt.conf.d/20apt-esm-hook.conf` (`ubuntu-pro-client`).
+///
+/// Never matches real `Inst`/`Remv`/`Purg`/`Conf` lines, APT summary lines, or real package
+/// tokens such as `ubuntu-pro-client`.
+#[must_use]
+pub fn is_ubuntu_pro_nag_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("Inst ")
+        || trimmed.starts_with("Remv ")
+        || trimmed.starts_with("Purg ")
+        || trimmed.starts_with("Conf ")
+        || trimmed.starts_with("E: ")
+        || trimmed.starts_with("W: ")
+        || parse_summary(trimmed).is_some()
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("ubuntu pro")
+        || lower.contains("https://ubuntu.com/pro")
+        || lower.contains("https://ubuntu.com/esm")
+        || lower.contains("ubuntu.com/pro")
+        || lower.contains("ubuntu.com/esm")
+        || lower.contains("esm-apps")
+        || lower.contains("esm-infra")
+        || lower.contains("enable esm apps")
+        || lower.contains("sudo pro status")
+        || lower.contains("pro security-status")
+        || lower.contains("pro attach")
+        || lower.contains("additional future security updates")
+        || lower.ends_with("standard lts security updates")
+}
+
+/// Removes Ubuntu Pro / ESM promotional notice blocks (headings, indented ESM-only package lists,
+/// and promo footers) from APT output while preserving all real package lines and summaries.
+#[must_use]
+pub fn strip_ubuntu_pro_notices(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_esm_block = false;
+    for line in text.lines() {
+        if in_esm_block {
+            if line.starts_with("  ") || line.starts_with('\t') {
+                continue;
+            }
+            in_esm_block = false;
+        }
+        if is_ubuntu_pro_nag_line(line) {
+            if line.trim_end().ends_with(':') {
+                in_esm_block = true;
+            }
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if text.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    out
 }
 
 fn heading(line: &str) -> Option<List> {
     let l = line.strip_suffix(':')?;
+    if is_ubuntu_pro_nag_line(line) {
+        return Some(List::IgnoredEsm);
+    }
     if !l.starts_with("The following") && !l.ends_with("Not upgrading") {
         return None;
     }
@@ -441,16 +510,25 @@ pub fn parse_simulation(text: &str) -> Result<Simulation, ParseError> {
     let mut list = List::Other;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("  ") {
+            if matches!(list, List::IgnoredEsm) || is_ubuntu_pro_nag_line(line) {
+                continue;
+            }
             let target = match list {
                 List::KeptBack => &mut sim.kept_back,
                 List::Phased => &mut sim.phased,
                 List::HeldChanged => &mut sim.held_changed,
-                List::Other => continue,
+                List::IgnoredEsm | List::Other => continue,
             };
             target.extend(rest.split_whitespace().map(str::to_owned));
             continue;
         }
         list = List::Other;
+        if is_ubuntu_pro_nag_line(line) {
+            if line.trim_end().ends_with(':') {
+                list = List::IgnoredEsm;
+            }
+            continue;
+        }
         if let Some(h) = heading(line) {
             list = h;
         } else if let Some(rest) = line.strip_prefix("Inst ") {

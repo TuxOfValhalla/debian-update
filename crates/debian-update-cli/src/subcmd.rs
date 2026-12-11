@@ -2009,27 +2009,7 @@ fn upstream_deb_version(version: &str) -> &str {
 }
 
 fn detect_nvidia_userspace_version(installed: &[dpkg::Package]) -> Option<String> {
-    const USERSPACE_PKGS: &[&str] = &[
-        "cachyos-nvidia-userspace-norse",
-        "cachyos-nvidia-libs-norse",
-        "nvidia-driver",
-        "nvidia-open",
-        "nvidia-driver-libs",
-        "libglx-nvidia0",
-        "libnvidia-glcore",
-    ];
-    for wanted in USERSPACE_PKGS {
-        if let Some(pkg) = installed
-            .iter()
-            .find(|p| p.is_installed() && p.name == *wanted)
-        {
-            let upstream = upstream_deb_version(&pkg.version);
-            if !upstream.is_empty() {
-                return Some(upstream.to_owned());
-            }
-        }
-    }
-    None
+    nvidia::detect_nvidia_userspace_version(installed)
 }
 
 fn scan_dkms_nvidia_versions(
@@ -4147,6 +4127,10 @@ fn run_eac(root: &SysRoot, runner: &dyn CommandRunner, json: bool, out: &mut dyn
                     ),
                     ("bpf_lsm_active", Json::Bool(snap.bpf_lsm_active)),
                     ("init_is_systemd", Json::Bool(snap.init_is_systemd)),
+                    ("init_runtime", Json::str(snap.init_runtime.as_str())),
+                    ("securityfs_mounted", Json::Bool(snap.securityfs_mounted)),
+                    ("eac_socket_listening", Json::Bool(snap.eac_socket_listening)),
+                    ("eac_daemon_installed", Json::Bool(snap.eac_daemon_installed)),
                     (
                         "esp_mount",
                         Json::opt_str(snap.esp_mount.as_ref().map(|p| p.display().to_string())),
@@ -4216,7 +4200,7 @@ fn run_eac(root: &SysRoot, runner: &dyn CommandRunner, json: bool, out: &mut dyn
         let _ = writeln!(s, "EAC CA trust: {}", snap.eac_cert_trust.as_str());
         let _ = writeln!(
             s,
-            "Checklist: uefi={} secure_boot={} tpm2={} iommu={} iommu_pt={} lockdown={} bpf_lsm={} systemd={}",
+            "Checklist: uefi={} secure_boot={} tpm2={} iommu={} iommu_pt={} lockdown={} bpf_lsm={} securityfs={} init={}",
             snap.uefi_booted,
             snap.secure_boot_enabled,
             snap.tpm2_present,
@@ -4224,7 +4208,8 @@ fn run_eac(root: &SysRoot, runner: &dyn CommandRunner, json: bool, out: &mut dyn
             snap.iommu_passthrough_active,
             snap.lockdown_mode.as_str(),
             snap.bpf_lsm_active,
-            snap.init_is_systemd
+            snap.securityfs_mounted,
+            snap.init_runtime.as_str()
         );
         let kexec_str = match snap.kexec_disabled {
             Some(true) => "disabled",
@@ -4982,6 +4967,68 @@ mod tests {
 
         let _ = fs::remove_dir_all(&td);
     }
+
+    #[test]
+    fn prepare_nonsystemd_eac_child_env_checks_socket_and_prepends_scoped_paths() {
+        let td = std::env::temp_dir().join(format!(
+            "debian-update-eac-nonsystemd-env-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&td);
+        let root = SysRoot::at(&td);
+
+        // 1. Systemd host: returns empty overrides without requiring /proc/net/unix.
+        fs::create_dir_all(root.path("/run/systemd/system")).expect("mkdir systemd");
+        let sd_env = prepare_nonsystemd_eac_child_env(&root, Some("/usr/bin"), None)
+            .expect("systemd ok");
+        assert!(sd_env.is_empty());
+
+        // 2. Non-systemd without @easyanticheat_eos listener: fails with actionable hint.
+        fs::remove_dir_all(root.path("/run/systemd/system")).expect("rm systemd");
+        let err = prepare_nonsystemd_eac_child_env(&root, Some("/usr/bin"), None)
+            .expect_err("missing socket must error");
+        assert!(err.contains("@easyanticheat_eos"));
+        assert!(err.contains("norse-eac-service"));
+
+        // 3. Non-systemd with active listener, no private libsystemd.so.0: prepends PATH only.
+        fs::create_dir_all(root.path("/proc/net")).expect("mkdir proc/net");
+        fs::write(
+            root.path("/proc/net/unix"),
+            "Num       RefCount Protocol Flags    Type St Inode Path\n\
+             0000000000000000: 00000002 00000000 00010000 0005 01 12345 @easyanticheat_eos\n",
+        )
+        .expect("write proc/net/unix");
+        let env_path_only =
+            prepare_nonsystemd_eac_child_env(&root, Some("/usr/bin:/bin"), None)
+                .expect("listener ok");
+        assert_eq!(
+            env_path_only,
+            vec![("PATH", "/usr/libexec/norse-eac/bin:/usr/bin:/bin".to_owned())]
+        );
+
+        // 4. With private libsystemd.so.0 present: also prepends LD_LIBRARY_PATH.
+        fs::create_dir_all(root.path(eac::NORSE_EAC_LIB_DIR)).expect("mkdir lib");
+        fs::write(root.path(eac::NORSE_EAC_LIBSYSTEMD_SYMLINK_PATH), b"elf")
+            .expect("write libsystemd");
+        let env_both = prepare_nonsystemd_eac_child_env(
+            &root,
+            Some("/usr/bin:/bin"),
+            Some("/opt/custom/lib"),
+        )
+        .expect("listener + lib ok");
+        assert_eq!(
+            env_both,
+            vec![
+                ("PATH", "/usr/libexec/norse-eac/bin:/usr/bin:/bin".to_owned()),
+                (
+                    "LD_LIBRARY_PATH",
+                    "/usr/libexec/norse-eac/lib:/opt/custom/lib".to_owned()
+                ),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&td);
+    }
 }
 
 /// Runs `debian-update eac-run` (`norse-eac-run %command%`).
@@ -5015,6 +5062,62 @@ pub fn run_eac_run(dry_run: bool, argv: &[String]) -> i32 {
     )
 }
 
+/// Computes child environment overrides for launching a game under `*cachyos-eac*` on a
+/// non-systemd host (`!/run/systemd/system`):
+/// * Verifies `@easyanticheat_eos` is listening in `/proc/net/unix`.
+/// * Prepends `/usr/libexec/norse-eac/bin` to `PATH`.
+/// * Prepends `/usr/libexec/norse-eac/lib` to `LD_LIBRARY_PATH` ONLY if
+///   `/usr/libexec/norse-eac/lib/libsystemd.so.0` exists.
+fn prepare_nonsystemd_eac_child_env(
+    root: &SysRoot,
+    current_path: Option<&str>,
+    current_ld_library_path: Option<&str>,
+) -> Result<Vec<(&'static str, String)>, String> {
+    if root.path("/run/systemd/system").is_dir() {
+        return Ok(Vec::new());
+    }
+    if !eac::is_eac_socket_listening(root) {
+        return Err(
+            "non-systemd host has no active @easyanticheat_eos listener in /proc/net/unix; \
+             run `service norse-eac-service start` and verify /usr/local/bin/easyanticheat_eos is installed."
+                .to_owned(),
+        );
+    }
+
+    let mut env_overrides = Vec::new();
+    let new_path = match current_path.filter(|p| !p.is_empty()) {
+        Some(existing)
+            if existing
+                .split(':')
+                .next()
+                .is_some_and(|first| first == eac::NORSE_EAC_BIN_DIR) =>
+        {
+            existing.to_owned()
+        }
+        Some(existing) => format!("{}:{existing}", eac::NORSE_EAC_BIN_DIR),
+        None => format!("{}:/usr/local/bin:/usr/bin:/bin", eac::NORSE_EAC_BIN_DIR),
+    };
+    env_overrides.push(("PATH", new_path));
+
+    if root.path(eac::NORSE_EAC_LIBSYSTEMD_SYMLINK_PATH).exists() {
+        let new_ld = match current_ld_library_path.filter(|p| !p.is_empty()) {
+            Some(existing)
+                if existing
+                    .split(':')
+                    .next()
+                    .is_some_and(|first| first == eac::NORSE_EAC_LIB_DIR) =>
+            {
+                existing.to_owned()
+            }
+            Some(existing) => format!("{}:{existing}", eac::NORSE_EAC_LIB_DIR),
+            None => eac::NORSE_EAC_LIB_DIR.to_owned(),
+        };
+        env_overrides.push(("LD_LIBRARY_PATH", new_ld));
+    }
+
+    Ok(env_overrides)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_eac_run_inner(
     argv: &[String],
@@ -5032,6 +5135,23 @@ fn run_eac_run_inner(
     }
 
     if eac::is_eac_kernel_release(kernel_release) {
+        let host_root = SysRoot::real();
+        let cur_path = std::env::var("PATH").ok();
+        let cur_ld = std::env::var("LD_LIBRARY_PATH").ok();
+        let env_overrides = match prepare_nonsystemd_eac_child_env(
+            &host_root,
+            cur_path.as_deref(),
+            cur_ld.as_deref(),
+        ) {
+            Ok(overrides) => overrides,
+            Err(err) => {
+                let _ = writeln!(out, "eac-run: {err}");
+                if !dry_run {
+                    return exit::ERROR;
+                }
+                Vec::new()
+            }
+        };
         if dry_run {
             let _ = writeln!(
                 out,
@@ -5040,10 +5160,12 @@ fn run_eac_run_inner(
             );
             return exit::OK;
         }
-        return match std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .status()
-        {
+        let mut cmd = std::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        for (k, v) in env_overrides {
+            cmd.env(k, v);
+        }
+        return match cmd.status() {
             Ok(status) => status.code().unwrap_or(exit::ERROR),
             Err(err) => {
                 let _ = writeln!(out, "eac-run: failed to launch '{}': {err}", argv[0]);

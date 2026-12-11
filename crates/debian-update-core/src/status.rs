@@ -182,6 +182,8 @@ pub struct Status {
     pub flatpak_installed: bool,
     /// v2.
     pub reboot_packages: Vec<String>,
+    /// Running kernel boot id (`/proc/sys/kernel/random/boot_id`), omitted when empty.
+    pub boot_id: String,
 }
 
 impl Status {
@@ -212,7 +214,7 @@ impl Status {
             .iter()
             .map(|h| json!({ "path": h.path, "pid": h.pid, "command": h.command }))
             .collect();
-        json!({
+        let mut obj = json!({
             "schema_version": self.schema_version,
             "generator": self.generator,
             "apt_updates": self.apt_updates,
@@ -241,7 +243,11 @@ impl Status {
             },
             "flatpak_installed": self.flatpak_installed,
             "reboot_packages": self.reboot_packages,
-        })
+        });
+        if !self.boot_id.is_empty() {
+            obj["boot_id"] = self.boot_id.clone().into();
+        }
+        obj
     }
 
     /// The status as pretty JSON (1.0 used `indent=2`), with a final newline.
@@ -287,6 +293,8 @@ pub struct StatusView {
     pub flatpak_installed: Option<bool>,
     /// `dpkg.interrupted` (v2 only).
     pub dpkg_interrupted: Option<bool>,
+    /// Optional `boot_id` emitted by newer checkers.
+    pub boot_id: String,
 }
 
 impl StatusView {
@@ -356,6 +364,7 @@ impl StatusView {
             apt_not_upgraded,
             flatpak_installed: v["flatpak_installed"].as_bool(),
             dpkg_interrupted: v["dpkg"]["interrupted"].as_bool(),
+            boot_id: v["boot_id"].as_str().unwrap_or("").trim().to_owned(),
         })
     }
 
@@ -434,6 +443,7 @@ mod tests {
             },
             flatpak_installed: false,
             reboot_packages: vec![],
+            boot_id: String::new(),
         }
     }
 
@@ -509,5 +519,15 @@ mod tests {
         assert!(StatusView::parse("[]").is_err());
         assert!(StatusView::parse("{").is_err());
         assert!(StatusView::parse("").is_err());
+    }
+
+    #[test]
+    fn boot_id_round_trips_only_when_non_empty() {
+        let without = sample();
+        assert!(without.to_value().get("boot_id").is_none());
+        let mut with_id = sample();
+        with_id.boot_id = "11111111-2222-3333-4444-555555555555".into();
+        let view = StatusView::parse(&with_id.to_json()).expect("parse");
+        assert_eq!(view.boot_id, "11111111-2222-3333-4444-555555555555");
     }
 }

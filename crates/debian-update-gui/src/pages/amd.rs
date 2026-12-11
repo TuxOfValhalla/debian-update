@@ -41,19 +41,29 @@ fn toggle_details(ui: &Ui, id: Id, current: bool) {
     ui.data_mut(|d| d.insert_temp(id, !current));
 }
 
-fn collect_alerts(report: &AmdHardwareReport) -> Vec<String> {
+fn collect_alerts(report: &AmdHardwareReport, is_ubuntu_family: bool) -> Vec<String> {
     let mut alerts = Vec::new();
     if report.amdgpu_dkms_installed {
-        alerts.push(
+        alerts.push(if is_ubuntu_family {
+            "Out-of-tree amdgpu-dkms or amdgpu-core package is installed and conflicts with Ubuntu's in-tree amdgpu kernel driver."
+                .to_owned()
+        } else {
             "Out-of-tree amdgpu-dkms or amdgpu-core package is installed and conflicts with Debian's in-tree amdgpu kernel driver."
-                .to_owned(),
-        );
+                .to_owned()
+        });
     }
     if !report.foreign_amd_repos.is_empty() {
-        alerts.push(format!(
-            "Foreign AMD/Mesa APT repository configured ({}). Debian testing/sid requires native Debian Mesa and kernel drivers.",
-            report.foreign_amd_repos.join(", ")
-        ));
+        alerts.push(if is_ubuntu_family {
+            format!(
+                "Foreign AMD/Mesa APT repository configured ({}). Ubuntu requires native Ubuntu Mesa and kernel drivers.",
+                report.foreign_amd_repos.join(", ")
+            )
+        } else {
+            format!(
+                "Foreign AMD/Mesa APT repository configured ({}). Debian testing/sid requires native Debian Mesa and kernel drivers.",
+                report.foreign_amd_repos.join(", ")
+            )
+        });
     }
     if report.mesa_multiarch_coherent == Some(false) {
         alerts.push(
@@ -62,10 +72,13 @@ fn collect_alerts(report: &AmdHardwareReport) -> Vec<String> {
         );
     }
     if !report.firmware_installed {
-        alerts.push(
+        alerts.push(if is_ubuntu_family {
+            "linux-firmware is not installed; AMD GPUs require Ubuntu main linux-firmware microcode for full acceleration."
+                .to_owned()
+        } else {
             "firmware-amd-graphics is not installed; AMD GPUs require Debian non-free-firmware microcode for full acceleration."
-                .to_owned(),
-        );
+                .to_owned()
+        });
     }
     if report.libamdhip64_5_broken {
         alerts.push(
@@ -75,7 +88,7 @@ fn collect_alerts(report: &AmdHardwareReport) -> Vec<String> {
     }
     if !report.global_rocm_ld_so_conf.is_empty() {
         alerts.push(format!(
-            "Global /opt/rocm linker configuration detected ({}) which can shadow Debian system libraries.",
+            "Global /opt/rocm linker configuration detected ({}) which can shadow system libraries.",
             report.global_rocm_ld_so_conf.join(", ")
         ));
     }
@@ -129,7 +142,18 @@ fn help_spec(
 
 /// Renders the read-only AMD Graphics and optional ROCm compute guidance view.
 pub fn show_amd_graphics_view(ui: &mut Ui, model: &AmdGraphicsViewModel) -> AmdViewAction {
+    show_amd_graphics_view_for_distro(ui, model, false)
+}
+
+/// Renders the read-only AMD Graphics view with Ubuntu-family vs Debian labeling.
+pub fn show_amd_graphics_view_for_distro(
+    ui: &mut Ui,
+    model: &AmdGraphicsViewModel,
+    is_ubuntu_family: bool,
+) -> AmdViewAction {
     let t = theme::tokens_of(ui);
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let mut action = AmdViewAction::None;
     let report = &model.report;
 
@@ -141,14 +165,19 @@ pub fn show_amd_graphics_view(ui: &mut Ui, model: &AmdGraphicsViewModel) -> AmdV
                 ui.spacing_mut().item_spacing.x = space::LG;
                 widgets::tile(ui, Icon::Gpu, Tone::Neutral, true, size::TILE);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let refresh =
-                        widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small);
+                    let refresh = widgets::button(
+                        ui,
+                        i18n.get(Key::GUI_COMMON_REFRESH),
+                        Some(Icon::Restart),
+                        Kind::Ghost,
+                        Size::Small,
+                    );
                     help_card::attach(
                         &refresh,
                         &help_spec(
                             "Refresh AMD graphics status",
                             "Re-scans PCI display adapters, Mesa libraries, and optional ROCm packages without modifying your system.",
-                            &["AMD", "Read-only"],
+                            &["AMD", i18n.get(Key::GUI_COMMON_READ_ONLY)],
                             Some("Checks sysfs PCI devices, dpkg multiarch Mesa status, and /dev/kfd."),
                             Some("lspci -nnk | grep -A3 -i 'vga\\|display'"),
                         ),
@@ -158,10 +187,10 @@ pub fn show_amd_graphics_view(ui: &mut Ui, model: &AmdGraphicsViewModel) -> AmdV
                     }
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.y = space::XS;
-                        widgets::label(ui, "No AMD graphics hardware detected", Txt::Title, t.text);
+                        widgets::label(ui, i18n.get(Key::GUI_AMD_NONE_TITLE), Txt::Title, t.text);
                         widgets::label(
                             ui,
-                            "No AMD PCI display controllers or AMD/ROCm configuration conflicts were found on this host.",
+                            i18n.get(Key::GUI_AMD_NONE_BODY),
                             Txt::Body,
                             t.text_muted,
                         );
@@ -174,14 +203,20 @@ pub fn show_amd_graphics_view(ui: &mut Ui, model: &AmdGraphicsViewModel) -> AmdV
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::MD;
-        widgets::label_line(ui, "AMD graphics", Txt::Title, t.text);
-        let refresh = widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small);
+        widgets::label_line(ui, i18n.get(Key::GUI_AMD_TITLE), Txt::Title, t.text);
+        let refresh = widgets::button(
+            ui,
+            i18n.get(Key::GUI_COMMON_REFRESH),
+            Some(Icon::Restart),
+            Kind::Ghost,
+            Size::Small,
+        );
         help_card::attach(
             &refresh,
             &help_spec(
                 "Refresh AMD graphics status",
                 "Re-scans your AMD GPU driver, 32-bit Mesa compatibility, and optional compute libraries without making changes.",
-                &["AMD", "Read-only"],
+                &["AMD", i18n.get(Key::GUI_COMMON_READ_ONLY)],
                 Some("Inspects sysfs PCI devices, Mesa :i386 parity, /dev/kfd, dmem cgroups, and OpenCL ICDs."),
                 Some("lspci -nnk | grep -A3 -i 'vga\\|display'"),
             ),
@@ -191,7 +226,7 @@ pub fn show_amd_graphics_view(ui: &mut Ui, model: &AmdGraphicsViewModel) -> AmdV
         }
     });
 
-    let alerts = collect_alerts(report);
+    let alerts = collect_alerts(report, is_ubuntu_family);
     if !alerts.is_empty() {
         let tone = if has_severe_conflict(report) {
             Tone::Bad
@@ -200,20 +235,26 @@ pub fn show_amd_graphics_view(ui: &mut Ui, model: &AmdGraphicsViewModel) -> AmdV
         };
         widgets::notice(ui, tone, Icon::Bug, |ui| {
             ui.spacing_mut().item_spacing.y = space::XS;
-            widgets::label(ui, "AMD graphics attention required", Txt::Title, t.text);
+            widgets::label(ui, i18n.get(Key::GUI_AMD_ATTENTION), Txt::Title, t.text);
             for alert in &alerts {
                 widgets::label(ui, alert, Txt::Body, t.text);
             }
         });
     }
 
-    show_status_card(ui, model, alerts.is_empty(), &t);
-    show_compute_guidance_card(ui, report.recommendation, &t);
+    show_status_card(ui, model, alerts.is_empty(), is_ubuntu_family, &t);
+    show_compute_guidance_card(ui, report.recommendation, is_ubuntu_family, &t);
 
     action
 }
 
-fn show_status_card(ui: &mut Ui, model: &AmdGraphicsViewModel, healthy: bool, t: &Tokens) {
+fn show_status_card(
+    ui: &mut Ui,
+    model: &AmdGraphicsViewModel,
+    healthy: bool,
+    is_ubuntu_family: bool,
+    t: &Tokens,
+) {
     let report = &model.report;
     let tile_tone = if healthy {
         Tone::Ok
@@ -252,12 +293,20 @@ fn show_status_card(ui: &mut Ui, model: &AmdGraphicsViewModel, healthy: bool, t:
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = space::MD;
-                let details_btn = widgets::expander(ui, "Details", open);
+                let details_btn = widgets::expander(
+                    ui,
+                    crate::tr(ui, debian_update_i18n::Key::GUI_COMMON_DETAILS),
+                    open,
+                );
                 help_card::attach(
                     &details_btn,
                     &help_spec(
                         "AMD hardware & driver details",
-                        "Shows detected AMD PCI devices, OpenCL runtime files, HSA architecture overrides, and installed Debian ROCm packages.",
+                        if is_ubuntu_family {
+                            "Shows detected AMD PCI devices, OpenCL runtime files, HSA architecture overrides, and installed Ubuntu universe ROCm packages."
+                        } else {
+                            "Shows detected AMD PCI devices, OpenCL runtime files, HSA architecture overrides, and installed Debian ROCm packages."
+                        },
                         &["AMD", "Diagnostics"],
                         Some("Inspects PCI slots, /etc/OpenCL/vendors/*.icd, HSA_OVERRIDE_GFX_VERSION, and video/render group membership."),
                         Some("lspci -nnk | grep -A3 -i 'vga\\|display'"),
@@ -270,7 +319,11 @@ fn show_status_card(ui: &mut Ui, model: &AmdGraphicsViewModel, healthy: bool, t:
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = space::XS;
                     let title = if healthy {
-                        "Debian Native Mesa Active (Recommended)"
+                        if is_ubuntu_family {
+                            crate::tr(ui, debian_update_i18n::Key::GUI_AMD_NATIVE_UBUNTU)
+                        } else {
+                            crate::tr(ui, debian_update_i18n::Key::GUI_AMD_NATIVE_DEBIAN)
+                        }
                     } else {
                         "AMD Graphics Configuration Conflict"
                     };
@@ -293,7 +346,7 @@ fn show_status_card(ui: &mut Ui, model: &AmdGraphicsViewModel, healthy: bool, t:
         });
 
         if open {
-            show_details_body(ui, report, t);
+            show_details_body(ui, report, is_ubuntu_family, t);
         }
     });
 }
@@ -313,7 +366,12 @@ fn format_runtime_meta(model: &AmdGraphicsViewModel) -> String {
     parts.join("  |  ")
 }
 
-fn show_details_body(ui: &mut Ui, report: &AmdHardwareReport, t: &Tokens) {
+fn show_details_body(
+    ui: &mut Ui,
+    report: &AmdHardwareReport,
+    is_ubuntu_family: bool,
+    t: &Tokens,
+) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = space::XS;
 
@@ -325,7 +383,12 @@ fn show_details_body(ui: &mut Ui, report: &AmdHardwareReport, t: &Tokens) {
                 t.text_muted,
             );
         } else {
-            widgets::label(ui, "Detected AMD PCI devices", Txt::Label, t.text);
+            widgets::label(
+                ui,
+                crate::tr(ui, debian_update_i18n::Key::GUI_AMD_PCI_DEVICES),
+                Txt::Label,
+                t.text,
+            );
             for gpu in &report.gpus {
                 let drv = gpu.kernel_driver.as_deref().unwrap_or("unbound");
                 widgets::label(
@@ -363,10 +426,15 @@ fn show_details_body(ui: &mut Ui, report: &AmdHardwareReport, t: &Tokens) {
         }
 
         if !report.rocm_pkgs_present.is_empty() {
+            let rocm_prefix = if is_ubuntu_family {
+                "Installed Ubuntu universe ROCm packages"
+            } else {
+                "Installed Debian ROCm packages"
+            };
             widgets::label(
                 ui,
                 format!(
-                    "Installed Debian ROCm packages: {}",
+                    "{rocm_prefix}: {}",
                     report.rocm_pkgs_present.join(", ")
                 ),
                 Txt::Small,
@@ -382,29 +450,48 @@ fn show_details_body(ui: &mut Ui, report: &AmdHardwareReport, t: &Tokens) {
 
 fn compute_recommendation_badge(
     recommendation: AmdComputeRecommendation,
+    is_ubuntu_family: bool,
 ) -> (&'static str, Tone, Option<Icon>) {
     match recommendation {
-        AmdComputeRecommendation::PureDebianMesaGamingDefault => {
-            ("Debian Mesa default", Tone::Ok, Some(Icon::Check))
-        }
+        AmdComputeRecommendation::PureDebianMesaGamingDefault => (
+            if is_ubuntu_family {
+                "Ubuntu Mesa default"
+            } else {
+                "Debian Mesa default"
+            },
+            Tone::Ok,
+            Some(Icon::Check),
+        ),
         AmdComputeRecommendation::RootlessPodmanDistrobox => (
             "Podman / Distrobox recommended",
             Tone::Ok,
             Some(Icon::Check),
         ),
-        AmdComputeRecommendation::NativeDebianRocmOptIn => {
-            ("Native Debian ROCm detected", Tone::Info, Some(Icon::Check))
-        }
+        AmdComputeRecommendation::NativeDebianRocmOptIn => (
+            if is_ubuntu_family {
+                "Native Ubuntu ROCm detected"
+            } else {
+                "Native Debian ROCm detected"
+            },
+            Tone::Info,
+            Some(Icon::Check),
+        ),
         AmdComputeRecommendation::ProhibitForeignRepoOrDkms => {
             ("Conflict active", Tone::Bad, Some(Icon::Bug))
         }
     }
 }
 
-fn show_compute_guidance_card(ui: &mut Ui, recommendation: AmdComputeRecommendation, t: &Tokens) {
+fn show_compute_guidance_card(
+    ui: &mut Ui,
+    recommendation: AmdComputeRecommendation,
+    is_ubuntu_family: bool,
+    t: &Tokens,
+) {
     let guide_id = Id::unique("doctor-amd-rocm-guide");
     let open = details_open(ui, guide_id);
-    let (badge_label, badge_tone, badge_icon) = compute_recommendation_badge(recommendation);
+    let (badge_label, badge_tone, badge_icon) =
+        compute_recommendation_badge(recommendation, is_ubuntu_family);
     let tile_tone = match recommendation {
         AmdComputeRecommendation::ProhibitForeignRepoOrDkms => Tone::Bad,
         AmdComputeRecommendation::NativeDebianRocmOptIn => Tone::Info,
@@ -421,14 +508,26 @@ fn show_compute_guidance_card(ui: &mut Ui, recommendation: AmdComputeRecommendat
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = space::MD;
-                let guide_btn = widgets::expander(ui, "ROCm & OpenCL guide", open);
+                let guide_btn = widgets::expander(
+                    ui,
+                    crate::tr(ui, debian_update_i18n::Key::GUI_AMD_ROCM_GUIDE),
+                    open,
+                );
                 help_card::attach(
                     &guide_btn,
                     &help_spec(
                         "Optional GPU compute (ROCm & OpenCL)",
-                        "Opens Debian guidance for optional AI/ML and GPU compute workloads using Podman/Distrobox containers or native Debian ROCm packages.",
+                        if is_ubuntu_family {
+                            "Opens Ubuntu guidance for optional AI/ML and GPU compute workloads using Podman/Distrobox containers or native Ubuntu universe ROCm packages."
+                        } else {
+                            "Opens Debian guidance for optional AI/ML and GPU compute workloads using Podman/Distrobox containers or native Debian ROCm packages."
+                        },
                         &["ROCm", "Optional"],
-                        Some("Covers rocm-podman-support, Debian Sid ROCm packages (libamdhip64-6, rocm-opencl-icd, amd-smi), and HSA_OVERRIDE_GFX_VERSION."),
+                        Some(if is_ubuntu_family {
+                            "Covers rocm-podman-support, Ubuntu universe ROCm packages (libamdhip64-6, rocm-opencl-icd, amd-smi), and HSA_OVERRIDE_GFX_VERSION."
+                        } else {
+                            "Covers rocm-podman-support, Debian Sid ROCm packages (libamdhip64-6, rocm-opencl-icd, amd-smi), and HSA_OVERRIDE_GFX_VERSION."
+                        }),
                         Some("rocminfo"),
                     ),
                 );
@@ -438,10 +537,19 @@ fn show_compute_guidance_card(ui: &mut Ui, recommendation: AmdComputeRecommendat
 
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = space::XS;
-                    widgets::label(ui, "Optional GPU compute (ROCm)", Txt::Title, t.text);
                     widgets::label(
                         ui,
-                        "Desktop and gaming work best on Debian's built-in Mesa driver. ROCm is only needed for AI/ML or GPU compute.",
+                        crate::tr(ui, debian_update_i18n::Key::GUI_AMD_COMPUTE_TITLE),
+                        Txt::Title,
+                        t.text,
+                    );
+                    widgets::label(
+                        ui,
+                        if is_ubuntu_family {
+                            "Desktop and gaming work best on Ubuntu's built-in Mesa driver. ROCm is only needed for AI/ML or GPU compute."
+                        } else {
+                            "Desktop and gaming work best on Debian's built-in Mesa driver. ROCm is only needed for AI/ML or GPU compute."
+                        },
                         Txt::Body,
                         t.text_muted,
                     );
@@ -462,7 +570,11 @@ fn show_compute_guidance_card(ui: &mut Ui, recommendation: AmdComputeRecommendat
                     Icon::Package,
                     Tone::Ok,
                     "Rootless Podman / Distrobox (rocm-podman-support, Recommended for AI/ML)",
-                    "Runs full ROCm 6.4/7.x containers over in-tree amdgpu /dev/kfd with zero risk to Debian Mesa or active sid/testing library transitions.",
+                    if is_ubuntu_family {
+                        "Runs full ROCm 6.4/7.x containers over in-tree amdgpu /dev/kfd with zero risk to Ubuntu Mesa or system libraries."
+                    } else {
+                        "Runs full ROCm 6.4/7.x containers over in-tree amdgpu /dev/kfd with zero risk to Debian Mesa or active sid/testing library transitions."
+                    },
                     if recommendation == AmdComputeRecommendation::RootlessPodmanDistrobox {
                         Some(("Recommended", Tone::Ok))
                     } else {
@@ -475,8 +587,16 @@ fn show_compute_guidance_card(ui: &mut Ui, recommendation: AmdComputeRecommendat
                     ui,
                     Icon::Layers,
                     Tone::Info,
-                    "Opt-in Native Debian ROCm (libamdhip64-6, rocm-opencl-icd, amd-smi)",
-                    "Selective Debian ROCm Team packages for lightweight host compute such as Blender Cycles HIP, GGML/llama.cpp, and OpenCL tools.",
+                    if is_ubuntu_family {
+                        "Opt-in Native Ubuntu universe ROCm (libamdhip64-6, rocm-opencl-icd, amd-smi)"
+                    } else {
+                        "Opt-in Native Debian ROCm (libamdhip64-6, rocm-opencl-icd, amd-smi)"
+                    },
+                    if is_ubuntu_family {
+                        "Selective Ubuntu universe ROCm packages for lightweight host compute such as Blender Cycles HIP, GGML/llama.cpp, and OpenCL tools."
+                    } else {
+                        "Selective Debian ROCm Team packages for lightweight host compute such as Blender Cycles HIP, GGML/llama.cpp, and OpenCL tools."
+                    },
                     if recommendation == AmdComputeRecommendation::NativeDebianRocmOptIn {
                         Some(("Detected", Tone::Info))
                     } else {
@@ -490,7 +610,11 @@ fn show_compute_guidance_card(ui: &mut Ui, recommendation: AmdComputeRecommendat
                     Icon::Lock,
                     Tone::Bad,
                     "Blocked (repo.radeon.com / amdgpu-dkms)",
-                    "Upstream Ubuntu LTS repositories and out-of-tree amdgpu-dkms fail against Debian testing/sid kernels and collide with native Debian Mesa.",
+                    if is_ubuntu_family {
+                        "External repo.radeon.com repositories and out-of-tree amdgpu-dkms fail against newer kernels and collide with native Ubuntu Mesa."
+                    } else {
+                        "Upstream Ubuntu LTS repositories and out-of-tree amdgpu-dkms fail against Debian testing/sid kernels and collide with native Debian Mesa."
+                    },
                     if recommendation == AmdComputeRecommendation::ProhibitForeignRepoOrDkms {
                         Some(("Conflict active", Tone::Bad))
                     } else {
@@ -777,6 +901,51 @@ mod tests {
         );
         assert!(
             h.query_by_label_contains("Missing i386 Mesa packages: mesa-vulkan-drivers:i386")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn amd_view_uses_ubuntu_labels_when_is_ubuntu_family_is_true() {
+        let model = AmdGraphicsViewModel {
+            report: AmdHardwareReport {
+                gpus: vec![AmdPciGpu {
+                    pci_slot: "0000:03:00.0".to_owned(),
+                    device_id: "0x744c".to_owned(),
+                    kernel_driver: Some("amdgpu".to_owned()),
+                }],
+                kfd_present: true,
+                firmware_installed: true,
+                amdgpu_dkms_installed: false,
+                foreign_amd_repos: Vec::new(),
+                mesa_multiarch_coherent: Some(true),
+                opencl_icds: Vec::new(),
+                global_rocm_ld_so_conf: Vec::new(),
+                libamdhip64_5_broken: false,
+                dmem_cgroup_active: true,
+                rocm_pkgs_present: Vec::new(),
+                compute_groups_missing: Vec::new(),
+                hsa_override_gfx_version: None,
+                recommendation: AmdComputeRecommendation::PureDebianMesaGamingDefault,
+                notes: Vec::new(),
+            },
+            mesa_version: Some("24.0.9".to_owned()),
+            running_kernel: Some("6.8.0-45-generic".to_owned()),
+        };
+
+        let mut h = Harness::builder()
+            .with_size([960.0, 900.0])
+            .build_ui(move |ui| {
+                let _ = show_amd_graphics_view_for_distro(ui, &model, true);
+            });
+        h.run();
+        assert_all_controls_named(&h);
+        assert!(
+            h.query_by_label("Ubuntu Native Mesa Active (Recommended)")
+                .is_some()
+        );
+        assert!(
+            h.query_by_role_and_label(Role::Label, "Ubuntu Mesa default")
                 .is_some()
         );
     }

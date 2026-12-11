@@ -5,6 +5,8 @@
 //! Strictly read-only: interactive controls only return [`SourcesPageAction`] intent values
 //! and never execute commands or modify files. Every colour comes from [`theme::Tokens`].
 
+use debian_update_core::distro::DistroProfile;
+use debian_update_core::shield::{self, AptModernizeSourcesWrite, ShieldVerdict};
 use debian_update_core::sources::{
     FindingKind, FindingSeverity, RepoType, SourceEntry, SourceFinding, SourceFormat, SourcesReport,
 };
@@ -30,18 +32,40 @@ pub enum SourcesPageAction {
 
 /// Renders the read-only Software Sources page.
 pub fn show_sources_page(ui: &mut Ui, report: &SourcesReport) -> SourcesPageAction {
+    show_sources_page_with_profile(ui, report, None)
+}
+
+/// Renders the read-only Software Sources page with [`DistroProfile`] RustGuard gating.
+pub fn show_sources_page_with_profile(
+    ui: &mut Ui,
+    report: &SourcesReport,
+    profile: Option<&DistroProfile>,
+) -> SourcesPageAction {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let t = theme::tokens_of(ui);
     let mut action = SourcesPageAction::None;
 
+    let subtitle = match profile {
+        Some(p) if !p.kind.is_pure_debian() => i18n.fmt(
+            Key::GUI_SRC_SUB_DISTRO,
+            &[("distro", &p.kind.display_name())],
+        ),
+        _ => i18n.get(Key::GUI_SRC_SUB_DEBIAN).to_owned(),
+    };
+
     head(
         ui,
-        "Software sources",
-        Some(
-            "Where your computer downloads Debian updates and applications. Nothing is changed by looking.",
-        ),
+        i18n.get(Key::GUI_SRC_TITLE),
+        Some(subtitle.as_str()),
         |ui| {
-            let refresh =
-                widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small);
+            let refresh = widgets::button(
+                ui,
+                i18n.get(Key::GUI_COMMON_REFRESH),
+                Some(Icon::Restart),
+                Kind::Ghost,
+                Size::Small,
+            );
             help_card::attach(
                 &refresh,
                 &HelpCardSpec {
@@ -63,10 +87,27 @@ pub fn show_sources_page(ui: &mut Ui, report: &SourcesReport) -> SourcesPageActi
     );
 
     body(ui, "sources-page", |ui| {
-        show_detected_suites(ui, report, &t);
+        show_detected_suites(ui, report, profile, &t);
 
-        if has_legacy_sources(report) && show_modernize_notice(ui, &t) {
-            action = SourcesPageAction::ModernizeSourcesRequested;
+        if has_legacy_sources(report) {
+            let modernize_verdict = profile.map(shield::evaluate_shield::<AptModernizeSourcesWrite>);
+            if let Some(ShieldVerdict::HardBlock {
+                reason,
+                recommended_alternative,
+                ..
+            }) = modernize_verdict.as_ref()
+            {
+                show_modernize_blocked_guidance(
+                    ui,
+                    reason,
+                    *recommended_alternative,
+                    &t,
+                );
+            } else if let Some(ShieldVerdict::Hide { reason }) = modernize_verdict.as_ref() {
+                show_modernize_blocked_guidance(ui, reason, None, &t);
+            } else if show_modernize_notice(ui, &t) {
+                action = SourcesPageAction::ModernizeSourcesRequested;
+            }
         }
 
         show_findings(ui, &report.findings, &t);
@@ -87,8 +128,40 @@ fn has_legacy_sources(report: &SourcesReport) -> bool {
             .any(|f| f.kind == FindingKind::LegacyFormat)
 }
 
-fn show_detected_suites(ui: &mut Ui, report: &SourcesReport, t: &Tokens) {
-    widgets::section_cap(ui, "Detected Debian releases", true);
+fn show_detected_suites(
+    ui: &mut Ui,
+    report: &SourcesReport,
+    profile: Option<&DistroProfile>,
+    t: &Tokens,
+) {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
+    let is_ubuntu_family =
+        profile.is_some_and(|p| p.kind.is_ubuntu_family() || p.base.is_ubuntu_base());
+    let cap_title = if is_ubuntu_family {
+        i18n.get(Key::GUI_SRC_CAP_UBUNTU)
+    } else if profile.is_some_and(|p| !p.kind.is_pure_debian()) {
+        i18n.get(Key::GUI_SRC_CAP_DISTRO)
+    } else {
+        i18n.get(Key::GUI_SRC_CAP_DEBIAN)
+    };
+    let card_title = if is_ubuntu_family {
+        i18n.get(Key::GUI_SRC_CARD_UBUNTU)
+    } else if profile.is_some_and(|p| !p.kind.is_pure_debian()) {
+        i18n.get(Key::GUI_SRC_CARD_DISTRO)
+    } else {
+        i18n.get(Key::GUI_SRC_CARD_DEBIAN)
+    };
+    let empty_msg = if is_ubuntu_family {
+        i18n.get(Key::GUI_SRC_EMPTY_UBUNTU)
+    } else if profile.is_some_and(|p| !p.kind.is_pure_debian()) {
+        i18n.get(Key::GUI_SRC_EMPTY_DISTRO)
+    } else {
+        i18n.get(Key::GUI_SRC_EMPTY_DEBIAN)
+    };
+    let suites = report.detected_suites();
+
+    widgets::section_cap(ui, cap_title, true);
 
     widgets::card(ui, widgets::pad(), radius::LG, |ui| {
         ui.spacing_mut().item_spacing.y = space::MD;
@@ -103,18 +176,13 @@ fn show_detected_suites(ui: &mut Ui, report: &SourcesReport, t: &Tokens) {
             );
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = space::SM;
-                widgets::label(ui, "Active Debian suites", Txt::Title, t.text);
-                if report.detected_debian_suites.is_empty() {
-                    widgets::label(
-                        ui,
-                        "No standard Debian suites were detected in enabled software sources.",
-                        Txt::Body,
-                        t.text_muted,
-                    );
+                widgets::label(ui, card_title, Txt::Title, t.text);
+                if suites.is_empty() {
+                    widgets::label(ui, empty_msg, Txt::Body, t.text_muted);
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = space::MD;
-                        for suite in &report.detected_debian_suites {
+                        for suite in suites {
                             widgets::badge(ui, suite, Tone::Neutral, None);
                         }
                     });
@@ -124,25 +192,61 @@ fn show_detected_suites(ui: &mut Ui, report: &SourcesReport, t: &Tokens) {
     });
 }
 
+fn show_modernize_blocked_guidance(
+    ui: &mut Ui,
+    reason: &str,
+    native_tool: Option<&str>,
+    t: &Tokens,
+) {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
+    widgets::card(ui, widgets::pad(), radius::LG, |ui| {
+        ui.spacing_mut().item_spacing.y = space::XS;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = space::MD;
+            widgets::label_line(
+                ui,
+                i18n.get(Key::GUI_SRC_MANAGED_BY_DISTRO),
+                Txt::Label,
+                t.text,
+            );
+            if let Some(tool) = native_tool {
+                widgets::badge(ui, tool, Tone::Neutral, None);
+            }
+        });
+        widgets::label(ui, reason, Txt::Small, t.text_muted);
+        if let Some(tool) = native_tool {
+            widgets::label(
+                ui,
+                i18n.fmt(Key::GUI_SRC_USE_NATIVE_TOOL, &[("tool", &tool)]),
+                Txt::Small,
+                t.text_muted,
+            );
+        }
+    });
+}
+
 fn show_modernize_notice(ui: &mut Ui, t: &Tokens) -> bool {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let mut requested = false;
     widgets::notice(ui, Tone::Info, Icon::Info, |ui| {
         ui.spacing_mut().item_spacing.y = space::SM;
         widgets::label(
             ui,
-            "Older software source files can be updated to the modern format.",
+            i18n.get(Key::GUI_SRC_MODERNIZE_TITLE),
             Txt::Label,
             t.text,
         );
         widgets::label(
             ui,
-            "This converts legacy repository lists to Debian's newer format while keeping the same mirrors.",
+            i18n.get(Key::GUI_SRC_MODERNIZE_SUB),
             Txt::Small,
             t.text_muted,
         );
         let resp = widgets::button(
             ui,
-            "Modernize legacy sources",
+            i18n.get(Key::GUI_SRC_MODERNIZE_BTN),
             Some(Icon::Lock),
             Kind::Normal,
             Size::Small,
@@ -150,9 +254,9 @@ fn show_modernize_notice(ui: &mut Ui, t: &Tokens) -> bool {
         help_card::attach(
             &resp,
             &HelpCardSpec {
-                title: "Modernize legacy sources".to_owned(),
+                title: i18n.get(Key::GUI_SRC_MODERNIZE_BTN).to_owned(),
                 plain_summary: "Converts older .list repository files into Debian's deb822 .sources format with administrator approval.".to_owned(),
-                badges: vec!["Administrator required".to_owned()],
+                badges: vec![i18n.get(Key::GUI_DOCTOR_ADMIN_REQUIRED).to_owned()],
                 tech_detail: Some(
                     "Migrates one-line /etc/apt/sources.list(.d/*.list) entries to deb822 .sources files.".to_owned(),
                 ),
@@ -166,38 +270,39 @@ fn show_modernize_notice(ui: &mut Ui, t: &Tokens) -> bool {
     requested
 }
 
-fn severity_badge(sev: FindingSeverity) -> (&'static str, Tone, Option<Icon>) {
+fn severity_badge(ui: &Ui, sev: FindingSeverity) -> (&'static str, Tone, Option<Icon>) {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     match sev {
-        FindingSeverity::Error => ("Error", Tone::Bad, Some(Icon::Bug)),
-        FindingSeverity::Warning => ("Warning", Tone::Warn, None),
-        FindingSeverity::Info => ("Info", Tone::Info, Some(Icon::Info)),
+        FindingSeverity::Error => (i18n.get(Key::GUI_SRC_SEV_ERROR), Tone::Bad, Some(Icon::Bug)),
+        FindingSeverity::Warning => (i18n.get(Key::GUI_SRC_SEV_WARNING), Tone::Warn, None),
+        FindingSeverity::Info => (i18n.get(Key::GUI_DOCTOR_BADGE_INFO), Tone::Info, Some(Icon::Info)),
     }
 }
 
-fn kind_label(kind: FindingKind) -> &'static str {
+fn kind_label(ui: &Ui, kind: FindingKind) -> &'static str {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     match kind {
-        FindingKind::MixedSuites => "Mixed releases",
-        FindingKind::UbuntuReleaseOnDebian => "Ubuntu repository",
-        FindingKind::UbuntuPpa => "Ubuntu PPA",
-        FindingKind::BackportsOnTestingOrSid => "Backports conflict",
-        FindingKind::MissingNonFreeFirmware => "Missing firmware",
-        FindingKind::InsecureRepo => "Security weakened",
-        FindingKind::LegacyFormat => "Legacy format",
-        FindingKind::UnreadableOrMalformed => "Unreadable file",
+        FindingKind::MixedSuites => i18n.get(Key::GUI_SRC_KIND_MIXED),
+        FindingKind::UbuntuReleaseOnDebian => i18n.get(Key::GUI_SRC_KIND_UBUNTU_ON_DEB),
+        FindingKind::UbuntuPpa => i18n.get(Key::GUI_SRC_KIND_PPA),
+        FindingKind::BackportsOnTestingOrSid => i18n.get(Key::GUI_SRC_KIND_BACKPORTS),
+        FindingKind::MissingNonFreeFirmware => i18n.get(Key::GUI_SRC_KIND_NO_FW),
+        FindingKind::InsecureRepo => i18n.get(Key::GUI_SRC_KIND_INSECURE),
+        FindingKind::LegacyFormat => i18n.get(Key::GUI_SRC_KIND_LEGACY),
+        FindingKind::UnreadableOrMalformed => i18n.get(Key::GUI_SRC_KIND_UNREADABLE),
     }
 }
 
 fn show_findings(ui: &mut Ui, findings: &[SourceFinding], t: &Tokens) {
-    widgets::section_cap(ui, "Diagnostics", false);
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
+    widgets::section_cap(ui, i18n.get(Key::GUI_SRC_DIAG_CAP), false);
 
     if findings.is_empty() {
         widgets::notice(ui, Tone::Ok, Icon::Ok, |ui| {
-            widgets::label(
-                ui,
-                "No software source problems were found.",
-                Txt::Body,
-                t.text,
-            );
+            widgets::label(ui, i18n.get(Key::GUI_SRC_DIAG_EMPTY), Txt::Body, t.text);
         });
         return;
     }
@@ -206,8 +311,8 @@ fn show_findings(ui: &mut Ui, findings: &[SourceFinding], t: &Tokens) {
         ui.push_id(("source-finding", idx), |ui| {
             widgets::card(ui, widgets::pad(), radius::LG, |ui| {
                 ui.spacing_mut().item_spacing.y = space::SM;
-                let (sev_text, sev_tone, sev_icon) = severity_badge(finding.severity);
-                let kind_text = kind_label(finding.kind);
+                let (sev_text, sev_tone, sev_icon) = severity_badge(ui, finding.severity);
+                let kind_text = kind_label(ui, finding.kind);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = space::MD;
                     widgets::badge(ui, sev_text, sev_tone, sev_icon);
@@ -222,7 +327,7 @@ fn show_findings(ui: &mut Ui, findings: &[SourceFinding], t: &Tokens) {
                         .ctx()
                         .data(|d| d.get_temp::<bool>(open_key))
                         .unwrap_or(false);
-                    let exp = widgets::expander(ui, "Technical details", open);
+                    let exp = widgets::expander(ui, i18n.get(Key::GUI_HELP_CARD_TECH_DETAILS), open);
                     let mut tech_lines = Vec::new();
                     if let Some(path) = &finding.source_path {
                         tech_lines.push(format!("File: {}", path.display()));
@@ -301,13 +406,15 @@ fn format_types(types: &[RepoType]) -> String {
 }
 
 fn show_entries(ui: &mut Ui, entries: &[SourceEntry], t: &Tokens) {
-    widgets::section_cap(ui, "Configured sources", false);
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
+    widgets::section_cap(ui, i18n.get(Key::GUI_SRC_ENTRIES_CAP), false);
 
     if entries.is_empty() {
         widgets::notice(ui, Tone::Info, Icon::File, |ui| {
             widgets::label(
                 ui,
-                "No APT software source entries were found.",
+                i18n.get(Key::GUI_SRC_ENTRIES_EMPTY),
                 Txt::Body,
                 t.text_muted,
             );
@@ -323,7 +430,7 @@ fn show_entries(ui: &mut Ui, entries: &[SourceEntry], t: &Tokens) {
                 let uris_str = entry.uris.join(", ");
                 let suites_str = entry.suites.join(", ");
                 let comps_str = if entry.components.is_empty() {
-                    "Flat repository".to_owned()
+                    i18n.get(Key::GUI_SRC_FLAT_REPO).to_owned()
                 } else {
                     entry.components.join(", ")
                 };
@@ -353,22 +460,32 @@ fn show_entries(ui: &mut Ui, entries: &[SourceEntry], t: &Tokens) {
                                 ui.spacing_mut().item_spacing.x = space::MD;
                                 widgets::label_line(ui, &display_name, Txt::Label, t.text);
                                 if entry.enabled {
-                                    widgets::badge(ui, "Enabled", Tone::Ok, None);
+                                    widgets::badge(ui, i18n.get(Key::GUI_SRC_ENABLED), Tone::Ok, None);
                                 } else {
-                                    widgets::badge(ui, "Disabled", Tone::Neutral, None);
+                                    widgets::badge(
+                                        ui,
+                                        i18n.get(Key::GUI_COMMON_DISABLED),
+                                        Tone::Neutral,
+                                        None,
+                                    );
                                 }
                                 widgets::badge(ui, fmt_label, fmt_tone, None);
                                 if !types_str.is_empty() {
                                     widgets::badge(ui, &types_str, Tone::Neutral, None);
                                 }
                                 if entry.has_explicit_insecure_option() {
-                                    widgets::badge(ui, "Security weakened", Tone::Warn, None);
+                                    widgets::badge(
+                                        ui,
+                                        i18n.get(Key::GUI_SRC_KIND_INSECURE),
+                                        Tone::Warn,
+                                        None,
+                                    );
                                 }
                             });
                             if !suites_str.is_empty() {
                                 widgets::label(
                                     ui,
-                                    format!("Suites: {suites_str}"),
+                                    i18n.fmt(Key::GUI_SRC_SUITES_LINE, &[("suites", &suites_str)]),
                                     Txt::Small,
                                     t.text_muted,
                                 );
@@ -378,7 +495,7 @@ fn show_entries(ui: &mut Ui, entries: &[SourceEntry], t: &Tokens) {
                                 .ctx()
                                 .data(|d| d.get_temp::<bool>(open_key))
                                 .unwrap_or(false);
-                            let exp = widgets::expander(ui, "Source details", open);
+                            let exp = widgets::expander(ui, i18n.get(Key::GUI_SRC_DETAILS_EXP), open);
                             help_card::attach(
                                 &exp,
                                 &HelpCardSpec {
@@ -575,6 +692,63 @@ mod tests {
         h.run();
         assert!(
             h.query_by_label("Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn sources_page_hides_modernize_and_uses_ubuntu_copy_on_ubuntu_legacy() {
+        use debian_update_core::sysroot::SysRoot;
+        use debian_update_core::testkit::TempDir;
+
+        let tmp = TempDir::new("sources-ubuntu-legacy").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+        std::fs::create_dir_all(root.path("/etc")).expect("mkdir");
+        std::fs::write(
+            root.path("/etc/os-release"),
+            "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n",
+        )
+        .expect("os-release");
+        let profile = DistroProfile::detect(&root);
+
+        let entries = vec![SourceEntry {
+            path: PathBuf::from("/etc/apt/sources.list.d/extra.list"),
+            format: SourceFormat::OneLine,
+            enabled: true,
+            types: vec![RepoType::Deb],
+            uris: vec!["https://archive.ubuntu.com/ubuntu".to_owned()],
+            suites: vec!["noble".to_owned()],
+            components: vec!["main".to_owned()],
+            signed_by: None,
+            trusted: false,
+            allow_insecure: false,
+            check_valid_until_disabled: false,
+        }];
+        let report = analyze(&entries, Vec::new());
+
+        let mut h = Harness::builder()
+            .with_size([960.0, 900.0])
+            .build_ui(move |ui| {
+                let _ = show_sources_page_with_profile(ui, &report, Some(&profile));
+            });
+        h.run();
+        assert_all_controls_named(&h);
+
+        assert!(
+            h.query_by_role_and_label(Role::Button, "Modernize legacy sources")
+                .is_none(),
+            "Ubuntu-family must hide Debian apt modernize-sources button"
+        );
+        assert!(
+            h.query_by_label("DETECTED UBUNTU / DERIVATIVE RELEASES")
+                .is_some()
+        );
+        assert!(
+            h.query_by_label("Active Ubuntu / derivative suites")
+                .is_some()
+        );
+        assert!(
+            h.query_by_role_and_label(Role::Label, "software-properties-gtk")
                 .is_some()
         );
     }

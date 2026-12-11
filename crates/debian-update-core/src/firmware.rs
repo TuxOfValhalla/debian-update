@@ -13,6 +13,7 @@
 //! cross-checked against the installed [`dpkg::Package`] list, and paired with whether the
 //! `non-free-firmware` component is enabled in [`sources::inspect`].
 
+use crate::distro::{self, DistroProfile};
 use crate::dpkg;
 use crate::runner::{Cmd, CommandRunner, Output};
 use crate::sources;
@@ -153,12 +154,7 @@ impl FirmwareReport {
 /// Leading `./`, `/lib/firmware/`, and `/usr/lib/firmware/` prefixes are stripped before matching.
 /// Unrecognized blobs fall back to `firmware-misc-nonfree`.
 pub fn map_blob_to_package(blob: &str) -> &'static str {
-    let normalized = blob
-        .trim()
-        .trim_start_matches("/usr/lib/firmware/")
-        .trim_start_matches("/lib/firmware/")
-        .trim_start_matches("./");
-    let lower = normalized.to_ascii_lowercase();
+    let lower = normalize_blob_lower(blob);
 
     if lower == "regulatory.db" || lower == "regulatory.db.p7s" {
         "wireless-regdb"
@@ -213,6 +209,35 @@ pub fn map_blob_to_package(blob: &str) -> &'static str {
     } else {
         "firmware-misc-nonfree"
     }
+}
+
+/// Distro-aware firmware blob mapping.
+///
+/// On Ubuntu-family distributions (`is_ubuntu_family == true`), maps missing firmware blobs to
+/// Ubuntu's unified `linux-firmware` (`main`) package, preserving `firmware-sof-signed` for Intel
+/// SOF audio blobs and `wireless-regdb` for `regulatory.db`. On pure Debian and direct Debian
+/// derivatives (`is_ubuntu_family == false`), delegates unchanged to [`map_blob_to_package`].
+#[must_use]
+pub fn map_blob_to_package_for_distro(blob: &str, is_ubuntu_family: bool) -> &'static str {
+    if !is_ubuntu_family {
+        return map_blob_to_package(blob);
+    }
+    let lower = normalize_blob_lower(blob);
+    if lower == "regulatory.db" || lower == "regulatory.db.p7s" {
+        "wireless-regdb"
+    } else if lower.starts_with("intel/sof") {
+        "firmware-sof-signed"
+    } else {
+        "linux-firmware"
+    }
+}
+
+fn normalize_blob_lower(blob: &str) -> String {
+    blob.trim()
+        .trim_start_matches("/usr/lib/firmware/")
+        .trim_start_matches("/lib/firmware/")
+        .trim_start_matches("./")
+        .to_ascii_lowercase()
 }
 
 /// Parses kernel log text (`journalctl -k` or `dmesg`) for missing firmware blobs.
@@ -365,11 +390,17 @@ pub fn scan(
         .map(|p| p.name.as_str())
         .collect();
 
+    let sources_report = sources::inspect(root);
+    let is_ubuntu_family = distro::has_os_identity(root)
+        && DistroProfile::detect_with_sources(root, Some(&sources_report))
+            .kind
+            .is_ubuntu_family();
+
     let mut missing = Vec::with_capacity(hits.len());
     let mut pkg_blobs: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for hit in hits {
-        let pkg = map_blob_to_package(&hit.blob).to_owned();
+        let pkg = map_blob_to_package_for_distro(&hit.blob, is_ubuntu_family).to_owned();
         let package_installed = installed_set.contains(pkg.as_str());
         pkg_blobs
             .entry(pkg.clone())
@@ -396,19 +427,23 @@ pub fn scan(
         })
         .collect();
 
-    let sources_report = sources::inspect(root);
-    let non_free_firmware_enabled = sources_report.entries.iter().any(|entry| {
-        entry.enabled
-            && entry.has_deb()
-            && entry
-                .components
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case("non-free-firmware"))
-    });
-    let sources_missing_firmware_component = sources_report
-        .findings
-        .iter()
-        .any(|f| f.kind == sources::FindingKind::MissingNonFreeFirmware);
+    let (non_free_firmware_enabled, sources_missing_firmware_component) = if is_ubuntu_family {
+        (true, false)
+    } else {
+        let nff_enabled = sources_report.entries.iter().any(|entry| {
+            entry.enabled
+                && entry.has_deb()
+                && entry
+                    .components
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case("non-free-firmware"))
+        });
+        let missing_comp = sources_report
+            .findings
+            .iter()
+            .any(|f| f.kind == sources::FindingKind::MissingNonFreeFirmware);
+        (nff_enabled, missing_comp)
+    };
 
     FirmwareReport {
         log_access,
@@ -816,5 +851,93 @@ Dec 05 11:00:04 sid kernel: snd_sof: Direct firmware load for intel/sof/sof-mtl.
         assert_eq!(map_blob_to_package(&hits[0].blob), "firmware-iwlwifi");
         assert_eq!(hits[1].blob, "intel/sof/sof-mtl.ri");
         assert_eq!(map_blob_to_package(&hits[1].blob), "firmware-sof-signed");
+    }
+
+    #[test]
+    fn ubuntu_family_maps_firmware_to_linux_firmware_and_skips_non_free_firmware_nag() {
+        assert_eq!(
+            map_blob_to_package_for_distro("iwlwifi-ty-a0-gf-a0-89.ucode", true),
+            "linux-firmware"
+        );
+        assert_eq!(
+            map_blob_to_package_for_distro("amdgpu/gc_11_0_0_mes.bin", true),
+            "linux-firmware"
+        );
+        assert_eq!(
+            map_blob_to_package_for_distro("rtl_nic/rtl8125b-2.fw", true),
+            "linux-firmware"
+        );
+        assert_eq!(
+            map_blob_to_package_for_distro("cxgb4/t6fw.bin", true),
+            "linux-firmware"
+        );
+        assert_eq!(
+            map_blob_to_package_for_distro("intel/sof/sof-mtl.ri", true),
+            "firmware-sof-signed"
+        );
+        assert_eq!(
+            map_blob_to_package_for_distro("regulatory.db", true),
+            "wireless-regdb"
+        );
+
+        let dir = TempDir::new("fw-ubuntu-scan").expect("tempdir");
+        fs::create_dir_all(dir.path().join("etc/apt/sources.list.d")).expect("mkdir");
+        fs::write(
+            dir.path().join("etc/os-release"),
+            "ID=ubuntu\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble\n",
+        )
+        .expect("write os-release");
+        fs::write(
+            dir.path().join("etc/apt/sources.list.d/ubuntu.sources"),
+            "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble noble-updates\nComponents: main universe restricted\n",
+        )
+        .expect("write ubuntu.sources");
+
+        let root = SysRoot::at(dir.path());
+        let runner = FakeRunner::new().on(
+            &["journalctl", "-k", "-b", "--no-pager", "-q"],
+            fx(
+                "Dec 04 10:00:01 ubuntu kernel: iwlwifi 0000:00:14.3: Direct firmware load for iwlwifi-ty-a0-gf-a0-89.ucode failed with error -2\n\
+                 Dec 04 10:00:02 ubuntu kernel: amdgpu 0000:01:00.0: Direct firmware load for amdgpu/gc_11_0_0_mes.bin failed with error -2\n\
+                 Dec 04 10:00:03 ubuntu kernel: snd_sof: Direct firmware load for intel/sof/sof-mtl.ri failed with error -2\n\
+                 Dec 04 10:00:04 ubuntu kernel: cfg80211: Direct firmware load for regulatory.db failed with error -2\n",
+                "",
+                0,
+            ),
+        );
+
+        let report = scan(&runner, &root, &[]);
+        assert!(report.non_free_firmware_enabled);
+        assert!(!report.sources_missing_firmware_component);
+        assert_eq!(
+            report.uninstalled_packages(),
+            vec!["firmware-sof-signed", "linux-firmware", "wireless-regdb"]
+        );
+
+        // Pure Debian / LMDE still uses Debian package names unchanged.
+        let deb_dir = TempDir::new("fw-lmde-scan").expect("tempdir");
+        fs::create_dir_all(deb_dir.path().join("etc/apt/sources.list.d")).expect("mkdir");
+        fs::write(
+            deb_dir.path().join("etc/os-release"),
+            "ID=linuxmint\nDEBIAN_CODENAME=trixie\n",
+        )
+        .expect("write os-release");
+        fs::write(
+            deb_dir.path().join("etc/apt/sources.list.d/debian.sources"),
+            "Types: deb\nURIs: https://deb.debian.org/debian\nSuites: trixie\nComponents: main\n",
+        )
+        .expect("write debian.sources");
+        let deb_report = scan(&runner, &SysRoot::at(deb_dir.path()), &[]);
+        assert!(!deb_report.non_free_firmware_enabled);
+        assert!(deb_report.sources_missing_firmware_component);
+        assert_eq!(
+            deb_report.uninstalled_packages(),
+            vec![
+                "firmware-amd-graphics",
+                "firmware-iwlwifi",
+                "firmware-sof-signed",
+                "wireless-regdb"
+            ]
+        );
     }
 }

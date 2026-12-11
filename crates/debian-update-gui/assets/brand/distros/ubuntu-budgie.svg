@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Ubuntu Budgie">
+  <title>Ubuntu Budgie</title>
+  <circle cx="24" cy="24" r="21" fill="#383E4A"/>
+  <circle cx="24" cy="24" r="15.5" fill="none" stroke="#5294E2" stroke-width="2.2"/>
+  <path fill="#FFFFFF" d="M29.8 15.2c-4.4 0-7.9 3.1-9.1 7.1-2.5-.8-5.4.1-7.1 2.2 2.4.6 4.4 1.9 5.9 3.7 1.7 2.1 4.3 3.4 7.2 3.4 5.1 0 9.1-4.1 9.1-9.2 0-4.1-2.5-7.2-6-7.2zm-1.1 5.1a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3z"/>
+</svg>

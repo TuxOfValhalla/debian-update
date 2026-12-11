@@ -6,15 +6,22 @@
 //! privileged helper verbs, and never executes shell commands directly. Every colour
 //! comes from [`theme::Tokens`].
 
+use debian_update_core::distro::DistroProfile;
 use debian_update_core::eac;
 use debian_update_core::grub;
 use debian_update_core::helper_dispatch;
+use debian_update_core::kernel;
 use debian_update_core::limine::{
     self, EspCapacityTier, EspProbe, LimineZone1Config, OverlayBootLock, SignerMode,
     classify_esp_capacity,
 };
 use debian_update_core::refind::{self, RefindConfig};
 use debian_update_core::sdboot::{InitramfsOverlaySupport, SdBootConfig, SdBootProfile};
+use debian_update_core::shield::{
+    self, EacNonSystemdAdapterWrite, EacSystemdSetupWrite, GrubConfigAndHookWrite,
+    LimineEspAndHookWrite, RefindEspAndHookWrite, SdbootEspAndHookWrite, ShieldVerdict,
+};
+use debian_update_core::sysroot::SysRoot;
 use debian_update_i18n::{I18n, Key};
 use eframe::egui::{
     self, Align, ColorImage, FontId, Id, Layout, Margin, Pos2, Rect, Role, Sense, Stroke,
@@ -1202,6 +1209,65 @@ pub fn show_bootloader_view_all_tabs(
     refind_customizer: &mut RefindCustomizerState,
     i18n: &I18n,
 ) -> BootloaderViewAction {
+    show_bootloader_view_all_tabs_with_profile(
+        ui,
+        model,
+        cmdline,
+        wizard,
+        customizer,
+        sdboot_wizard,
+        sdboot_customizer,
+        refind_wizard,
+        refind_customizer,
+        i18n,
+        None,
+    )
+}
+
+fn bootloader_shield_block(verdict: Option<&ShieldVerdict>) -> Option<(&str, Option<&str>)> {
+    match verdict? {
+        ShieldVerdict::HardBlock {
+            reason,
+            recommended_alternative,
+            ..
+        } => Some((reason.as_str(), *recommended_alternative)),
+        ShieldVerdict::Hide { reason } => Some((reason.as_str(), None)),
+        _ => None,
+    }
+}
+
+fn show_bootloader_lock_notice(
+    ui: &mut Ui,
+    title: &str,
+    reason: &str,
+    alt: Option<&str>,
+    t: &Tokens,
+) {
+    widgets::notice(ui, Tone::Info, Icon::Lock, |ui| {
+        ui.spacing_mut().item_spacing.y = space::XS;
+        widgets::label(ui, title, Txt::Title, t.text);
+        widgets::label(ui, reason, Txt::Body, t.text_muted);
+        if let Some(alt_text) = alt {
+            widgets::label(ui, alt_text, Txt::Small, t.text_muted);
+        }
+    });
+}
+
+/// Renders the full Bootloader view with [`DistroProfile`] RustGuard gating.
+#[allow(clippy::too_many_arguments)]
+pub fn show_bootloader_view_all_tabs_with_profile(
+    ui: &mut Ui,
+    model: &BootloaderOverviewModel,
+    cmdline: &mut GrubCmdlineEditorState,
+    wizard: &mut LimineWizardState,
+    customizer: &mut LimineCustomizerState,
+    sdboot_wizard: &mut SdbootWizardState,
+    sdboot_customizer: &mut SdbootCustomizerState,
+    refind_wizard: &mut RefindWizardState,
+    refind_customizer: &mut RefindCustomizerState,
+    i18n: &I18n,
+    profile: Option<&DistroProfile>,
+) -> BootloaderViewAction {
     let t = theme::tokens_of(ui);
     let mut action = BootloaderViewAction::None;
 
@@ -1209,14 +1275,28 @@ pub fn show_bootloader_view_all_tabs(
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::MD;
-        widgets::label_line(ui, "Bootloader", Txt::Title, t.text);
-        let refresh = widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small);
+        widgets::label_line(
+            ui,
+            i18n.get(Key::GUI_DOCTOR_TAB_BOOTLOADER),
+            Txt::Title,
+            t.text,
+        );
+        let refresh = widgets::button(
+            ui,
+            i18n.get(Key::GUI_COMMON_REFRESH),
+            Some(Icon::Restart),
+            Kind::Ghost,
+            Size::Small,
+        );
         help_card::attach(
             &refresh,
             &help_spec(
                 "Refresh bootloader status",
                 "Re-reads your EFI partition, GRUB entries, Limine status, systemd-boot status, and snapshot settings without changing anything.",
-                &["Bootloader", "Read-only"],
+                &[
+                    i18n.get(Key::GUI_DOCTOR_TAB_BOOTLOADER),
+                    i18n.get(Key::GUI_COMMON_READ_ONLY),
+                ],
                 Some("Inspects /boot/efi, /etc/default/grub, /etc/default/grub.d/, /EFI/limine/, and /loader/loader.conf."),
                 Some("efibootmgr -v"),
             ),
@@ -1275,7 +1355,7 @@ pub fn show_bootloader_view_all_tabs(
             ui.spacing_mut().item_spacing.y = space::XS;
             widgets::label(
                 ui,
-                "Live or snapshot session active - bootloader changes paused",
+                i18n.get(Key::GUI_BL_OVERLAY_LOCK_TITLE),
                 Txt::Title,
                 t.text,
             );
@@ -1284,7 +1364,7 @@ pub fn show_bootloader_view_all_tabs(
             }
             widgets::label(
                 ui,
-                "Reboot into your normal installed system before deploying, syncing, or changing bootloader settings.",
+                i18n.get(Key::GUI_BL_OVERLAY_LOCK_SUB),
                 Txt::Small,
                 t.text_muted,
             );
@@ -1299,17 +1379,62 @@ pub fn show_bootloader_view_all_tabs(
     let can_deploy_or_sync = can_write && !esp_refused;
     let can_rollback = can_write && model.limine_enabled;
 
+    let grub_verdict = profile.map(shield::evaluate_shield::<GrubConfigAndHookWrite>);
+    let limine_verdict = profile.map(shield::evaluate_shield::<LimineEspAndHookWrite>);
+    let sdboot_verdict = profile.map(shield::evaluate_shield::<SdbootEspAndHookWrite>);
+    let refind_verdict = profile.map(shield::evaluate_shield::<RefindEspAndHookWrite>);
+    let eac_verdict = profile.map(|p| {
+        if p.init.is_systemd() {
+            shield::evaluate_shield::<EacSystemdSetupWrite>(p)
+        } else {
+            shield::evaluate_shield::<EacNonSystemdAdapterWrite>(p)
+        }
+    });
+
+    let grub_blocked = bootloader_shield_block(grub_verdict.as_ref());
+    let limine_blocked = bootloader_shield_block(limine_verdict.as_ref());
+    let sdboot_blocked = bootloader_shield_block(sdboot_verdict.as_ref());
+    let refind_blocked = bootloader_shield_block(refind_verdict.as_ref());
+    let eac_blocked = bootloader_shield_block(eac_verdict.as_ref());
+    let is_non_debian = profile.is_some_and(|p| !p.kind.is_pure_debian());
+
     match active_tab {
         BootloaderTab::Grub => {
-            if let Some(grub_status_action) =
-                show_grub_status_card(ui, model, total_mb, free_mb, tier, can_rollback, &t)
-            {
+            if let Some((reason, alt)) = grub_blocked {
+                show_bootloader_lock_notice(
+                    ui,
+                    "GRUB writes locked by RustGuard",
+                    reason,
+                    alt,
+                    &t,
+                );
+            }
+            if let Some(grub_status_action) = show_grub_status_card(
+                ui,
+                model,
+                total_mb,
+                free_mb,
+                tier,
+                can_rollback && limine_blocked.is_none(),
+                profile,
+                &t,
+            ) {
                 action = grub_status_action;
             }
 
             show_grub_cmdline_card(ui, model, cmdline, &t);
 
-            if let Some(eac_action) = show_eac_card(ui, model, overlay_locked, &t) {
+            let running_eac_kernel = kernel::running(&SysRoot::real())
+                .is_some_and(|k| eac::is_eac_kernel_release(&k.release));
+            if let Some(eac_action) = show_eac_card(
+                ui,
+                model,
+                overlay_locked,
+                eac_blocked.map(|(r, _)| r),
+                is_non_debian,
+                running_eac_kernel,
+                &t,
+            ) {
                 action = eac_action;
             }
 
@@ -1320,6 +1445,7 @@ pub fn show_bootloader_view_all_tabs(
             let validation = grub::parse_and_validate_cmdline(&cmdline.draft);
             let validated_save = validation.as_ref().ok().map(|tokens| tokens.join(" "));
             let can_save_grub = !overlay_locked
+                && grub_blocked.is_none()
                 && cmdline.draft.trim() != cmdline.original.trim()
                 && validated_save.is_some();
             match widgets::floating_apply_bar(
@@ -1342,6 +1468,18 @@ pub fn show_bootloader_view_all_tabs(
             }
         }
         BootloaderTab::Limine => {
+            let limine_can_write = can_write && limine_blocked.is_none();
+            let limine_can_deploy_or_sync = can_deploy_or_sync && limine_blocked.is_none();
+            let limine_can_rollback = can_rollback && limine_blocked.is_none();
+            if let Some((reason, alt)) = limine_blocked {
+                show_bootloader_lock_notice(
+                    ui,
+                    "Limine deployment locked by RustGuard",
+                    reason,
+                    alt,
+                    &t,
+                );
+            }
             if !model.shadowing_menus.is_empty() {
                 widgets::notice(ui, Tone::Warn, Icon::Bug, |ui| {
                     ui.spacing_mut().item_spacing.y = space::XS;
@@ -1387,7 +1525,7 @@ pub fn show_bootloader_view_all_tabs(
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = space::MD;
-                        let details_btn = widgets::expander(ui, "Details", open);
+                        let details_btn = widgets::expander(ui, crate::tr(ui, Key::GUI_COMMON_DETAILS), open);
                         help_card::attach(
                             &details_btn,
                             &help_spec(
@@ -1480,7 +1618,7 @@ pub fn show_bootloader_view_all_tabs(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = space::MD;
 
-                    ui.add_enabled_ui(can_deploy_or_sync, |ui| {
+                    ui.add_enabled_ui(limine_can_deploy_or_sync, |ui| {
                         let btn = widgets::button(
                             ui,
                             "Test Limine once (BootNext)",
@@ -1503,7 +1641,7 @@ pub fn show_bootloader_view_all_tabs(
                         }
                     });
 
-                    ui.add_enabled_ui(can_deploy_or_sync, |ui| {
+                    ui.add_enabled_ui(limine_can_deploy_or_sync, |ui| {
                         let btn = widgets::button(
                             ui,
                             "Sync Limine menu",
@@ -1526,7 +1664,7 @@ pub fn show_bootloader_view_all_tabs(
                         }
                     });
 
-                    ui.add_enabled_ui(can_deploy_or_sync, |ui| {
+                    ui.add_enabled_ui(limine_can_deploy_or_sync, |ui| {
                         let btn = widgets::button(
                             ui,
                             "Sync Snapper entries",
@@ -1549,7 +1687,7 @@ pub fn show_bootloader_view_all_tabs(
                         }
                     });
 
-                    ui.add_enabled_ui(can_rollback, |ui| {
+                    ui.add_enabled_ui(limine_can_rollback, |ui| {
                         let btn = widgets::button(
                             ui,
                             "Rollback to GRUB",
@@ -1574,8 +1712,13 @@ pub fn show_bootloader_view_all_tabs(
                 });
 
                 if open
-                    && let Some(detail_action) =
-                        show_details_body(ui, model, can_write, can_deploy_or_sync, &t)
+                    && let Some(detail_action) = show_details_body(
+                        ui,
+                        model,
+                        limine_can_write,
+                        limine_can_deploy_or_sync,
+                        &t,
+                    )
                 {
                     action = detail_action;
                 }
@@ -1589,20 +1732,20 @@ pub fn show_bootloader_view_all_tabs(
                     i18n,
                     total_mb,
                     free_mb,
-                    can_write,
-                    can_deploy_or_sync,
+                    limine_can_write,
+                    limine_can_deploy_or_sync,
                     &t,
                 ) {
                     action = wizard_action;
                 }
                 if let Some(customizer_action) =
-                    show_limine_customizer_card(ui, model, customizer, can_write, &t)
+                    show_limine_customizer_card(ui, model, customizer, limine_can_write, &t)
                 {
                     action = customizer_action;
                 }
             } else {
                 if let Some(customizer_action) =
-                    show_limine_customizer_card(ui, model, customizer, can_write, &t)
+                    show_limine_customizer_card(ui, model, customizer, limine_can_write, &t)
                 {
                     action = customizer_action;
                 }
@@ -1613,8 +1756,8 @@ pub fn show_bootloader_view_all_tabs(
                     i18n,
                     total_mb,
                     free_mb,
-                    can_write,
-                    can_deploy_or_sync,
+                    limine_can_write,
+                    limine_can_deploy_or_sync,
                     &t,
                 ) {
                     action = wizard_action;
@@ -1627,7 +1770,7 @@ pub fn show_bootloader_view_all_tabs(
             }
             let limine_cmdline_valid = customizer.config.cmdline_extra.trim().is_empty()
                 || grub::parse_and_validate_cmdline(&customizer.config.cmdline_extra).is_ok();
-            let can_apply_limine = can_write && limine_cmdline_valid;
+            let can_apply_limine = limine_can_write && limine_cmdline_valid;
             match widgets::floating_apply_bar(
                 ui.ctx(),
                 Id::unique("limine-floating-apply-bar"),
@@ -1650,6 +1793,17 @@ pub fn show_bootloader_view_all_tabs(
             }
         }
         BootloaderTab::SystemdBoot => {
+            let sdboot_can_write = can_write && sdboot_blocked.is_none();
+            let sdboot_can_deploy = can_deploy_or_sync && sdboot_blocked.is_none();
+            if let Some((reason, alt)) = sdboot_blocked {
+                show_bootloader_lock_notice(
+                    ui,
+                    "systemd-boot deployment locked by RustGuard",
+                    reason,
+                    alt,
+                    &t,
+                );
+            }
             if let Some(sd_action) = show_systemd_boot_tab(
                 ui,
                 model,
@@ -1658,14 +1812,25 @@ pub fn show_bootloader_view_all_tabs(
                 total_mb,
                 free_mb,
                 tier,
-                can_write,
-                can_deploy_or_sync,
+                sdboot_can_write,
+                sdboot_can_deploy,
                 &t,
             ) {
                 action = sd_action;
             }
         }
         BootloaderTab::Refind => {
+            let refind_can_write = can_write && refind_blocked.is_none();
+            let refind_can_deploy = can_deploy_or_sync && refind_blocked.is_none();
+            if let Some((reason, alt)) = refind_blocked {
+                show_bootloader_lock_notice(
+                    ui,
+                    "rEFInd deployment locked by RustGuard",
+                    reason,
+                    alt,
+                    &t,
+                );
+            }
             if let Some(rf_action) = show_refind_tab(
                 ui,
                 model,
@@ -1674,8 +1839,8 @@ pub fn show_bootloader_view_all_tabs(
                 total_mb,
                 free_mb,
                 tier,
-                can_write,
-                can_deploy_or_sync,
+                refind_can_write,
+                refind_can_deploy,
                 &t,
             ) {
                 action = rf_action;
@@ -1693,6 +1858,7 @@ fn show_grub_status_card(
     free_mb: Option<u64>,
     tier: Option<EspCapacityTier>,
     can_rollback: bool,
+    profile: Option<&DistroProfile>,
     t: &Tokens,
 ) -> Option<BootloaderViewAction> {
     let mut action = None;
@@ -1700,6 +1866,20 @@ fn show_grub_status_card(
         Tone::Ok
     } else {
         Tone::Warn
+    };
+    let (grub_title, grub_sub) = match profile {
+        Some(p) if p.kind.is_ubuntu_family() => (
+            "System GRUB",
+            "Standard Ubuntu-family GRUB bootloader in /EFI/ubuntu and /boot/grub.",
+        ),
+        Some(p) if !p.kind.is_pure_debian() => (
+            "System GRUB",
+            "Standard system GRUB bootloader in /boot/grub and the EFI System Partition.",
+        ),
+        _ => (
+            "Debian GRUB",
+            "Standard Debian bootloader in /EFI/debian and /boot/grub.",
+        ),
     };
 
     widgets::card(ui, widgets::pad(), radius::LG, |ui| {
@@ -1710,13 +1890,8 @@ fn show_grub_status_card(
             widgets::tile(ui, Icon::Disk, tile_tone, true, size::TILE);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = space::XS;
-                widgets::label(ui, "Debian GRUB", Txt::Title, t.text);
-                widgets::label(
-                    ui,
-                    "Standard Debian bootloader in /EFI/debian and /boot/grub.",
-                    Txt::Body,
-                    t.text_muted,
-                );
+                widgets::label(ui, grub_title, Txt::Title, t.text);
+                widgets::label(ui, grub_sub, Txt::Body, t.text_muted);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = space::SM;
                     if model.grub_present {
@@ -2298,7 +2473,7 @@ fn show_sdboot_wizard_card(
                     {
                         wizard.step = SdbootWizardStep::TestOnce;
                     }
-                    if widgets::button(ui, "Back", None, Kind::Ghost, Size::Small).clicked() {
+                    if widgets::button(ui, crate::tr(ui, Key::GUI_COMMON_BACK), None, Kind::Ghost, Size::Small).clicked() {
                         wizard.step = SdbootWizardStep::PreCheck;
                     }
                 });
@@ -2342,7 +2517,7 @@ fn show_sdboot_wizard_card(
                     {
                         wizard.step = SdbootWizardStep::ConfirmDefault;
                     }
-                    if widgets::button(ui, "Back", None, Kind::Ghost, Size::Small).clicked() {
+                    if widgets::button(ui, crate::tr(ui, Key::GUI_COMMON_BACK), None, Kind::Ghost, Size::Small).clicked() {
                         wizard.step = SdbootWizardStep::ChooseProfile;
                     }
                 });
@@ -2372,7 +2547,7 @@ fn show_sdboot_wizard_card(
                             });
                         }
                     });
-                    if widgets::button(ui, "Back", None, Kind::Ghost, Size::Small).clicked() {
+                    if widgets::button(ui, crate::tr(ui, Key::GUI_COMMON_BACK), None, Kind::Ghost, Size::Small).clicked() {
                         wizard.step = SdbootWizardStep::TestOnce;
                     }
                 });
@@ -2948,7 +3123,7 @@ fn show_sdboot_customizer_card(
                         }
 
                         ui.add_enabled_ui(idx > 0, |ui| {
-                            let up = widgets::button(ui, "Up", None, Kind::Ghost, Size::Small);
+                            let up = widgets::button(ui, crate::tr(ui, Key::GUI_COMMON_UP), None, Kind::Ghost, Size::Small);
                             up.widget_info(|| {
                                 WidgetInfo::labeled(
                                     Role::Button,
@@ -2961,7 +3136,7 @@ fn show_sdboot_customizer_card(
                             }
                         });
                         ui.add_enabled_ui(idx + 1 < len, |ui| {
-                            let dn = widgets::button(ui, "Down", None, Kind::Ghost, Size::Small);
+                            let dn = widgets::button(ui, crate::tr(ui, Key::GUI_COMMON_DOWN), None, Kind::Ghost, Size::Small);
                             dn.widget_info(|| {
                                 WidgetInfo::labeled(
                                     Role::Button,
@@ -3093,7 +3268,7 @@ fn show_sdboot_customizer_card(
                 });
             }
 
-            if widgets::button(ui, "Restore defaults", None, Kind::Ghost, Size::Small).clicked() {
+            if widgets::button(ui, crate::tr(ui, Key::GUI_BL_RESTORE_DEFAULTS), None, Kind::Ghost, Size::Small).clicked() {
                 let order = state.config.entry_order.clone();
                 let profile = state.config.profile;
                 state.config = SdBootConfig::default();
@@ -3681,7 +3856,7 @@ fn show_refind_wizard_card(
                     {
                         wizard.step = RefindWizardStep::TestOnce;
                     }
-                    if widgets::button(ui, "Back", None, Kind::Ghost, Size::Small).clicked() {
+                    if widgets::button(ui, crate::tr(ui, Key::GUI_COMMON_BACK), None, Kind::Ghost, Size::Small).clicked() {
                         wizard.step = RefindWizardStep::PreCheck;
                     }
                 });
@@ -3720,7 +3895,7 @@ fn show_refind_wizard_card(
                     {
                         wizard.step = RefindWizardStep::ConfirmDefault;
                     }
-                    if widgets::button(ui, "Back", None, Kind::Ghost, Size::Small).clicked() {
+                    if widgets::button(ui, crate::tr(ui, Key::GUI_COMMON_BACK), None, Kind::Ghost, Size::Small).clicked() {
                         wizard.step = RefindWizardStep::Plan;
                     }
                 });
@@ -3748,7 +3923,7 @@ fn show_refind_wizard_card(
                             action = Some(BootloaderViewAction::DeployRefindPermanent);
                         }
                     });
-                    if widgets::button(ui, "Back", None, Kind::Ghost, Size::Small).clicked() {
+                    if widgets::button(ui, crate::tr(ui, Key::GUI_COMMON_BACK), None, Kind::Ghost, Size::Small).clicked() {
                         wizard.step = RefindWizardStep::TestOnce;
                     }
                 });
@@ -4349,7 +4524,7 @@ fn show_refind_customizer_card(
                         }
 
                         ui.add_enabled_ui(idx > 0, |ui| {
-                            let up = widgets::button(ui, "Up", None, Kind::Ghost, Size::Small);
+                            let up = widgets::button(ui, crate::tr(ui, Key::GUI_COMMON_UP), None, Kind::Ghost, Size::Small);
                             up.widget_info(|| {
                                 WidgetInfo::labeled(
                                     Role::Button,
@@ -4362,7 +4537,7 @@ fn show_refind_customizer_card(
                             }
                         });
                         ui.add_enabled_ui(idx + 1 < len, |ui| {
-                            let dn = widgets::button(ui, "Down", None, Kind::Ghost, Size::Small);
+                            let dn = widgets::button(ui, crate::tr(ui, Key::GUI_COMMON_DOWN), None, Kind::Ghost, Size::Small);
                             dn.widget_info(|| {
                                 WidgetInfo::labeled(
                                     Role::Button,
@@ -4494,7 +4669,7 @@ fn show_refind_customizer_card(
                 });
             }
 
-            if widgets::button(ui, "Restore defaults", None, Kind::Ghost, Size::Small).clicked() {
+            if widgets::button(ui, crate::tr(ui, Key::GUI_BL_RESTORE_DEFAULTS), None, Kind::Ghost, Size::Small).clicked() {
                 let order = state.config.entry_order.clone();
                 state.config = RefindConfig::default();
                 state.config.entry_order = order;
@@ -4873,6 +5048,9 @@ fn show_eac_card(
     ui: &mut Ui,
     model: &BootloaderOverviewModel,
     overlay_locked: bool,
+    eac_blocked_reason: Option<&str>,
+    is_non_debian: bool,
+    running_eac_kernel: bool,
     t: &Tokens,
 ) -> Option<BootloaderViewAction> {
     let eac = model.eac.as_ref()?;
@@ -4882,6 +5060,12 @@ fn show_eac_card(
 
     let (badge_label, badge_tone) = eac.effective_badge();
     let eac_installed_and_staged = eac.is_installed_and_staged();
+    let eac_removable = eac.eac_boot_entry_staged || eac.eac_kernel_installed.is_some();
+    let grub_label = if is_non_debian {
+        "system GRUB"
+    } else {
+        "Debian GRUB"
+    };
 
     widgets::card(ui, widgets::pad(), radius::LG, |ui| {
         ui.spacing_mut().item_spacing.y = space::MD;
@@ -4926,12 +5110,17 @@ fn show_eac_card(
             }
         };
         widgets::label(ui, summary, Txt::Small, t.text_muted);
+        if let Some(reason) = eac_blocked_reason {
+            widgets::label(ui, reason, Txt::Small, t.text_muted);
+        }
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = space::MD;
 
-            let can_boot_eac =
-                !overlay_locked && eac_installed_and_staged && eac.cert_enrolled_uefi_db;
+            let can_boot_eac = !overlay_locked
+                && eac_blocked_reason.is_none()
+                && eac_installed_and_staged
+                && eac.cert_enrolled_uefi_db;
             ui.add_enabled_ui(can_boot_eac, |ui| {
                 let btn = widgets::button(
                     ui,
@@ -4944,7 +5133,9 @@ fn show_eac_card(
                     &btn,
                     &help_spec(
                         "Reboot into EAC mode (once)",
-                        "Sets a one-time UEFI BootNext entry to CachyOS EAC Linux v2 and restarts. The restart after that returns to Debian GRUB automatically.",
+                        &format!(
+                            "Sets a one-time UEFI BootNext entry to CachyOS EAC Linux v2 and restarts. The restart after that returns to {grub_label} automatically."
+                        ),
                         &["EAC Linux v2", "BootNext"],
                         Some("Runs efibootmgr --bootnext against the isolated CachyOS EAC UEFI entry without modifying default BootOrder."),
                         Some("debian-update eac"),
@@ -4976,7 +5167,7 @@ fn show_eac_card(
             });
 
             if eac_installed_and_staged {
-                ui.add_enabled_ui(!overlay_locked, |ui| {
+                ui.add_enabled_ui(!overlay_locked && eac_blocked_reason.is_none(), |ui| {
                     let sync_btn = widgets::button(
                         ui,
                         "Sync GRUB EAC menu",
@@ -4988,7 +5179,10 @@ fn show_eac_card(
                         &sync_btn,
                         &help_spec(
                             "Sync GRUB EAC menu",
-                            "Adds or updates the 'Debian (Easy Anti-Cheat)' entry at the bottom of GRUB without reinstalling EAC: stages & signs bootnext-eac.efi on GRUB 2.12/2.14, or switches to native efibootnext on GRUB 2.16+.",
+                            &format!(
+                                "Adds or updates the '{} (Easy Anti-Cheat)' entry at the bottom of GRUB without reinstalling EAC: stages & signs bootnext-eac.efi on GRUB 2.12/2.14, or switches to native efibootnext on GRUB 2.16+.",
+                                if is_non_debian { "Linux" } else { "Debian" }
+                            ),
                             &["GRUB", "EAC Linux v2", "No reinstall"],
                             Some("Writes /boot/efi/EFI/norse-eac/bootnext-eac.efi (if GRUB < 2.16), /etc/grub.d/42_norse_eac_bootnext, and runs update-grub."),
                             Some("sudo /usr/libexec/debian-update-helper repair"),
@@ -4998,9 +5192,13 @@ fn show_eac_card(
                         action = Some(BootloaderViewAction::SyncGrubEacBootnext);
                     }
                 });
+            }
 
-                ui.add_enabled_ui(!overlay_locked, |ui| {
-                    let btn = widgets::button(
+            if eac_removable {
+                let can_remove_eac =
+                    !overlay_locked && eac_blocked_reason.is_none() && !running_eac_kernel;
+                ui.add_enabled_ui(can_remove_eac, |ui| {
+                    let mut btn = widgets::button(
                         ui,
                         "Remove EAC mode",
                         Some(Icon::Shield),
@@ -5011,12 +5209,21 @@ fn show_eac_card(
                         &btn,
                         &help_spec(
                             "Remove EAC mode",
-                            "Removes the isolated EFI/cachyos-eac files, initramfs hook, GRUB drop-in, and UEFI boot entry while leaving your UEFI Secure Boot keys and Debian GRUB intact.",
+                            &format!(
+                                "Removes the isolated EFI/cachyos-eac files, initramfs hook, GRUB drop-in, UEFI boot entry, and EAC kernel/module packages, and updates {grub_label} while leaving your UEFI Secure Boot keys intact."
+                            ),
                             &["EAC Linux v2", "Rollback"],
-                            Some("Executes helper verb eac-rollback; never deletes UEFI db/PK/KEK keys."),
+                            Some("Executes helper verb eac-rollback (uninstalls EAC packages, runs update-grub, and removes ESP/NVRAM artifacts); never deletes UEFI db/PK/KEK keys."),
                             Some("efibootmgr -v"),
                         ),
                     );
+                    if running_eac_kernel {
+                        btn = btn.on_disabled_hover_text(
+                            "Reboot into a normal kernel before removing EAC mode",
+                        );
+                    } else if let Some(reason) = eac_blocked_reason {
+                        btn = btn.on_disabled_hover_text(reason);
+                    }
                     if btn.clicked() {
                         action = Some(BootloaderViewAction::EacRollback);
                     }
@@ -5098,7 +5305,7 @@ fn show_grub_cmdline_card(
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = space::MD;
-                let preview_btn = widgets::expander(ui, "Preview & raw config", open);
+                let preview_btn = widgets::expander(ui, crate::tr(ui, Key::GUI_BL_PREVIEW_RAW), open);
                 help_card::attach(
                     &preview_btn,
                     &help_spec(
@@ -6242,7 +6449,7 @@ fn show_limine_customizer_card(
                                 Txt::Mono,
                                 t.text,
                             );
-                            if widgets::button(ui, "Done", None, Kind::Ghost, Size::Small).clicked()
+                            if widgets::button(ui, crate::tr(ui, Key::GUI_COMMON_DONE), None, Kind::Ghost, Size::Small).clicked()
                             {
                                 state.active_color_field = None;
                             }
@@ -6455,7 +6662,7 @@ fn show_limine_customizer_card(
                         }
 
                         ui.add_enabled_ui(idx > 0, |ui| {
-                            let up = widgets::button(ui, "Up", None, Kind::Ghost, Size::Small);
+                            let up = widgets::button(ui, crate::tr(ui, Key::GUI_COMMON_UP), None, Kind::Ghost, Size::Small);
                             up.widget_info(|| {
                                 WidgetInfo::labeled(
                                     Role::Button,
@@ -6468,7 +6675,7 @@ fn show_limine_customizer_card(
                             }
                         });
                         ui.add_enabled_ui(idx + 1 < len, |ui| {
-                            let dn = widgets::button(ui, "Down", None, Kind::Ghost, Size::Small);
+                            let dn = widgets::button(ui, crate::tr(ui, Key::GUI_COMMON_DOWN), None, Kind::Ghost, Size::Small);
                             dn.widget_info(|| {
                                 WidgetInfo::labeled(
                                     Role::Button,
@@ -6593,7 +6800,7 @@ fn show_limine_customizer_card(
                 });
             }
 
-            if widgets::button(ui, "Restore defaults", None, Kind::Ghost, Size::Small).clicked() {
+            if widgets::button(ui, crate::tr(ui, Key::GUI_BL_RESTORE_DEFAULTS), None, Kind::Ghost, Size::Small).clicked() {
                 let order = state.config.entry_order.clone();
                 state.config = LimineZone1Config::default();
                 state.config.entry_order = order;
@@ -7719,10 +7926,11 @@ mod tests {
         });
         let last_action = std::rc::Rc::new(std::cell::RefCell::new(BootloaderViewAction::None));
         let last_action_cb = std::rc::Rc::clone(&last_action);
+        let staged_for_ready = staged.clone();
         let mut h_ready = Harness::builder()
             .with_size([960.0, 1400.0])
             .build_ui(move |ui| {
-                let act = show_bootloader_view(ui, &staged);
+                let act = show_bootloader_view(ui, &staged_for_ready);
                 if act != BootloaderViewAction::None {
                     *last_action_cb.borrow_mut() = act;
                 }
@@ -7765,6 +7973,23 @@ mod tests {
         assert_eq!(
             *last_action.borrow(),
             BootloaderViewAction::SyncGrubEacBootnext
+        );
+
+        // 4. While booted into a CachyOS EAC kernel, Remove EAC mode must be disabled.
+        let mut h_running_eac = Harness::builder()
+            .with_size([960.0, 600.0])
+            .build_ui(move |ui| {
+                let t = theme::tokens_of(ui);
+                let _ = show_eac_card(ui, &staged, false, None, false, true, &t);
+            });
+        h_running_eac.run();
+        assert_all_controls_named(&h_running_eac);
+        let remove_eac_btn = h_running_eac
+            .query_by_role_and_label(Role::Button, "Remove EAC mode")
+            .expect("Remove EAC mode button");
+        assert!(
+            remove_eac_btn.accesskit_node().is_disabled(),
+            "Remove EAC mode must be disabled while currently booted into an EAC kernel"
         );
     }
 
@@ -7952,6 +8177,97 @@ mod tests {
             h.query_by_label("Experimental - untested on hardware; theoretically supported.")
                 .is_some(),
             "rEFInd tab must show untested note"
+        );
+    }
+
+    #[test]
+    fn bootloader_locks_alt_loaders_on_ubuntu_while_keeping_eac_bootnext_unlocked() {
+        use debian_update_core::sysroot::SysRoot;
+        use debian_update_core::testkit::TempDir;
+
+        let tmp = TempDir::new("boot-ubuntu").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+        std::fs::create_dir_all(root.path("/etc")).expect("mkdir");
+        std::fs::create_dir_all(root.path("/run/systemd/system")).expect("mkdir systemd");
+        std::fs::write(
+            root.path("/etc/os-release"),
+            "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n",
+        )
+        .expect("os-release");
+        let profile = DistroProfile::detect(&root);
+        assert!(profile.init.is_systemd());
+
+        let mut model = healthy_mode1_model();
+        model.limine_deployed = false;
+        model.limine_enabled = false;
+        model.sdboot_active = false;
+        model.refind_active = false;
+        model.eac = Some(EacBootloaderStatus {
+            verdict: eac::EacVerdict::Ready,
+            eac_kernel_installed: Some("7.3.7-3-cachyos-eac".to_owned()),
+            cert_enrolled_uefi_db: true,
+            tpm2_present: true,
+            iommu_enforcing: true,
+            secure_boot_enabled: true,
+            recovery_key_risk: false,
+            eac_boot_entry_staged: true,
+            findings: Vec::new(),
+        });
+
+        let cmdline = std::rc::Rc::new(std::cell::RefCell::new(
+            GrubCmdlineEditorState::from_cmdline(&model.grub_cmdline_default),
+        ));
+        let limine_wiz = std::rc::Rc::new(std::cell::RefCell::new(LimineWizardState::default()));
+        let limine_cust = std::rc::Rc::new(std::cell::RefCell::new(
+            LimineCustomizerState::from_config(model.limine_zone1.clone()),
+        ));
+        let sd_wiz = std::rc::Rc::new(std::cell::RefCell::new(SdbootWizardState::default()));
+        let sd_cust = std::rc::Rc::new(std::cell::RefCell::new(
+            SdbootCustomizerState::from_config(model.sdboot_config.clone()),
+        ));
+        let rf_wiz = std::rc::Rc::new(std::cell::RefCell::new(RefindWizardState::default()));
+        let rf_cust = std::rc::Rc::new(std::cell::RefCell::new(
+            RefindCustomizerState::from_config(model.refind_config.clone()),
+        ));
+        let i18n = I18n::new("en");
+
+        let mut h = Harness::builder()
+            .with_size([960.0, 1400.0])
+            .build_ui(move |ui| {
+                let _ = show_bootloader_view_all_tabs_with_profile(
+                    ui,
+                    &model,
+                    &mut cmdline.borrow_mut(),
+                    &mut limine_wiz.borrow_mut(),
+                    &mut limine_cust.borrow_mut(),
+                    &mut sd_wiz.borrow_mut(),
+                    &mut sd_cust.borrow_mut(),
+                    &mut rf_wiz.borrow_mut(),
+                    &mut rf_cust.borrow_mut(),
+                    &i18n,
+                    Some(&profile),
+                );
+            });
+        h.run();
+
+        let eac_btn = h
+            .query_by_role_and_label(Role::Button, "Reboot into EAC mode (once)")
+            .expect("EAC BootNext button");
+        assert!(
+            !eac_btn.accesskit_node().is_disabled(),
+            "EAC GRUB one-shot BootNext must remain unlocked on Ubuntu"
+        );
+
+        h.get_by_role_and_label(Role::Button, "Limine").click();
+        h.run();
+        assert!(
+            h.query_by_label("Limine deployment locked by RustGuard")
+                .is_some()
+        );
+        assert!(
+            h.get_by_role_and_label(Role::Button, "Test Limine once (BootNext)")
+                .accesskit_node()
+                .is_disabled()
         );
     }
 }

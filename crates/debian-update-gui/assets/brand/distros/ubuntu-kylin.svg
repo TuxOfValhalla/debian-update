@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Ubuntu Kylin">
+  <title>Ubuntu Kylin</title>
+  <circle cx="24" cy="24" r="21" fill="#0066B3"/>
+  <polygon points="24,10 36,17 36,31 24,38 12,31 12,17" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linejoin="round"/>
+  <path fill="#FFFFFF" d="M18.5 16.8h3.4v5.8l5.6-5.8h4.2l-6.2 6.4 6.6 8h-4.3l-5.9-7.1v7.1h-3.4z"/>
+</svg>

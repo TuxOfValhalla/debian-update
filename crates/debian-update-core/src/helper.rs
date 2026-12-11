@@ -161,11 +161,13 @@ pub enum HelperVerb {
     PrinterAdd,
     /// Manage an existing CUPS printer queue.
     PrinterManage,
+    /// Install RustGuard-verified zero-removal held-back packages (`CanInstallNow` only).
+    InstallHeldSafe,
 }
 
 impl HelperVerb {
     /// Every supported helper verb in canonical order.
-    pub const ALL: [HelperVerb; 47] = [
+    pub const ALL: [HelperVerb; 48] = [
         HelperVerb::ApplyPlan,
         HelperVerb::Repair,
         HelperVerb::Install,
@@ -213,6 +215,7 @@ impl HelperVerb {
         HelperVerb::PrinterSetup,
         HelperVerb::PrinterAdd,
         HelperVerb::PrinterManage,
+        HelperVerb::InstallHeldSafe,
     ];
 
     /// Stable kebab-case wire name passed as `argv[1]` to [`HELPER_BIN`].
@@ -265,6 +268,7 @@ impl HelperVerb {
             HelperVerb::PrinterSetup => "printer-setup",
             HelperVerb::PrinterAdd => "printer-add",
             HelperVerb::PrinterManage => "printer-manage",
+            HelperVerb::InstallHeldSafe => "install-held-safe",
         }
     }
 
@@ -385,6 +389,9 @@ impl HelperVerb {
             }
             HelperVerb::PrinterAdd => "Add a driverless printer queue via CUPS",
             HelperVerb::PrinterManage => "Manage an existing CUPS printer queue",
+            HelperVerb::InstallHeldSafe => {
+                "Install RustGuard-verified zero-removal held-back packages"
+            }
         }
     }
 }
@@ -410,15 +417,23 @@ pub enum HelperRequest {
     ApplyPlan {
         fingerprint_hex: String,
         include_flatpak: bool,
+        include_snap: bool,
         defer_nvidia_dkms: bool,
         full_upgrade: bool,
+        allow_mixed_archives: bool,
     },
     /// Repair an interrupted dpkg or APT state.
     Repair,
     /// Install one or more validated Debian packages.
-    Install { packages: Vec<String> },
+    Install {
+        packages: Vec<String>,
+        allow_mixed_archives: bool,
+    },
     /// Remove one or more validated Debian packages.
-    Remove { packages: Vec<String> },
+    Remove {
+        packages: Vec<String>,
+        allow_mixed_archives: bool,
+    },
     /// Restart one or more validated systemd `.service` units.
     RestartServices { units: Vec<String> },
     /// Resolve a configuration file under `/etc` by keeping the local file or taking the package
@@ -458,7 +473,11 @@ pub enum HelperRequest {
     /// Modernize legacy APT `.list` sources to deb822 `.sources` format (optional `--assume-no`).
     ModernizeSources { assume_no: bool },
     /// Install a SHA-256 verified local Debian `.deb` package.
-    InstallLocalDeb { deb_path: PathBuf, sha256: String },
+    InstallLocalDeb {
+        deb_path: PathBuf,
+        sha256: String,
+        allow_mixed_archives: bool,
+    },
     /// Enable 32-bit (`i386`) multiarch support and/or install allowlisted `:i386` runtime
     /// libraries.
     SetupMultilib {
@@ -564,6 +583,16 @@ pub enum HelperRequest {
     /// Manage an existing CUPS printer queue (`set-default`, `enable`, `disable`, `remove`,
     /// `cancel-jobs`, `test-page`).
     PrinterManage { name: String, action: String },
+    /// Install RustGuard-verified `CanInstallNow` held-back packages under a locked
+    /// [`crate::update_order::OrderDigest`] with strict `removals == 0` enforcement.
+    InstallHeldSafe {
+        order_digest: String,
+        with_upgrade: bool,
+        packages: Vec<String>,
+        allow_mixed_archives: bool,
+        include_flatpak: bool,
+        include_snap: bool,
+    },
 }
 
 impl HelperRequest {
@@ -617,6 +646,7 @@ impl HelperRequest {
             HelperRequest::PrinterSetup => HelperVerb::PrinterSetup,
             HelperRequest::PrinterAdd { .. } => HelperVerb::PrinterAdd,
             HelperRequest::PrinterManage { .. } => HelperVerb::PrinterManage,
+            HelperRequest::InstallHeldSafe { .. } => HelperVerb::InstallHeldSafe,
         }
     }
 }
@@ -1096,7 +1126,7 @@ pub fn validate_request(req: &HelperRequest) -> Result<(), HelperError> {
             })?;
         }
         HelperRequest::Repair => {}
-        HelperRequest::Install { packages } | HelperRequest::Remove { packages } => {
+        HelperRequest::Install { packages, .. } | HelperRequest::Remove { packages, .. } => {
             if packages.is_empty() {
                 return Err(HelperError::MissingArgument {
                     verb,
@@ -1268,7 +1298,7 @@ pub fn validate_request(req: &HelperRequest) -> Result<(), HelperError> {
                 detail,
             })?;
         }
-        HelperRequest::ManageGroup { user, group, .. } => {
+        HelperRequest::ManageGroup { user, group, add } => {
             validate_unix_username(user).map_err(|detail| HelperError::InvalidArgument {
                 verb,
                 field: "user",
@@ -1279,9 +1309,18 @@ pub fn validate_request(req: &HelperRequest) -> Result<(), HelperError> {
                 field: "group",
                 detail,
             })?;
+            if !*add && group == sysadmin::HardwareGroup::Sudo.group_name() {
+                return Err(HelperError::InvalidArgument {
+                    verb,
+                    field: "action",
+                    detail: "removing a user from the 'sudo' group is blocked to prevent administrator lockout; use gpasswd -d or deluser from a verified root shell instead".to_owned(),
+                });
+            }
         }
         HelperRequest::ModernizeSources { .. } => {}
-        HelperRequest::InstallLocalDeb { deb_path, sha256 } => {
+        HelperRequest::InstallLocalDeb {
+            deb_path, sha256, ..
+        } => {
             let _ = validate_local_deb_path(deb_path).map_err(|detail| {
                 HelperError::InvalidArgument {
                     verb,
@@ -1675,6 +1714,42 @@ pub fn validate_request(req: &HelperRequest) -> Result<(), HelperError> {
                 });
             }
         }
+        HelperRequest::InstallHeldSafe {
+            order_digest,
+            packages,
+            ..
+        } => {
+            validate_fingerprint_hex(order_digest).map_err(|detail| {
+                HelperError::InvalidArgument {
+                    verb,
+                    field: "order_digest",
+                    detail,
+                }
+            })?;
+            if packages.is_empty() {
+                return Err(HelperError::MissingArgument {
+                    verb,
+                    argument: "at least one package name",
+                });
+            }
+            if packages.len() > MAX_PACKAGES {
+                return Err(HelperError::InvalidArgument {
+                    verb,
+                    field: "packages",
+                    detail: format!(
+                        "too many packages ({}, maximum is {MAX_PACKAGES})",
+                        packages.len()
+                    ),
+                });
+            }
+            for pkg in packages {
+                validate_package_name(pkg).map_err(|detail| HelperError::InvalidArgument {
+                    verb,
+                    field: "packages",
+                    detail,
+                })?;
+            }
+        }
     }
     Ok(())
 }
@@ -1688,12 +1763,17 @@ pub fn to_argv(req: &HelperRequest) -> Result<Vec<String>, HelperError> {
         HelperRequest::ApplyPlan {
             fingerprint_hex,
             include_flatpak,
+            include_snap,
             defer_nvidia_dkms,
             full_upgrade,
+            allow_mixed_archives,
         } => {
             let mut v = vec![verb, "--fingerprint".to_owned(), fingerprint_hex.clone()];
             if *include_flatpak {
                 v.push("--include-flatpak".to_owned());
+            }
+            if *include_snap {
+                v.push("--include-snap".to_owned());
             }
             if *defer_nvidia_dkms {
                 v.push("--defer-nvidia-dkms".to_owned());
@@ -1701,12 +1781,26 @@ pub fn to_argv(req: &HelperRequest) -> Result<Vec<String>, HelperError> {
             if *full_upgrade {
                 v.push("--full-upgrade".to_owned());
             }
+            if *allow_mixed_archives {
+                v.push("--allow-mixed-archives".to_owned());
+            }
             v
         }
         HelperRequest::Repair => vec![verb],
-        HelperRequest::Install { packages } | HelperRequest::Remove { packages } => {
-            let mut v = Vec::with_capacity(2 + packages.len());
+        HelperRequest::Install {
+            packages,
+            allow_mixed_archives,
+        }
+        | HelperRequest::Remove {
+            packages,
+            allow_mixed_archives,
+        } => {
+            let mut v =
+                Vec::with_capacity(2 + usize::from(*allow_mixed_archives) + packages.len());
             v.push(verb);
+            if *allow_mixed_archives {
+                v.push("--allow-mixed-archives".to_owned());
+            }
             v.push("--".to_owned());
             v.extend(packages.iter().cloned());
             v
@@ -1799,13 +1893,23 @@ pub fn to_argv(req: &HelperRequest) -> Result<Vec<String>, HelperError> {
             }
             v
         }
-        HelperRequest::InstallLocalDeb { deb_path, sha256 } => vec![
-            verb,
-            "--deb".to_owned(),
-            deb_path.to_string_lossy().into_owned(),
-            "--sha256".to_owned(),
-            sha256.clone(),
-        ],
+        HelperRequest::InstallLocalDeb {
+            deb_path,
+            sha256,
+            allow_mixed_archives,
+        } => {
+            let mut v = vec![
+                verb,
+                "--deb".to_owned(),
+                deb_path.to_string_lossy().into_owned(),
+                "--sha256".to_owned(),
+                sha256.clone(),
+            ];
+            if *allow_mixed_archives {
+                v.push("--allow-mixed-archives".to_owned());
+            }
+            v
+        }
         HelperRequest::SetupMultilib {
             enable_i386,
             packages,
@@ -2068,6 +2172,40 @@ pub fn to_argv(req: &HelperRequest) -> Result<Vec<String>, HelperError> {
             "--action".to_owned(),
             action.clone(),
         ],
+        HelperRequest::InstallHeldSafe {
+            order_digest,
+            with_upgrade,
+            packages,
+            allow_mixed_archives,
+            include_flatpak,
+            include_snap,
+        } => {
+            let mut v = Vec::with_capacity(
+                5 + usize::from(*with_upgrade)
+                    + usize::from(*allow_mixed_archives)
+                    + usize::from(*include_flatpak)
+                    + usize::from(*include_snap)
+                    + packages.len(),
+            );
+            v.push(verb);
+            v.push("--order-digest".to_owned());
+            v.push(order_digest.clone());
+            if *with_upgrade {
+                v.push("--with-upgrade".to_owned());
+            }
+            if *allow_mixed_archives {
+                v.push("--allow-mixed-archives".to_owned());
+            }
+            if *include_flatpak {
+                v.push("--include-flatpak".to_owned());
+            }
+            if *include_snap {
+                v.push("--include-snap".to_owned());
+            }
+            v.push("--".to_owned());
+            v.extend(packages.iter().cloned());
+            v
+        }
     };
     Ok(argv)
 }
@@ -2086,8 +2224,10 @@ pub fn parse_argv(argv: &[String]) -> Result<HelperRequest, HelperError> {
         HelperVerb::ApplyPlan => {
             let mut fingerprint_hex: Option<String> = None;
             let mut include_flatpak = false;
+            let mut include_snap = false;
             let mut defer_nvidia_dkms = false;
             let mut full_upgrade = false;
+            let mut allow_mixed_archives = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -2117,6 +2257,16 @@ pub fn parse_argv(argv: &[String]) -> Result<HelperRequest, HelperError> {
                         include_flatpak = true;
                         i += 1;
                     }
+                    "--include-snap" => {
+                        if include_snap {
+                            return Err(HelperError::UnexpectedArgument {
+                                verb,
+                                argument: rest[i].clone(),
+                            });
+                        }
+                        include_snap = true;
+                        i += 1;
+                    }
                     "--defer-nvidia-dkms" => {
                         if defer_nvidia_dkms {
                             return Err(HelperError::UnexpectedArgument {
@@ -2137,6 +2287,16 @@ pub fn parse_argv(argv: &[String]) -> Result<HelperRequest, HelperError> {
                         full_upgrade = true;
                         i += 1;
                     }
+                    "--allow-mixed-archives" => {
+                        if allow_mixed_archives {
+                            return Err(HelperError::UnexpectedArgument {
+                                verb,
+                                argument: rest[i].clone(),
+                            });
+                        }
+                        allow_mixed_archives = true;
+                        i += 1;
+                    }
                     _ => {
                         return Err(HelperError::UnexpectedArgument {
                             verb,
@@ -2154,8 +2314,10 @@ pub fn parse_argv(argv: &[String]) -> Result<HelperRequest, HelperError> {
             HelperRequest::ApplyPlan {
                 fingerprint_hex,
                 include_flatpak,
+                include_snap,
                 defer_nvidia_dkms,
                 full_upgrade,
+                allow_mixed_archives,
             }
         }
         HelperVerb::Repair => {
@@ -2168,12 +2330,30 @@ pub fn parse_argv(argv: &[String]) -> Result<HelperRequest, HelperError> {
             HelperRequest::Repair
         }
         HelperVerb::Install => {
-            let packages = parse_positional_list(verb, rest, "package name")?;
-            HelperRequest::Install { packages }
+            let (allow_mixed_archives, tail) =
+                if rest.first().map(String::as_str) == Some("--allow-mixed-archives") {
+                    (true, &rest[1..])
+                } else {
+                    (false, rest)
+                };
+            let packages = parse_positional_list(verb, tail, "package name")?;
+            HelperRequest::Install {
+                packages,
+                allow_mixed_archives,
+            }
         }
         HelperVerb::Remove => {
-            let packages = parse_positional_list(verb, rest, "package name")?;
-            HelperRequest::Remove { packages }
+            let (allow_mixed_archives, tail) =
+                if rest.first().map(String::as_str) == Some("--allow-mixed-archives") {
+                    (true, &rest[1..])
+                } else {
+                    (false, rest)
+                };
+            let packages = parse_positional_list(verb, tail, "package name")?;
+            HelperRequest::Remove {
+                packages,
+                allow_mixed_archives,
+            }
         }
         HelperVerb::RestartServices => {
             let units = parse_positional_list(verb, rest, "service unit")?;
@@ -2484,6 +2664,7 @@ pub fn parse_argv(argv: &[String]) -> Result<HelperRequest, HelperError> {
         HelperVerb::InstallLocalDeb => {
             let mut deb_path: Option<PathBuf> = None;
             let mut sha256: Option<String> = None;
+            let mut allow_mixed_archives = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -2519,6 +2700,16 @@ pub fn parse_argv(argv: &[String]) -> Result<HelperRequest, HelperError> {
                         sha256 = Some(val.clone());
                         i += 2;
                     }
+                    "--allow-mixed-archives" => {
+                        if allow_mixed_archives {
+                            return Err(HelperError::UnexpectedArgument {
+                                verb,
+                                argument: rest[i].clone(),
+                            });
+                        }
+                        allow_mixed_archives = true;
+                        i += 1;
+                    }
                     _ => {
                         return Err(HelperError::UnexpectedArgument {
                             verb,
@@ -2539,7 +2730,11 @@ pub fn parse_argv(argv: &[String]) -> Result<HelperRequest, HelperError> {
                     argument: "--sha256",
                 });
             };
-            HelperRequest::InstallLocalDeb { deb_path, sha256 }
+            HelperRequest::InstallLocalDeb {
+                deb_path,
+                sha256,
+                allow_mixed_archives,
+            }
         }
         HelperVerb::SetupMultilib => {
             let mut enable_i386 = false;
@@ -3599,6 +3794,105 @@ pub fn parse_argv(argv: &[String]) -> Result<HelperRequest, HelperError> {
                 })?,
             }
         }
+        HelperVerb::InstallHeldSafe => {
+            let mut order_digest: Option<String> = None;
+            let mut with_upgrade = false;
+            let mut allow_mixed_archives = false;
+            let mut include_flatpak = false;
+            let mut include_snap = false;
+            let mut packages: Option<Vec<String>> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--order-digest" => {
+                        if order_digest.is_some() {
+                            return Err(HelperError::UnexpectedArgument {
+                                verb,
+                                argument: rest[i].clone(),
+                            });
+                        }
+                        let Some(val) = rest.get(i + 1) else {
+                            return Err(HelperError::MissingArgument {
+                                verb,
+                                argument: "--order-digest value",
+                            });
+                        };
+                        order_digest = Some(val.clone());
+                        i += 2;
+                    }
+                    "--with-upgrade" => {
+                        if with_upgrade {
+                            return Err(HelperError::UnexpectedArgument {
+                                verb,
+                                argument: rest[i].clone(),
+                            });
+                        }
+                        with_upgrade = true;
+                        i += 1;
+                    }
+                    "--allow-mixed-archives" => {
+                        if allow_mixed_archives {
+                            return Err(HelperError::UnexpectedArgument {
+                                verb,
+                                argument: rest[i].clone(),
+                            });
+                        }
+                        allow_mixed_archives = true;
+                        i += 1;
+                    }
+                    "--include-flatpak" => {
+                        if include_flatpak {
+                            return Err(HelperError::UnexpectedArgument {
+                                verb,
+                                argument: rest[i].clone(),
+                            });
+                        }
+                        include_flatpak = true;
+                        i += 1;
+                    }
+                    "--include-snap" => {
+                        if include_snap {
+                            return Err(HelperError::UnexpectedArgument {
+                                verb,
+                                argument: rest[i].clone(),
+                            });
+                        }
+                        include_snap = true;
+                        i += 1;
+                    }
+                    "--" => {
+                        packages = Some(rest[i + 1..].to_vec());
+                        break;
+                    }
+                    _ => {
+                        return Err(HelperError::UnexpectedArgument {
+                            verb,
+                            argument: rest[i].clone(),
+                        });
+                    }
+                }
+            }
+            let Some(order_digest) = order_digest else {
+                return Err(HelperError::MissingArgument {
+                    verb,
+                    argument: "--order-digest",
+                });
+            };
+            let Some(packages) = packages else {
+                return Err(HelperError::MissingArgument {
+                    verb,
+                    argument: "-- <package...>",
+                });
+            };
+            HelperRequest::InstallHeldSafe {
+                order_digest,
+                with_upgrade,
+                packages,
+                allow_mixed_archives,
+                include_flatpak,
+                include_snap,
+            }
+        }
     };
 
     validate_request(&req)?;
@@ -3704,7 +3998,7 @@ pub fn verify_plan_unchanged(approved_hex: &str, current: &Simulation) -> Result
 /// Maps each [`HelperVerb`] to its drill-file [`gates::Group`].
 pub fn group_for_verb(verb: HelperVerb) -> gates::Group {
     match verb {
-        HelperVerb::ApplyPlan => gates::Group::UpdateRun,
+        HelperVerb::ApplyPlan | HelperVerb::InstallHeldSafe => gates::Group::UpdateRun,
         HelperVerb::KernelInstall | HelperVerb::KernelRemove | HelperVerb::ApplyCachyosBundle => {
             gates::Group::KernelInstall
         }
@@ -3760,6 +4054,7 @@ pub fn verb_gate_open(verb: HelperVerb) -> bool {
     }
     match verb {
         HelperVerb::ApplyPlan
+        | HelperVerb::InstallHeldSafe
         | HelperVerb::Repair
         | HelperVerb::Install
         | HelperVerb::Remove
@@ -3958,7 +4253,7 @@ mod tests {
 
     #[test]
     fn helper_verb_metadata_is_unique_and_round_trips() {
-        assert_eq!(HelperVerb::ALL.len(), 47);
+        assert_eq!(HelperVerb::ALL.len(), 48);
         let mut names = BTreeSet::new();
         let mut action_ids = BTreeSet::new();
         for verb in HelperVerb::ALL {
@@ -3987,21 +4282,43 @@ mod tests {
             HelperRequest::ApplyPlan {
                 fingerprint_hex: sample_fingerprint(),
                 include_flatpak: false,
+                include_snap: false,
                 defer_nvidia_dkms: false,
                 full_upgrade: false,
+                allow_mixed_archives: false,
             },
             HelperRequest::ApplyPlan {
                 fingerprint_hex: sample_fingerprint(),
                 include_flatpak: true,
+                include_snap: true,
                 defer_nvidia_dkms: true,
                 full_upgrade: true,
+                allow_mixed_archives: true,
+            },
+            HelperRequest::ApplyPlan {
+                fingerprint_hex: sample_fingerprint(),
+                include_flatpak: false,
+                include_snap: true,
+                defer_nvidia_dkms: false,
+                full_upgrade: false,
+                allow_mixed_archives: false,
             },
             HelperRequest::Repair,
             HelperRequest::Install {
                 packages: vec!["curl".to_owned(), "libglx-nvidia0:i386".to_owned()],
+                allow_mixed_archives: false,
+            },
+            HelperRequest::Install {
+                packages: vec!["curl".to_owned()],
+                allow_mixed_archives: true,
             },
             HelperRequest::Remove {
                 packages: vec!["g++-14".to_owned(), "libfoo1.2".to_owned()],
+                allow_mixed_archives: false,
+            },
+            HelperRequest::Remove {
+                packages: vec!["g++-14".to_owned()],
+                allow_mixed_archives: true,
             },
             HelperRequest::RestartServices {
                 units: vec![
@@ -4078,6 +4395,12 @@ mod tests {
             HelperRequest::InstallLocalDeb {
                 deb_path: PathBuf::from("/var/cache/debian-update/example_1.0_amd64.deb"),
                 sha256: sample_fingerprint(),
+                allow_mixed_archives: false,
+            },
+            HelperRequest::InstallLocalDeb {
+                deb_path: PathBuf::from("/var/cache/debian-update/example_1.0_amd64.deb"),
+                sha256: sample_fingerprint(),
+                allow_mixed_archives: true,
             },
             HelperRequest::SetupMultilib {
                 enable_i386: true,
@@ -4246,6 +4569,22 @@ mod tests {
                 name: "Office_Laser".to_owned(),
                 action: "test-page".to_owned(),
             },
+            HelperRequest::InstallHeldSafe {
+                order_digest: "a".repeat(64),
+                with_upgrade: false,
+                packages: vec!["mesa-vulkan-drivers".to_owned()],
+                allow_mixed_archives: false,
+                include_flatpak: false,
+                include_snap: false,
+            },
+            HelperRequest::InstallHeldSafe {
+                order_digest: "b".repeat(64),
+                with_upgrade: true,
+                packages: vec!["mesa-vulkan-drivers".to_owned(), "libgbm1".to_owned()],
+                allow_mixed_archives: true,
+                include_flatpak: true,
+                include_snap: true,
+            },
         ];
 
         let mut covered_verbs = BTreeSet::new();
@@ -4284,6 +4623,7 @@ mod tests {
         ] {
             let req = HelperRequest::Install {
                 packages: vec![bad.to_owned()],
+                allow_mixed_archives: false,
             };
             assert!(
                 validate_request(&req).is_err(),
@@ -4293,12 +4633,17 @@ mod tests {
         }
 
         assert!(
-            validate_request(&HelperRequest::Install { packages: vec![] }).is_err(),
+            validate_request(&HelperRequest::Install {
+                packages: vec![],
+                allow_mixed_archives: false,
+            })
+            .is_err(),
             "empty package list must be rejected"
         );
         assert!(
             validate_request(&HelperRequest::Remove {
                 packages: vec!["curl".to_owned(); MAX_PACKAGES + 1],
+                allow_mixed_archives: false,
             })
             .is_err(),
             "oversized package list must be rejected"
@@ -4397,8 +4742,10 @@ mod tests {
             let req = HelperRequest::ApplyPlan {
                 fingerprint_hex: bad_fp.to_owned(),
                 include_flatpak: false,
+                include_snap: false,
                 defer_nvidia_dkms: false,
                 full_upgrade: false,
+                allow_mixed_archives: false,
             };
             assert!(validate_request(&req).is_err(), "fp {bad_fp:?}");
         }
@@ -4735,6 +5082,56 @@ mod tests {
             );
         }
 
+        // Removing a user from `sudo` must always be rejected at the helper boundary
+        // to prevent administrator lockout, while adding to `sudo` and removing from
+        // non-admin allowlisted groups remain permitted.
+        assert!(
+            validate_request(&HelperRequest::ManageGroup {
+                user: "alice".to_owned(),
+                group: "sudo".to_owned(),
+                add: true,
+            })
+            .is_ok(),
+            "adding a user to sudo must remain allowed"
+        );
+        assert!(
+            matches!(
+                validate_request(&HelperRequest::ManageGroup {
+                    user: "alice".to_owned(),
+                    group: "sudo".to_owned(),
+                    add: false,
+                }),
+                Err(HelperError::InvalidArgument {
+                    verb: HelperVerb::ManageGroup,
+                    field: "action",
+                    ..
+                })
+            ),
+            "removing a user from sudo must be rejected"
+        );
+        assert!(
+            parse_argv(&[
+                "manage-group".to_owned(),
+                "--user".to_owned(),
+                "alice".to_owned(),
+                "--group".to_owned(),
+                "sudo".to_owned(),
+                "--action".to_owned(),
+                "remove".to_owned(),
+            ])
+            .is_err(),
+            "CLI parsing must reject manage-group --group sudo --action remove"
+        );
+        assert!(
+            validate_request(&HelperRequest::ManageGroup {
+                user: "alice".to_owned(),
+                group: "dialout".to_owned(),
+                add: false,
+            })
+            .is_ok(),
+            "removing a user from non-sudo allowlisted groups must remain allowed"
+        );
+
         for bad_deb in [
             "",
             "relative.deb",
@@ -4749,6 +5146,7 @@ mod tests {
                 validate_request(&HelperRequest::InstallLocalDeb {
                     deb_path: PathBuf::from(bad_deb),
                     sha256: sample_fingerprint(),
+                    allow_mixed_archives: false,
                 })
                 .is_err(),
                 "deb_path {bad_deb:?} must be rejected"
@@ -4759,6 +5157,7 @@ mod tests {
             validate_request(&HelperRequest::InstallLocalDeb {
                 deb_path: PathBuf::from("/var/cache/debian-update/pkg.deb"),
                 sha256: "deadbeef".to_owned(),
+                allow_mixed_archives: false,
             })
             .is_err()
         );

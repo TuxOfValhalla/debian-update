@@ -21,6 +21,7 @@ use debian_update_core::conffiles::{
 };
 use debian_update_core::curated::{self as core_curated, GpuProfile};
 use debian_update_core::curated_apps::{self, CuratedAppView, DesktopKind, DmemCgroupProbe};
+use debian_update_core::distro::{DistroKind, DistroProfile};
 use debian_update_core::doctor::{CheckStatus, DoctorCategory, DoctorFinding, DoctorReport};
 use debian_update_core::dpkg::Package as DpkgPackage;
 use debian_update_core::extrepo::{DebGetOrigin, DebGetPackage, ExtrepoEntry};
@@ -64,7 +65,7 @@ use crate::actions::{
     self, ActionEvent, ActionRequest, ActionRunner, HelperExitKind, HelperRunOutcome,
 };
 use crate::config::{self, GuiConfig};
-use crate::crisp::{CrispImage, ThemedImage};
+use crate::crisp::{self, CrispImage, ThemedImage};
 use crate::help_card::{self, HelpCardConfig, HelpCardSpec};
 use crate::icons::Icon;
 use crate::live;
@@ -78,10 +79,6 @@ use crate::pages::printers::{PrintersPageAction, PrintersPageState};
 use crate::pages::snapshots::{SnapshotRow, SnapshotsPageAction, SnapshotsPageModel};
 use crate::theme::{self, Density, Look, Mode, Tokens, fonts, size, space};
 use crate::widgets::{self, Kind, Size, Tone, Txt};
-
-const LOGO: &[u8] = include_bytes!("../assets/brand/debian-logo.png");
-const WORDMARK_DARK: &[u8] = include_bytes!("../assets/brand/debianupdate-wordmark-mork.svg");
-const WORDMARK_LIGHT: &[u8] = include_bytes!("../assets/brand/debianupdate-wordmark-lys.svg");
 
 /// Compact state for the Overview + Sidebar EAC quick-action controls.
 /// Only present when Easy Anti-Cheat Linux v2 is actually installed and staged on this host.
@@ -197,12 +194,24 @@ pub enum DoctorTab {
     AmdGraphics,
 }
 
+/// State for the visible 2.5 s RustGuard verification/cancel countdown when safe held-back
+/// packages are included in a standard `Update now` order.
+#[derive(Debug, Clone)]
+pub struct PendingOrderCountdown {
+    pub order: debian_update_core::update_order::UpdateOrder,
+    pub started_at: std::time::Instant,
+    pub duration_ms: u64,
+}
+
 /// The active lifecycle view of the Updates page.
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::large_enum_variant)]
 pub enum UpdatesView {
     #[default]
     Plan,
+    /// Visible 2.5 s RustGuard verification/cancel window before executing an order that includes
+    /// safe `CanInstallNow` held-back packages (`0` removals).
+    VerifyingOrder(PendingOrderCountdown),
     Progress(pages::updates_states::RunProgressModel),
     /// Calm post-update transition while refreshing APT/Flatpak/system state so stale counts never flash.
     Finalizing,
@@ -272,6 +281,8 @@ pub struct Settings {
     pub tray_left_click: TrayLeftClick,
     pub middle_click_help: bool,
     pub readonly_probes_prompt_dismissed: bool,
+    pub auto_include_safe_held: bool,
+    pub allow_mixed_archives: bool,
 }
 
 impl Default for Settings {
@@ -293,8 +304,34 @@ impl Default for Settings {
             tray_left_click: TrayLeftClick::default(),
             middle_click_help: true,
             readonly_probes_prompt_dismissed: false,
+            auto_include_safe_held: true,
+            allow_mixed_archives: false,
         }
     }
+}
+
+/// Action deferred while the user responds to the Mixed Release Archives `WarnGate` dialog.
+#[derive(Debug, Clone)]
+pub enum PendingMixedArchiveAction {
+    TriggerApplyPlan,
+    ExecuteUnifiedUpdate {
+        safe_held_order: Option<(String, Vec<String>)>,
+    },
+    InstallHeldSafe {
+        package: String,
+    },
+    Helper(HelperRequest),
+    InstallQueue(Vec<(String, ActionRequest)>),
+    /// No automatic follow-up action; used when opened from a failed helper response.
+    None,
+}
+
+/// Active Mixed Release Archives `WarnGate` confirmation modal state.
+#[derive(Debug, Clone)]
+pub struct PendingMixedArchiveGate {
+    pub warn_code: &'static str,
+    pub reason: String,
+    pub action: PendingMixedArchiveAction,
 }
 
 /// The installed look, to install it again only when it changes.
@@ -321,6 +358,10 @@ enum LiveLoadUpdate {
     PageData(Box<live::LiveData>),
     /// Full APT upgrade simulation and Flatpak updates model.
     ModelReady(Box<Model>),
+    /// One completed live RustGuard judgement streamed for a held-back package.
+    HeldJudgement(held::Judgement),
+    /// Signals that the background RustGuard held-package check pass has completed.
+    HeldJudgementsFinished,
     /// Optional non-APT updates for installed CachyOS kernels, CachyOS NVIDIA Master, and Noctalia.
     UnifiedExtras(Box<actions::UnifiedUpdateExtras>),
     /// Signals that the background loader thread has completed all scheduled stages.
@@ -356,6 +397,8 @@ pub struct App {
     pub conffiles_previews: BTreeMap<PathBuf, DiffPreview>,
     pub conffiles_state: pages::conffiles::ConffilesPageState,
     pub held_judgements: Vec<held::Judgement>,
+    /// True while background RustGuard checks on held-back packages are still running.
+    pub held_judging: bool,
     pub tweak_statuses: Vec<TweakStatus>,
     pub tweaks_state: pages::tweaks::TweaksPageState,
     pub software_model: pages::software::SoftwarePageModel,
@@ -388,6 +431,12 @@ pub struct App {
     pub appimage_fuse: FuseStatus,
     pub toasts: overlays::ToastQueue,
     pub active_dialog: Option<overlays::DialogKind>,
+    /// Active Mixed Release Archives `WarnGate` 3-button confirmation dialog.
+    pub pending_mixed_archive_gate: Option<PendingMixedArchiveGate>,
+    /// One-shot consent granted via "Allow once" for the current update or safe-held run.
+    pub allow_mixed_archives_once: bool,
+    /// Detected host [`DistroProfile`] for RustGuard `WarnGate` evaluation.
+    pub distro_profile: Option<DistroProfile>,
     /// Centered floating progress modal shown while staging and installing kernels, NVIDIA bundles,
     /// or single/batch Software and Curated apps.
     pub kernel_progress_modal: Option<overlays::KernelProgressModal>,
@@ -410,9 +459,12 @@ pub struct App {
     pub settings: Settings,
     /// The Updates page's expert list is open.
     pub expert_open: bool,
+    /// Detected host distribution (defaults to `DistroKind::Debian` in deterministic tests).
+    pub distro_kind: DistroKind,
     logo: CrispImage,
     logo_checking: CrispImage,
     wordmark: ThemedImage,
+    window_title_distro: Option<DistroKind>,
     installed: Option<Installed>,
     fonts_given: bool,
     /// Optional `config.json` path for live settings persistence (`None` in deterministic tests).
@@ -479,20 +531,17 @@ impl App {
             &bootloader.grub_cmdline_default,
         );
         let limine_wizard = pages::bootloader::LimineWizardState::probe_readonly();
-        let mut limine_customizer = pages::bootloader::LimineCustomizerState::from_config(
-            bootloader.limine_zone1.clone(),
-        );
+        let mut limine_customizer =
+            pages::bootloader::LimineCustomizerState::from_config(bootloader.limine_zone1.clone());
         limine_customizer.reconcile_entry_order(&bootloader.installed_non_eac_kernels);
         let mut sdboot_wizard = pages::bootloader::SdbootWizardState::probe_readonly();
         sdboot_wizard.selected_profile = bootloader.sdboot_profile;
-        let mut sdboot_customizer = pages::bootloader::SdbootCustomizerState::from_config(
-            bootloader.sdboot_config.clone(),
-        );
+        let mut sdboot_customizer =
+            pages::bootloader::SdbootCustomizerState::from_config(bootloader.sdboot_config.clone());
         sdboot_customizer.reconcile_entry_order(&bootloader.sdboot_installed_kernels);
         let refind_wizard = pages::bootloader::RefindWizardState::probe_readonly();
-        let mut refind_customizer = pages::bootloader::RefindCustomizerState::from_config(
-            bootloader.refind_config.clone(),
-        );
+        let mut refind_customizer =
+            pages::bootloader::RefindCustomizerState::from_config(bootloader.refind_config.clone());
         refind_customizer.reconcile_entry_order(&bootloader.refind_installed_kernels);
         let tx_history = sample_tx_history();
         let disks_model = sample_disks_model();
@@ -533,6 +582,7 @@ impl App {
             conffiles_previews,
             conffiles_state: pages::conffiles::ConffilesPageState::default(),
             held_judgements: sample_held_judgements(),
+            held_judging: false,
             tweak_statuses: sample_tweak_statuses(),
             tweaks_state: pages::tweaks::TweaksPageState::default(),
             software_model: sample_software_model(),
@@ -565,6 +615,9 @@ impl App {
             appimage_fuse: sample_appimage_fuse(),
             toasts: overlays::ToastQueue::new(),
             active_dialog: None,
+            pending_mixed_archive_gate: None,
+            allow_mixed_archives_once: false,
+            distro_profile: None,
             kernel_progress_modal: None,
             pending_install_queue: VecDeque::new(),
             batch_install_total: 0,
@@ -576,9 +629,11 @@ impl App {
             last_run_upgraded_packages: Vec::new(),
             settings: Settings::default(),
             expert_open: false,
-            logo: CrispImage::png("debian-logo", LOGO),
-            logo_checking: CrispImage::png_white_with_glow("debian-logo-checking", LOGO),
-            wordmark: ThemedImage::svg("wordmark", WORDMARK_DARK, WORDMARK_LIGHT),
+            distro_kind: DistroKind::Debian,
+            logo: crisp::distro_brand_images(DistroKind::Debian).0,
+            logo_checking: crisp::distro_brand_images(DistroKind::Debian).1,
+            wordmark: crisp::distro_wordmark(DistroKind::Debian),
+            window_title_distro: None,
             installed: None,
             fonts_given: false,
             config_path: None,
@@ -609,6 +664,174 @@ impl App {
             frames: 0,
             measure: None,
         }
+    }
+
+    /// Switches the detected host distribution and refreshes the brand emblem & checking image.
+    /// Keeps untouched `debian-logo.png` on `DistroKind::Debian` and loads the full-color distro
+    /// SVG for every non-Debian distribution or official Ubuntu flavor.
+    pub fn set_distro_kind(&mut self, kind: DistroKind) {
+        self.distro_kind = kind;
+        let (logo, logo_checking) = crisp::distro_brand_images(kind);
+        self.logo = logo;
+        self.logo_checking = logo_checking;
+        self.wordmark = crisp::distro_wordmark(kind);
+    }
+
+    /// Binds the detected host [`DistroProfile`] and refreshes the distribution brand emblem.
+    pub fn set_distro_profile(&mut self, profile: DistroProfile) {
+        self.set_distro_kind(profile.kind);
+        self.distro_profile = Some(profile);
+    }
+
+    /// Evaluates whether RustGuard `AptPlanExec` requires explicit `WarnGate` consent on the
+    /// detected host [`DistroProfile`] (e.g. `franken-mixed-sources` or `unknown-distro`).
+    #[must_use]
+    pub fn apt_mixed_archives_warn_gate(&self) -> Option<(&'static str, String)> {
+        let profile = self.distro_profile.as_ref()?;
+        match debian_update_core::shield::evaluate_shield::<debian_update_core::shield::AptPlanExec>(
+            profile,
+        ) {
+            debian_update_core::shield::ShieldVerdict::WarnGate {
+                warn_code, reason, ..
+            } => Some((warn_code, reason)),
+            _ => None,
+        }
+    }
+
+    fn apply_allow_mixed_to_helper_request(req: &mut HelperRequest, allow: bool) {
+        match req {
+            HelperRequest::ApplyPlan {
+                allow_mixed_archives,
+                full_upgrade,
+                ..
+            } => {
+                *allow_mixed_archives = allow;
+                if allow {
+                    *full_upgrade = false;
+                }
+            }
+            HelperRequest::Install {
+                allow_mixed_archives,
+                ..
+            }
+            | HelperRequest::Remove {
+                allow_mixed_archives,
+                ..
+            }
+            | HelperRequest::InstallHeldSafe {
+                allow_mixed_archives,
+                ..
+            }
+            | HelperRequest::InstallLocalDeb {
+                allow_mixed_archives,
+                ..
+            } => {
+                *allow_mixed_archives = allow;
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch_apt_helper_action(&mut self, ctx: &egui::Context, mut req: HelperRequest) {
+        if let Some((warn_code, reason)) = self.apt_mixed_archives_warn_gate() {
+            if !self.settings.allow_mixed_archives {
+                self.pending_mixed_archive_gate = Some(PendingMixedArchiveGate {
+                    warn_code,
+                    reason,
+                    action: PendingMixedArchiveAction::Helper(req),
+                });
+                ctx.request_repaint();
+                return;
+            }
+            Self::apply_allow_mixed_to_helper_request(&mut req, true);
+        }
+        self.dispatch_action(ctx, ActionRequest::Helper(req));
+    }
+
+    fn resume_mixed_archive_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: PendingMixedArchiveAction,
+        permanent: bool,
+    ) {
+        match action {
+            PendingMixedArchiveAction::TriggerApplyPlan => {
+                if !permanent {
+                    self.allow_mixed_archives_once = true;
+                }
+                self.trigger_apply_plan(ctx);
+            }
+            PendingMixedArchiveAction::ExecuteUnifiedUpdate { safe_held_order } => {
+                if !permanent {
+                    self.allow_mixed_archives_once = true;
+                }
+                self.execute_unified_update(safe_held_order, ctx);
+            }
+            PendingMixedArchiveAction::InstallHeldSafe { package } => {
+                if !permanent {
+                    self.allow_mixed_archives_once = true;
+                }
+                self.trigger_install_held_safe(package, ctx);
+            }
+            PendingMixedArchiveAction::Helper(mut req) => {
+                Self::apply_allow_mixed_to_helper_request(&mut req, true);
+                self.dispatch_action(ctx, ActionRequest::Helper(req));
+            }
+            PendingMixedArchiveAction::InstallQueue(mut items) => {
+                for (_, req) in &mut items {
+                    if let ActionRequest::Helper(h) = req {
+                        Self::apply_allow_mixed_to_helper_request(h, true);
+                    }
+                }
+                self.start_install_queue_unchecked(ctx, items);
+            }
+            PendingMixedArchiveAction::None => {
+                if permanent {
+                    self.push_toast(
+                        ctx,
+                        overlays::ToastTone::Info,
+                        "Mixed release archives enabled in Settings. Retry your action when ready.",
+                    );
+                } else {
+                    self.allow_mixed_archives_once = true;
+                    self.push_toast(
+                        ctx,
+                        overlays::ToastTone::Info,
+                        "Mixed release archives allowed for your next action. Retry when ready.",
+                    );
+                }
+            }
+        }
+    }
+
+    /// Paints the current distribution emblem into `rect` (used by the sidebar and About modal).
+    pub fn paint_distro_emblem(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        tint: egui::Color32,
+    ) -> Option<Rect> {
+        let logo_w = self.logo.size_at(rect.height()).x;
+        let at = Rect::from_min_size(
+            pos2(rect.center().x - logo_w / 2.0, rect.top()),
+            vec2(logo_w, rect.height()),
+        );
+        self.logo.paint(ui, at, tint)
+    }
+
+    /// Human-readable detected OS label for the About modal.
+    #[must_use]
+    pub fn detected_os_label(&self) -> String {
+        if let Some(sys) = self
+            .model
+            .facts
+            .system
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return sys.to_owned();
+        }
+        self.distro_kind.display_name().to_owned()
     }
 
     /// Constructs a live read-only window backed by the host system (`SysRoot::real()`,
@@ -645,10 +868,12 @@ impl App {
             .filter(|u| !u.trim().is_empty())
             .unwrap_or_else(|| "user".to_owned());
 
+        let distro_profile = DistroProfile::detect(&root);
+        let distro_kind = distro_profile.kind;
         let cfg = config_path
             .as_deref()
-            .map(config::load_config)
-            .unwrap_or_default();
+            .map(|p| config::load_config_for_distro(p, distro_kind))
+            .unwrap_or_else(|| GuiConfig::default_for_distro(distro_kind));
         let i18n = I18n::detect(cfg.language_override.as_deref());
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -658,6 +883,8 @@ impl App {
         let startup = crate::model::resolve_startup_model(&root, facts, now_secs, false);
 
         let mut app = App::new(i18n, startup.model);
+        app.clear_sample_data_for_live();
+        app.set_distro_profile(distro_profile);
         app.settings = cfg.settings.clone();
         app.language_override = cfg.language_override.clone();
         app.cachyos_mirrors = cfg.cachyos_mirrors.clone();
@@ -691,15 +918,19 @@ impl App {
         txlog_state_dir: Option<PathBuf>,
         username: String,
     ) -> App {
+        let distro_profile = DistroProfile::detect(&root);
+        let distro_kind = distro_profile.kind;
         let cfg = config_path
             .as_deref()
-            .map(config::load_config)
-            .unwrap_or_default();
+            .map(|p| config::load_config_for_distro(p, distro_kind))
+            .unwrap_or_else(|| GuiConfig::default_for_distro(distro_kind));
         let i18n = I18n::detect(cfg.language_override.as_deref());
         let facts = load_live_facts(&root, runner);
         let model = Model::load(runner, facts);
 
         let mut app = App::new(i18n, model);
+        app.clear_sample_data_for_live();
+        app.set_distro_profile(distro_profile);
         app.settings = cfg.settings.clone();
         app.language_override = cfg.language_override.clone();
         app.cachyos_mirrors = cfg.cachyos_mirrors.clone();
@@ -719,6 +950,15 @@ impl App {
             &username,
         );
         app.apply_live_data(data);
+        if let Some(sim) = app.model.sim() {
+            app.held_judgements = live::load_live_held_judgements(
+                &root,
+                runner,
+                home.as_deref(),
+                &sim.kept_back,
+                &sim.phased,
+            );
+        }
         app.live_source = Some(LiveSource {
             root,
             home,
@@ -728,8 +968,35 @@ impl App {
         app
     }
 
+    /// Returns true when the window is backed by a real or test live [`SysRoot`].
+    pub fn is_live(&self) -> bool {
+        self.live_source.is_some()
+    }
+
+    /// Clears built-in preview/sample data when running in live mode so Curated Apps, History,
+    /// Software, and Held back never act on or display stale demo entries before Stage 1 completes.
+    fn clear_sample_data_for_live(&mut self) {
+        self.held_judgements.clear();
+        self.curated_desktop = None;
+        self.curated_gaming_apps.clear();
+        self.curated_dmem_probe = None;
+        self.installed_apt_versions.clear();
+        self.installed_flatpaks.clear();
+        self.installed_opt_bundles.clear();
+        self.extrepos.clear();
+        self.debget_pkgs.clear();
+        self.tx_history.clear();
+        self.appimages.clear();
+        self.tweak_statuses.clear();
+        self.failed_services.clear();
+        self.hardware_groups.clear();
+        self.conffiles_previews.clear();
+        self.pci_nvidia_gpus.clear();
+    }
+
     /// Binds a read-only [`live::LiveData`] snapshot onto the window's page models.
     pub fn apply_live_data(&mut self, data: live::LiveData) {
+        self.set_distro_profile(data.distro_profile.clone());
         self.kernels_model = data.kernels;
         self.nvidia_model = data.nvidia;
         self.pci_nvidia_gpus = data.pci_nvidia_gpus;
@@ -956,6 +1223,20 @@ impl App {
         };
         let facts = load_live_facts(&src.root, runner);
         self.model = Model::load(runner, facts);
+        self.held_judgements = self
+            .model
+            .sim()
+            .map(|sim| {
+                live::load_live_held_judgements(
+                    &src.root,
+                    runner,
+                    src.home.as_deref(),
+                    &sim.kept_back,
+                    &sim.phased,
+                )
+            })
+            .unwrap_or_default();
+        self.held_judging = false;
         let data = live::load_live_data(
             &src.root,
             runner,
@@ -1006,10 +1287,18 @@ impl App {
         let Some(src) = self.live_source.clone() else {
             return;
         };
+        let cached_held_inputs = (!run_update_checks)
+            .then(|| {
+                self.model
+                    .sim()
+                    .map(|s| (s.kept_back.clone(), s.phased.clone()))
+            })
+            .flatten();
         let (tx, rx) = mpsc::channel();
         self.live_load_rx = Some(rx);
         self.live_load_is_full_refresh = run_update_checks;
         self.live_loading = run_update_checks;
+        self.held_judging = run_update_checks || !self.model.kept_back_packages().is_empty();
         let repaint_ctx = ctx.clone();
 
         let _ = thread::Builder::new()
@@ -1035,6 +1324,31 @@ impl App {
                 let _ = tx.send(LiveLoadUpdate::PageData(Box::new(data)));
 
                 if !run_update_checks {
+                    if let Some((kept_back, phased)) = cached_held_inputs
+                        && !kept_back.is_empty()
+                    {
+                        live::load_live_held_judgements_streaming(
+                            &src.root,
+                            &runner,
+                            src.home.as_deref(),
+                            &kept_back,
+                            &phased,
+                            |judgement| {
+                                let _ = tx.send(LiveLoadUpdate::HeldJudgement(judgement));
+                                repaint_ctx.request_repaint();
+                            },
+                        );
+                    }
+                    let _ = tx.send(LiveLoadUpdate::HeldJudgementsFinished);
+                    let extras = actions::probe_unified_update_extras(
+                        &runner,
+                        cpu_level,
+                        &installed_kernels,
+                        &installed_apt_versions,
+                        &pci_gpus,
+                        noctalia_installed_version.as_deref(),
+                    );
+                    let _ = tx.send(LiveLoadUpdate::UnifiedExtras(Box::new(extras)));
                     let _ = tx.send(LiveLoadUpdate::Finished);
                     repaint_ctx.request_repaint();
                     return;
@@ -1066,7 +1380,27 @@ impl App {
                     .flatten();
                 let facts = load_live_facts(&src.root, &runner);
                 let model = Model::load_with_lists(&runner, facts, user_lists.as_ref());
+                let held_inputs = model
+                    .sim()
+                    .map(|sim| (sim.kept_back.clone(), sim.phased.clone()));
                 let _ = tx.send(LiveLoadUpdate::ModelReady(Box::new(model)));
+                repaint_ctx.request_repaint();
+                if let Some((kept_back, phased)) = held_inputs
+                    && !kept_back.is_empty()
+                {
+                    live::load_live_held_judgements_streaming(
+                        &src.root,
+                        &runner,
+                        src.home.as_deref(),
+                        &kept_back,
+                        &phased,
+                        |judgement| {
+                            let _ = tx.send(LiveLoadUpdate::HeldJudgement(judgement));
+                            repaint_ctx.request_repaint();
+                        },
+                    );
+                }
+                let _ = tx.send(LiveLoadUpdate::HeldJudgementsFinished);
                 repaint_ctx.request_repaint();
 
                 // Stage 3: passive check for installed CachyOS kernels, CachyOS NVIDIA Master, and
@@ -1111,6 +1445,13 @@ impl App {
                 }
                 LiveLoadUpdate::ModelReady(model) => {
                     self.model = *model;
+                    self.live_loading = false;
+                    let kept = self.model.kept_back_packages();
+                    self.held_judgements
+                        .retain(|j| kept.iter().any(|p| p == &j.package));
+                    if kept.is_empty() {
+                        self.held_judging = false;
+                    }
                     if matches!(self.updates_view, UpdatesView::Finalizing) {
                         let advice = self.build_post_update_advice();
                         self.reboot_assessment = advice.clone();
@@ -1122,6 +1463,20 @@ impl App {
                         };
                     }
                 }
+                LiveLoadUpdate::HeldJudgement(judgement) => {
+                    if let Some(existing) = self
+                        .held_judgements
+                        .iter_mut()
+                        .find(|j| j.package == judgement.package)
+                    {
+                        *existing = judgement;
+                    } else {
+                        self.held_judgements.push(judgement);
+                    }
+                }
+                LiveLoadUpdate::HeldJudgementsFinished => {
+                    self.held_judging = false;
+                }
                 LiveLoadUpdate::UnifiedExtras(extras) => {
                     self.unified_extras = *extras;
                 }
@@ -1132,6 +1487,7 @@ impl App {
         }
         if finished {
             self.live_loading = false;
+            self.held_judging = false;
             self.live_load_rx = None;
             self.live_load_is_full_refresh = false;
             if self.pending_force_refresh {
@@ -1170,6 +1526,7 @@ impl App {
 
     /// Installs fonts and the look when they are not there or changed.
     fn dress(&mut self, ctx: &egui::Context) {
+        crate::install_i18n(ctx, self.i18n);
         if !self.fonts_given {
             fonts::install(ctx);
             self.fonts_given = true;
@@ -1183,6 +1540,12 @@ impl App {
         if self.installed != Some(now) {
             theme::install(ctx, &now.tokens, now.density, now.reduce_motion);
             self.installed = Some(now);
+        }
+        if self.window_title_distro != Some(self.distro_kind) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                crisp::distro_wordmark_name(self.distro_kind).to_owned(),
+            ));
+            self.window_title_distro = Some(self.distro_kind);
         }
     }
 
@@ -1321,20 +1684,111 @@ impl App {
     }
 
     /// Triggers a single unified update across APT, Flatpak, installed CachyOS kernels,
-    /// CachyOS NVIDIA Master, and installed Curated Noctalia — using RustGuard DKMS defer whenever
-    /// APT upgrades a Debian kernel alongside a CachyOS NVIDIA update so DKMS + initramfs never
-    /// build twice.
+    /// CachyOS NVIDIA Master, and installed Curated Noctalia.
+    ///
+    /// When `Settings::auto_include_safe_held` is enabled on a standard upgrade and
+    /// `Verdict::CanInstallNow` held-back candidates exist, RustGuard first runs ONE joint
+    /// zero-removal simulation and presents a calm 2.5 s verification/cancel window.
     pub fn trigger_apply_plan(&mut self, ctx: &egui::Context) {
-        let Some(sim) = self.model.sim() else {
-            self.push_toast(
+        let sim = match self.model.sim().cloned() {
+            Some(s) => s,
+            None if self.model.ready() == 0 && !self.unified_extras.is_empty() => {
+                debian_update_core::apt::Simulation::default()
+            }
+            None => {
+                self.push_toast(
+                    ctx,
+                    overlays::ToastTone::Warning,
+                    "No valid update plan is currently loaded.",
+                );
+                return;
+            }
+        };
+        if let Some((warn_code, reason)) = self.apt_mixed_archives_warn_gate()
+            && !self.settings.allow_mixed_archives
+            && !self.allow_mixed_archives_once
+        {
+            self.pending_mixed_archive_gate = Some(PendingMixedArchiveGate {
+                warn_code,
+                reason,
+                action: PendingMixedArchiveAction::TriggerApplyPlan,
+            });
+            ctx.request_repaint();
+            return;
+        }
+        let mixed_active = self.apt_mixed_archives_warn_gate().is_some();
+        let full_upgrade = !mixed_active
+            && matches!(
+                self.model.upgrade_action,
+                debian_update_core::apt::Action::FullUpgrade
+            );
+        if self.settings.auto_include_safe_held
+            && !full_upgrade
+            && !debian_update_core::update_order::select_safe_held_candidates(&self.held_judgements)
+                .is_empty()
+        {
+            self.dispatch_action(
                 ctx,
-                overlays::ToastTone::Warning,
-                "No valid update plan is currently loaded.",
+                ActionRequest::PrepareUpdateOrder {
+                    baseline_sim: Box::new(sim),
+                    held_judgements: self.held_judgements.clone(),
+                    auto_include_safe_held: true,
+                },
             );
             return;
+        }
+        self.execute_unified_update(None, ctx);
+    }
+
+    /// Executes the unified update immediately, optionally using a RustGuard digest-locked
+    /// `(order_digest, safe_held_pkgs)` order verified in the 2.5 s window.
+    pub fn execute_unified_update(
+        &mut self,
+        safe_held_order: Option<(String, Vec<String>)>,
+        ctx: &egui::Context,
+    ) {
+        if let Some((warn_code, reason)) = self.apt_mixed_archives_warn_gate()
+            && !self.settings.allow_mixed_archives
+            && !self.allow_mixed_archives_once
+        {
+            self.pending_mixed_archive_gate = Some(PendingMixedArchiveGate {
+                warn_code,
+                reason,
+                action: PendingMixedArchiveAction::ExecuteUnifiedUpdate { safe_held_order },
+            });
+            ctx.request_repaint();
+            return;
+        }
+        let allow_mixed_once = std::mem::take(&mut self.allow_mixed_archives_once);
+        let allow_mixed_archives = self.settings.allow_mixed_archives || allow_mixed_once;
+        let sim_fallback;
+        let sim = match self.model.sim() {
+            Some(s) => s,
+            None if self.model.ready() == 0 && !self.unified_extras.is_empty() => {
+                sim_fallback = debian_update_core::apt::Simulation::default();
+                &sim_fallback
+            }
+            None => {
+                self.push_toast(
+                    ctx,
+                    overlays::ToastTone::Warning,
+                    "No valid update plan is currently loaded.",
+                );
+                return;
+            }
         };
         let fingerprint_hex = PlanFingerprint::from_simulation(sim).as_str().to_owned();
-        let include_flatpak = self.settings.flatpak;
+        let has_flatpak_updates =
+            self.model.plan.rows.iter().any(|r| {
+                matches!(r.part, debian_update_core::progress::Part::Flatpak) && r.count > 0
+            });
+        let include_flatpak = self.settings.flatpak && has_flatpak_updates;
+        let include_snap = self
+            .model
+            .plan
+            .rows
+            .iter()
+            .any(|r| matches!(r.part, debian_update_core::progress::Part::Snap) && r.count > 0);
         let apt_has_updates = !sim.changes.is_empty() || !sim.removals.is_empty();
         let apt_upgrades_debian_kernel =
             debian_update_core::nvidia::apt_sim_upgrades_debian_kernel(sim);
@@ -1355,30 +1809,49 @@ impl App {
         let will_apply_cachyos_nvidia = update_cachyos_nvidia
             || (cachyos_kernel_track.is_some() && !self.pci_nvidia_gpus.is_empty());
         let defer_nvidia_dkms = apt_upgrades_debian_kernel && will_apply_cachyos_nvidia;
-        let full_upgrade = matches!(
-            self.model.upgrade_action,
-            debian_update_core::apt::Action::FullUpgrade
-        );
-
-        let req = HelperRequest::ApplyPlan {
-            fingerprint_hex: fingerprint_hex.clone(),
-            include_flatpak,
-            defer_nvidia_dkms,
-            full_upgrade,
+        let full_upgrade = if allow_mixed_archives || self.apt_mixed_archives_warn_gate().is_some()
+        {
+            false
+        } else {
+            matches!(
+                self.model.upgrade_action,
+                debian_update_core::apt::Action::FullUpgrade
+            )
         };
-        if let Err(err) = core_helper::to_argv(&req) {
-            self.push_toast(ctx, overlays::ToastTone::Warning, err.to_string());
-            return;
+
+        let run_step1 = safe_held_order.is_some() || apt_has_updates || include_flatpak || include_snap;
+        let check_verb = if safe_held_order.is_some() {
+            HelperVerb::InstallHeldSafe
+        } else {
+            HelperVerb::ApplyPlan
+        };
+        if run_step1 && safe_held_order.is_none() {
+            let req = HelperRequest::ApplyPlan {
+                fingerprint_hex: fingerprint_hex.clone(),
+                include_flatpak,
+                include_snap,
+                defer_nvidia_dkms,
+                full_upgrade,
+                allow_mixed_archives,
+            };
+            if let Err(err) = core_helper::to_argv(&req) {
+                self.push_toast(ctx, overlays::ToastTone::Warning, err.to_string());
+                return;
+            }
         }
-        if !actions::is_helper_verb_open(HelperVerb::ApplyPlan, &SysRoot::real()) {
+        if run_step1 && !actions::is_helper_verb_open(check_verb, &SysRoot::real()) {
             self.push_toast(
                 ctx,
                 overlays::ToastTone::Info,
-                actions::gate_closed_message(HelperVerb::ApplyPlan),
+                actions::gate_closed_message(check_verb),
             );
             return;
         }
         self.last_run_upgraded_packages = sim.changes.iter().map(|c| c.name.clone()).collect();
+        if let Some((_, ref extra_held)) = safe_held_order {
+            self.last_run_upgraded_packages
+                .extend(extra_held.iter().cloned());
+        }
         if cachyos_kernel_track.is_some() {
             self.last_run_upgraded_packages
                 .push("linux-image-cachyos".to_owned());
@@ -1387,13 +1860,18 @@ impl App {
             self.last_run_upgraded_packages
                 .push("cachyos-nvidia-userspace-norse".to_owned());
         }
+        let planned_apt =
+            sim.changes.len() + safe_held_order.as_ref().map_or(0, |(_, extra)| extra.len());
         self.page = Page::Updates;
-        self.updates_view = UpdatesView::Progress(pages::updates_states::RunProgressModel::new());
+        self.updates_view = UpdatesView::Progress(
+            pages::updates_states::RunProgressModel::with_planned_apt_packages(planned_apt),
+        );
         self.dispatch_action(
             ctx,
             ActionRequest::RunUnifiedUpdate {
                 fingerprint_hex,
                 include_flatpak,
+                include_snap,
                 full_upgrade,
                 apt_has_updates,
                 apt_upgrades_debian_kernel,
@@ -1404,9 +1882,51 @@ impl App {
                 installed_kernels: self.kernels_model.installed.clone(),
                 include_i386: self.multilib_report.i386_enabled,
                 noctalia_update_version,
+                curated_app_updates: self.unified_extras.curated_app_updates.clone(),
                 update_limine_binary,
                 limine_deployed,
                 sdboot_deployed: self.bootloader.sdboot_deployed,
+                safe_held_order,
+                allow_mixed_archives,
+            },
+        );
+    }
+
+    /// Installs a single `Verdict::CanInstallNow` held-back package through the 48th Polkit verb
+    /// `install-held-safe` (`removals == 0` locked).
+    pub fn trigger_install_held_safe(&mut self, package: String, ctx: &egui::Context) {
+        if let Some((warn_code, reason)) = self.apt_mixed_archives_warn_gate()
+            && !self.settings.allow_mixed_archives
+            && !self.allow_mixed_archives_once
+        {
+            self.pending_mixed_archive_gate = Some(PendingMixedArchiveGate {
+                warn_code,
+                reason,
+                action: PendingMixedArchiveAction::InstallHeldSafe { package },
+            });
+            ctx.request_repaint();
+            return;
+        }
+        let allow_mixed_once = std::mem::take(&mut self.allow_mixed_archives_once);
+        let allow_mixed_archives = self.settings.allow_mixed_archives || allow_mixed_once;
+        if !actions::is_helper_verb_open(HelperVerb::InstallHeldSafe, &SysRoot::real()) {
+            self.push_toast(
+                ctx,
+                overlays::ToastTone::Info,
+                actions::gate_closed_message(HelperVerb::InstallHeldSafe),
+            );
+            return;
+        }
+        self.last_run_upgraded_packages = vec![package.clone()];
+        self.page = Page::Updates;
+        self.updates_view = UpdatesView::Progress(
+            pages::updates_states::RunProgressModel::with_planned_apt_packages(1),
+        );
+        self.dispatch_action(
+            ctx,
+            ActionRequest::PlanAndInstallHeldSafe {
+                package,
+                allow_mixed_archives,
             },
         );
     }
@@ -1414,6 +1934,7 @@ impl App {
     /// Cancels an active download/preparation update safely and returns to the plan view.
     pub fn cancel_active_update(&mut self, ctx: &egui::Context) {
         let _ = self.action_runner.cancel_active();
+        self.allow_mixed_archives_once = false;
         self.updates_view = UpdatesView::Plan;
         self.push_toast(
             ctx,
@@ -1478,10 +1999,10 @@ impl App {
             _ => {}
         }
         self.active_dialog = Some(overlays::DialogKind::Finished {
-            title: format!("Held back: {}", j.package),
+            title: self.i18n.fmt(Key::GUI_HELD_BACK_TITLE, &[("package", &j.package)]),
             summary: lines.join("\n"),
-            details_label: "OK".to_owned(),
-            close_label: "Close".to_owned(),
+            details_label: self.tr(Key::GUI_COMMON_OK).to_owned(),
+            close_label: self.tr(Key::GUI_COMMON_CLOSE).to_owned(),
         });
         ctx.request_repaint();
     }
@@ -1491,9 +2012,12 @@ impl App {
         if packages.is_empty() {
             return;
         }
-        self.dispatch_action(
+        self.dispatch_apt_helper_action(
             ctx,
-            ActionRequest::Helper(HelperRequest::Install { packages }),
+            HelperRequest::Install {
+                packages,
+                allow_mixed_archives: self.settings.allow_mixed_archives,
+            },
         );
     }
 
@@ -1536,9 +2060,8 @@ impl App {
                             debian_update_core::progress::Event::Progress { percent, .. } => {
                                 let (lo, hi) = self.modal_progress_range;
                                 let span = u16::from(hi.saturating_sub(lo));
-                                let mapped =
-                                    (u16::from(lo) + (u16::from(*percent) * span / 100)).min(98)
-                                        as u8;
+                                let mapped = (u16::from(lo) + (u16::from(*percent) * span / 100))
+                                    .min(98) as u8;
                                 if mapped > modal.percent {
                                     modal.percent = mapped;
                                 }
@@ -1572,6 +2095,18 @@ impl App {
                             percent,
                             soft_ceiling,
                         ));
+                    }
+                    ctx.request_repaint();
+                }
+                ActionEvent::UnifiedStageUpdate {
+                    phase,
+                    label,
+                    detail,
+                    percent,
+                    soft_ceiling,
+                } => {
+                    if let UpdatesView::Progress(model) = &mut self.updates_view {
+                        model.apply_unified_stage(phase, label, detail, percent, soft_ceiling);
                     }
                     ctx.request_repaint();
                 }
@@ -1614,8 +2149,7 @@ impl App {
                     {
                         self.refind_customizer.check_state =
                             pages::bootloader::RefindCheckUiState::Ok(
-                                "rEFInd config, Btrfs driver, and EAC hygiene updated."
-                                    .to_owned(),
+                                "rEFInd config, Btrfs driver, and EAC hygiene updated.".to_owned(),
                             );
                     }
                     if self.handle_helper_finished(ctx, outcome) {
@@ -1755,6 +2289,8 @@ impl App {
                 }
                 ActionEvent::PrintersScanned(report) => {
                     self.printers_state.scanning = false;
+                    self.printers_state.telemetry_loading = false;
+                    self.printers_state.telemetry_loaded = true;
                     let found = report.discovered.len();
                     self.printers_report = *report;
                     self.push_toast(
@@ -1762,6 +2298,152 @@ impl App {
                         overlays::ToastTone::Info,
                         format!("Printer scan finished: {found} device(s) discovered."),
                     );
+                    ctx.request_repaint();
+                }
+                ActionEvent::PrintersTelemetryUpdated { telemetry, log } => {
+                    self.printers_state.telemetry_loading = false;
+                    self.printers_state.telemetry_loaded = true;
+                    self.printers_report.telemetry = telemetry;
+                    self.printers_report.maintenance_log = log;
+                    ctx.request_repaint();
+                }
+                ActionEvent::PrinterMaintProgress {
+                    printer_name: _,
+                    message,
+                    percent,
+                } => {
+                    self.printers_state.maint_running = true;
+                    self.printers_state.maint_status_error = false;
+                    self.printers_state.maint_status_text = Some(message);
+                    self.printers_state.maint_progress_pct = percent;
+                    ctx.request_repaint();
+                }
+                ActionEvent::PrinterMaintFinished {
+                    printer_name,
+                    action_label,
+                    result,
+                    log,
+                } => {
+                    self.printers_state.maint_running = false;
+                    if let Some(updated_log) = log {
+                        self.printers_report.maintenance_log = updated_log;
+                    }
+                    match result {
+                        Ok(msg) => {
+                            self.printers_state.maint_status_error = false;
+                            self.printers_state.maint_progress_pct = 100;
+                            self.printers_state.maint_status_text = Some(msg.clone());
+                            self.push_toast(
+                                ctx,
+                                overlays::ToastTone::Success,
+                                format!("{action_label} ({printer_name}): {msg}"),
+                            );
+                        }
+                        Err(err) => {
+                            self.printers_state.maint_status_error = true;
+                            self.printers_state.maint_status_text = Some(err.clone());
+                            self.push_toast(
+                                ctx,
+                                overlays::ToastTone::Warning,
+                                format!("{action_label} failed ({printer_name}): {err}"),
+                            );
+                        }
+                    }
+                    if self.live_source.is_some() && !self.printers_report.configured.is_empty() {
+                        self.printers_state.telemetry_loading = true;
+                        self.dispatch_action(
+                            ctx,
+                            ActionRequest::ProbePrintersTelemetry(
+                                self.printers_report.configured.clone(),
+                            ),
+                        );
+                    }
+                    ctx.request_repaint();
+                }
+                ActionEvent::ScannersDiscovered(result) => {
+                    self.printers_state.scanner_discovering = false;
+                    match result {
+                        Ok(list) => {
+                            let count = list.len();
+                            self.printers_state.scanners = list;
+                            self.printers_state.selected_scanner_idx = 0;
+                            self.printers_state.scan_error = None;
+                            self.printers_state.scan_status = Some(if count == 0 {
+                                "No SANE scanners found.".to_owned()
+                            } else {
+                                format!("Found {count} scanner(s).")
+                            });
+                            self.push_toast(
+                                ctx,
+                                overlays::ToastTone::Info,
+                                format!("Scanner search finished: {count} device(s) found."),
+                            );
+                        }
+                        Err(err) => {
+                            self.printers_state.scan_error = Some(err.clone());
+                            self.push_toast(
+                                ctx,
+                                overlays::ToastTone::Warning,
+                                format!("Scanner discovery failed: {err}"),
+                            );
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                ActionEvent::ScanPageFinished(result) => {
+                    self.printers_state.scan_in_progress = false;
+                    match result {
+                        Ok(img) => {
+                            let w = img.width;
+                            let h = img.height;
+                            self.printers_state.push_scanned_page(img);
+                            self.printers_state.scan_error = None;
+                            self.printers_state.scan_status = Some(format!(
+                                "Captured page {} ({w}x{h} px).",
+                                self.printers_state.scanned_pages.len()
+                            ));
+                            self.push_toast(
+                                ctx,
+                                overlays::ToastTone::Success,
+                                format!(
+                                    "Scanned page {} ({w}x{h} px).",
+                                    self.printers_state.scanned_pages.len()
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            self.printers_state.scan_error = Some(err.clone());
+                            self.push_toast(
+                                ctx,
+                                overlays::ToastTone::Warning,
+                                format!("Scan failed: {err}"),
+                            );
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                ActionEvent::ScanSaveFinished(result) => {
+                    self.printers_state.scan_saving = false;
+                    match result {
+                        Ok(paths) => {
+                            let summary = if paths.len() == 1 {
+                                format!("Saved {}", paths[0].display())
+                            } else {
+                                format!("Saved {} file(s).", paths.len())
+                            };
+                            self.printers_state.scan_error = None;
+                            self.printers_state.scan_status = Some(summary.clone());
+                            self.push_toast(ctx, overlays::ToastTone::Success, summary);
+                        }
+                        Err(err) => {
+                            self.printers_state.scan_error = Some(err.clone());
+                            self.push_toast(
+                                ctx,
+                                overlays::ToastTone::Warning,
+                                format!("Save failed: {err}"),
+                            );
+                        }
+                    }
                     ctx.request_repaint();
                 }
                 ActionEvent::HyprlandNoctaliaFinished(outcome) => {
@@ -1878,10 +2560,12 @@ impl App {
                         Err(err) => err,
                     };
                     self.active_dialog = Some(overlays::DialogKind::Finished {
-                        title: format!("Service status: {unit}"),
+                        title: self
+                            .i18n
+                            .fmt(Key::GUI_SERVICE_STATUS_TITLE, &[("unit", &unit)]),
                         summary,
-                        details_label: "OK".to_owned(),
-                        close_label: "Close".to_owned(),
+                        details_label: self.tr(Key::GUI_COMMON_OK).to_owned(),
+                        close_label: self.tr(Key::GUI_COMMON_CLOSE).to_owned(),
                     });
                     ctx.request_repaint();
                 }
@@ -2031,10 +2715,9 @@ impl App {
                         Err(err) => {
                             self.self_update_error = Some(err.clone());
                             if force {
-                                let msg = self.i18n.fmt(
-                                    Key::GUI_SELF_UPDATE_STATUS_ERROR,
-                                    &[("reason", &err)],
-                                );
+                                let msg = self
+                                    .i18n
+                                    .fmt(Key::GUI_SELF_UPDATE_STATUS_ERROR, &[("reason", &err)]);
                                 self.push_toast(ctx, overlays::ToastTone::Warning, msg);
                             }
                         }
@@ -2059,6 +2742,25 @@ impl App {
                         let _ = self.handle_helper_finished(ctx, outcome);
                     }
                     ctx.request_repaint();
+                }
+                ActionEvent::UpdateOrderPrepared(order) => {
+                    if order.safe_held_pkgs.is_empty() {
+                        if let Some(reason) = order.joint_fallback_reason {
+                            self.push_toast(ctx, overlays::ToastTone::Info, reason);
+                        }
+                        self.execute_unified_update(None, ctx);
+                    } else {
+                        let duration_ms = order
+                            .countdown_ms
+                            .max(debian_update_core::update_order::SAFE_HELD_COUNTDOWN_MS);
+                        self.page = Page::Updates;
+                        self.updates_view = UpdatesView::VerifyingOrder(PendingOrderCountdown {
+                            order: *order,
+                            started_at: std::time::Instant::now(),
+                            duration_ms,
+                        });
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
@@ -2109,6 +2811,18 @@ impl App {
                 if matches!(self.updates_view, UpdatesView::Progress(_)) {
                     self.updates_view = UpdatesView::Plan;
                 }
+                if message.contains("Mixed release archives") {
+                    let (warn_code, reason) = self
+                        .apt_mixed_archives_warn_gate()
+                        .unwrap_or(("franken-mixed-sources", message));
+                    self.pending_mixed_archive_gate = Some(PendingMixedArchiveGate {
+                        warn_code,
+                        reason,
+                        action: PendingMixedArchiveAction::None,
+                    });
+                    ctx.request_repaint();
+                    return false;
+                }
                 let is_plan_drift = message.contains("The plan changed");
                 if is_plan_drift {
                     // Refresh live APT/dpkg plan immediately so the user sees the current packages
@@ -2142,14 +2856,13 @@ impl App {
                 } else {
                     "Your running system and boot menu were kept safe. You can retry or run a safe repair."
                 };
-                self.active_dialog = Some(overlays::DialogKind::Failure(
-                    overlays::RustGuardFailure {
+                self.active_dialog =
+                    Some(overlays::DialogKind::Failure(overlays::RustGuardFailure {
                         cause: message,
                         safe_now: safe_now.to_owned(),
                         heal_actions,
                         allow_ask_agent: true,
-                    },
-                ));
+                    }));
                 ctx.request_repaint();
                 false
             }
@@ -2219,6 +2932,7 @@ impl App {
                     pages::software::SoftwarePageAction::InstallApt(pkg) => {
                         let req = HelperRequest::Install {
                             packages: vec![pkg.clone()],
+                            allow_mixed_archives: self.settings.allow_mixed_archives,
                         };
                         if debian_update_core::helper::to_argv(&req).is_ok() {
                             self.start_install_queue(
@@ -2236,6 +2950,7 @@ impl App {
                     pages::software::SoftwarePageAction::RemoveApt(pkg) => {
                         let req = HelperRequest::Remove {
                             packages: vec![pkg.clone()],
+                            allow_mixed_archives: self.settings.allow_mixed_archives,
                         };
                         if debian_update_core::helper::to_argv(&req).is_ok() {
                             let installed_dpkg = self.installed_dpkg_packages();
@@ -2244,23 +2959,23 @@ impl App {
                                 core_curated::check_hyprland_plan_lifeline(&installed_dpkg, &refs);
                             if verdict.blocked {
                                 self.active_dialog = Some(overlays::DialogKind::Finished {
-                                    title: "Protected desktop session component".to_owned(),
+                                    title: self.tr(Key::GUI_PROTECTED_DESKTOP_TITLE).to_owned(),
                                     summary: format!(
                                         "{}\n\n{}",
                                         verdict.violations.join("\n"),
                                         verdict.advice.unwrap_or_default()
                                     ),
-                                    details_label: "OK".to_owned(),
-                                    close_label: "Close".to_owned(),
+                                    details_label: self.tr(Key::GUI_COMMON_OK).to_owned(),
+                                    close_label: self.tr(Key::GUI_COMMON_CLOSE).to_owned(),
                                 });
                                 ctx.request_repaint();
                             } else {
                                 self.push_toast(
                                     &ctx,
                                     overlays::ToastTone::Info,
-                                    format!("Removing {pkg} via Debian APT..."),
+                                    format!("Removing {pkg} via APT..."),
                                 );
-                                self.dispatch_action(&ctx, ActionRequest::Helper(req));
+                                self.dispatch_apt_helper_action(&ctx, req);
                             }
                         } else {
                             self.push_toast(
@@ -2294,6 +3009,7 @@ impl App {
                             .filter(|pkg| {
                                 debian_update_core::helper::to_argv(&HelperRequest::Install {
                                     packages: vec![pkg.clone()],
+                                    allow_mixed_archives: false,
                                 })
                                 .is_ok()
                             })
@@ -2308,6 +3024,7 @@ impl App {
                                 label,
                                 ActionRequest::Helper(HelperRequest::Install {
                                     packages: valid_apt,
+                                    allow_mixed_archives: self.settings.allow_mixed_archives,
                                 }),
                             ));
                         }
@@ -2325,10 +3042,11 @@ impl App {
                         self.dispatch_action(&ctx, ActionRequest::FlatpakUpdateAll);
                     }
                 },
-                Page::Kernels => match pages::kernels::show_kernels_page_with_cachyos(
+                Page::Kernels => match pages::kernels::show_kernels_page_with_profile(
                     ui,
                     &self.kernels_model,
                     &mut self.kernels_cachyos_state,
+                    self.distro_profile.as_ref(),
                 ) {
                     pages::kernels::KernelPageAction::None => {}
                     pages::kernels::KernelPageAction::Refresh => {
@@ -2423,7 +3141,7 @@ impl App {
                         self.push_toast(
                             &ctx,
                             overlays::ToastTone::Info,
-                            "Removing isolated CachyOS EAC boot entry (GRUB and UEFI keys remain untouched)...",
+                            "Removing CachyOS EAC boot entry, uninstalling EAC kernel packages, and updating GRUB (UEFI keys remain untouched)...",
                         );
                         self.dispatch_action(
                             &ctx,
@@ -2433,10 +3151,11 @@ impl App {
                         );
                     }
                 },
-                Page::Nvidia => match pages::nvidia::show_nvidia_page_full(
+                Page::Nvidia => match pages::nvidia::show_nvidia_page_full_with_profile(
                     ui,
                     &self.nvidia_full_model,
                     &mut self.nvidia_full_state,
+                    self.distro_profile.as_ref(),
                 ) {
                     pages::nvidia::NvidiaFullAction::None => {}
                     pages::nvidia::NvidiaFullAction::Refresh => {
@@ -2531,10 +3250,12 @@ impl App {
                     if let Some(desktop) = self.curated_desktop.clone() {
                         model = model.with_desktop(desktop);
                     }
-                    match pages::curated::show_curated_page_with_state(
+                    model = model.with_distro_profile(self.distro_profile.clone());
+                    match pages::curated::show_curated_page_with_profile(
                         ui,
                         &model,
                         &mut self.curated_state,
+                        self.distro_profile.as_ref(),
                     ) {
                         pages::curated::CuratedPageAction::None => {}
                         pages::curated::CuratedPageAction::Refresh => {
@@ -2545,11 +3266,27 @@ impl App {
                         }
                         pages::curated::CuratedPageAction::InstallHyprlandNoctalia => {
                             let installed_dpkg = self.installed_dpkg_packages();
+                            let has_terminal = ["kitty", "foot", "alacritty"].iter().any(|t| {
+                                installed_dpkg.iter().any(|p| p.is_installed() && p.name == *t)
+                            });
                             let mut hyprland_packages: Vec<String> =
-                                core_curated::hyprland_session_install_packages(&installed_dpkg)
-                                    .into_iter()
-                                    .map(str::to_owned)
-                                    .collect();
+                                if let Some(profile) = self.distro_profile.as_ref() {
+                                    core_curated::hyprland_session_packages_for_distro(profile)
+                                        .into_iter()
+                                        .filter(|&pkg| {
+                                            !(pkg == "kitty" && has_terminal)
+                                                && !installed_dpkg
+                                                    .iter()
+                                                    .any(|p| p.is_installed() && p.name == pkg)
+                                        })
+                                        .map(str::to_owned)
+                                        .collect()
+                                } else {
+                                    core_curated::hyprland_session_install_packages(&installed_dpkg)
+                                        .into_iter()
+                                        .map(str::to_owned)
+                                        .collect()
+                                };
                             let (noctalia_version, mut need_noctalia_build) = self
                                 .curated_desktop
                                 .as_ref()
@@ -2699,10 +3436,20 @@ impl App {
                         pages::curated::CuratedPageAction::InstallCachyosMangohud => {
                             let cpu_level =
                                 self.kernels_model.cpu_level.unwrap_or(CpuLevel::Baseline);
+                            let is_sid = self.distro_profile.as_ref().is_none_or(|p| {
+                                p.kind == DistroKind::Debian
+                                    && p.base == debian_update_core::distro::DebianBase::Sid
+                                    && !p.track.is_franken_mixed()
+                            });
+                            let label = if is_sid {
+                                "MangoHud (CachyOS)"
+                            } else {
+                                "MangoHud"
+                            };
                             self.start_install_queue(
                                 &ctx,
                                 vec![(
-                                    "MangoHud (CachyOS)".to_owned(),
+                                    label.to_owned(),
                                     ActionRequest::InstallCachyosMangohud { cpu_level },
                                 )],
                             );
@@ -2735,14 +3482,14 @@ impl App {
                                 );
                                 if verdict.blocked {
                                     self.active_dialog = Some(overlays::DialogKind::Finished {
-                                        title: "Protected Hyprland session component".to_owned(),
+                                        title: self.tr(Key::GUI_PROTECTED_HYPRLAND_TITLE).to_owned(),
                                         summary: format!(
                                             "{}\n\n{}",
                                             verdict.violations.join("\n"),
                                             verdict.advice.unwrap_or_default()
                                         ),
-                                        details_label: "OK".to_owned(),
-                                        close_label: "Close".to_owned(),
+                                        details_label: self.tr(Key::GUI_COMMON_OK).to_owned(),
+                                        close_label: self.tr(Key::GUI_COMMON_CLOSE).to_owned(),
                                     });
                                     ctx.request_repaint();
                                 } else {
@@ -2750,13 +3497,16 @@ impl App {
                                         &ctx,
                                         overlays::ToastTone::Info,
                                         format!(
-                                            "Removing {} via Debian APT...",
+                                            "Removing {} via APT...",
                                             packages.join(", ")
                                         ),
                                     );
-                                    self.dispatch_action(
+                                    self.dispatch_apt_helper_action(
                                         &ctx,
-                                        ActionRequest::Helper(HelperRequest::Remove { packages }),
+                                        HelperRequest::Remove {
+                                            packages,
+                                            allow_mixed_archives: self.settings.allow_mixed_archives,
+                                        },
                                     );
                                 }
                             }
@@ -2815,8 +3565,8 @@ impl App {
                             self.active_dialog = Some(overlays::DialogKind::Finished {
                                 title,
                                 summary: body,
-                                details_label: "OK".to_owned(),
-                                close_label: "Close".to_owned(),
+                                details_label: self.tr(Key::GUI_COMMON_OK).to_owned(),
+                                close_label: self.tr(Key::GUI_COMMON_CLOSE).to_owned(),
                             });
                             ctx.request_repaint();
                         }
@@ -2897,17 +3647,30 @@ impl App {
                         }
                     }
                 },
-                Page::Tweaks => match pages::tweaks::show_tweaks_page(
+                Page::Tweaks => match pages::tweaks::show_tweaks_page_with_profile(
                     ui,
                     &self.tweak_statuses,
                     &mut self.tweaks_state,
+                    self.distro_profile.as_ref(),
                 ) {
                     pages::tweaks::TweaksPageAction::None => {}
                     pages::tweaks::TweaksPageAction::Refresh => {
                         refresh_requested = true;
                     }
                     pages::tweaks::TweaksPageAction::Apply(id) => {
-                        if tweak_spec(id).scope == TweakScope::User {
+                        let blocked_reason = self.distro_profile.as_ref().and_then(|profile| {
+                            match debian_update_core::shield::allows_tweak(profile, id) {
+                                debian_update_core::shield::ShieldVerdict::Hide { reason }
+                                | debian_update_core::shield::ShieldVerdict::HardBlock {
+                                    reason,
+                                    ..
+                                } => Some(reason),
+                                _ => None,
+                            }
+                        });
+                        if let Some(reason) = blocked_reason {
+                            self.push_toast(&ctx, overlays::ToastTone::Warning, reason);
+                        } else if tweak_spec(id).scope == TweakScope::User {
                             if let Some(home) = self.active_home_dir() {
                                 self.dispatch_action(
                                     &ctx,
@@ -2928,7 +3691,19 @@ impl App {
                         }
                     }
                     pages::tweaks::TweaksPageAction::Revert(id) => {
-                        if tweak_spec(id).scope == TweakScope::User {
+                        let blocked_reason = self.distro_profile.as_ref().and_then(|profile| {
+                            match debian_update_core::shield::allows_tweak(profile, id) {
+                                debian_update_core::shield::ShieldVerdict::Hide { reason }
+                                | debian_update_core::shield::ShieldVerdict::HardBlock {
+                                    reason,
+                                    ..
+                                } => Some(reason),
+                                _ => None,
+                            }
+                        });
+                        if let Some(reason) = blocked_reason {
+                            self.push_toast(&ctx, overlays::ToastTone::Warning, reason);
+                        } else if tweak_spec(id).scope == TweakScope::User {
                             if let Some(home) = self.active_home_dir() {
                                 self.dispatch_action(
                                     &ctx,
@@ -2994,6 +3769,36 @@ impl App {
                 }
             }
         }
+        if let Some(gate) = self.pending_mixed_archive_gate.clone() {
+            let t = theme::tokens_of(ui);
+            let source_details =
+                debian_update_core::sources::mixed_archive_source_details(&self.sources_report);
+            match show_mixed_archives_dialog(ui.ctx(), &t, &gate, &source_details, &self.i18n) {
+                MixedArchivesDialogResult::Open => {}
+                MixedArchivesDialogResult::Cancel => {
+                    self.pending_mixed_archive_gate = None;
+                    ui.ctx().request_repaint();
+                }
+                MixedArchivesDialogResult::OpenSources => {
+                    self.pending_mixed_archive_gate = None;
+                    self.page = Page::Tools;
+                    self.doctor_tab = DoctorTab::Sources;
+                    ui.ctx().request_repaint();
+                }
+                MixedArchivesDialogResult::AllowOnce => {
+                    self.pending_mixed_archive_gate = None;
+                    self.resume_mixed_archive_action(&ctx, gate.action, false);
+                    ui.ctx().request_repaint();
+                }
+                MixedArchivesDialogResult::AllowPermanently => {
+                    self.pending_mixed_archive_gate = None;
+                    self.settings.allow_mixed_archives = true;
+                    self.persist_config_if_changed();
+                    self.resume_mixed_archive_action(&ctx, gate.action, true);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
         if let Some(dialog) = self.active_dialog.clone() {
             let res =
                 overlays::show_dialog(ui.ctx(), "app-modal", &dialog, self.settings.reduce_motion);
@@ -3045,10 +3850,10 @@ impl App {
                         }
                         "ask_agent" => {
                             self.active_dialog = Some(overlays::DialogKind::Confirm {
-                                title: "Read-only diagnostic help".to_owned(),
-                                body: "Diagnostic assistance inspects your system report in read-only mode. Nothing is changed without your approval.".to_owned(),
-                                confirm_label: "Understood".to_owned(),
-                                cancel_label: "Close".to_owned(),
+                                title: self.tr(Key::GUI_DIAG_HELP_TITLE).to_owned(),
+                                body: self.tr(Key::GUI_DIAG_HELP_BODY).to_owned(),
+                                confirm_label: self.tr(Key::GUI_COMMON_UNDERSTOOD).to_owned(),
+                                cancel_label: self.tr(Key::GUI_COMMON_CLOSE).to_owned(),
                             });
                         }
                         _ => {}
@@ -3073,18 +3878,34 @@ impl App {
             .filter(|f| f.severity == FindingSeverity::Warning)
             .count();
         let (sources_status, sources_tone) = if source_errors > 0 {
-            (format!("{source_errors} error(s)"), Tone::Bad)
+            (
+                self.i18n
+                    .fmt(Key::GUI_HUB_STATUS_ERRORS, &[("count", &source_errors)]),
+                Tone::Bad,
+            )
         } else if source_warnings > 0 {
-            (format!("{source_warnings} warning(s)"), Tone::Warn)
+            (
+                self.i18n
+                    .fmt(Key::GUI_HUB_STATUS_WARNINGS, &[("count", &source_warnings)]),
+                Tone::Warn,
+            )
         } else {
-            ("Clean".to_owned(), Tone::Ok)
+            (self.tr(Key::GUI_COMMON_CLEAN).to_owned(), Tone::Ok)
         };
 
         let conffiles_count = self.conffiles_scan.entries.len();
         let (conffiles_status, conffiles_tone) = if conffiles_count == 0 {
-            ("0 pending".to_owned(), Tone::Ok)
+            (
+                self.i18n
+                    .fmt(Key::GUI_HUB_STATUS_PENDING, &[("count", &0)]),
+                Tone::Ok,
+            )
         } else {
-            (format!("{conffiles_count} pending"), Tone::Warn)
+            (
+                self.i18n
+                    .fmt(Key::GUI_HUB_STATUS_PENDING, &[("count", &conffiles_count)]),
+                Tone::Warn,
+            )
         };
 
         let managed_disks = self
@@ -3095,64 +3916,108 @@ impl App {
             .count();
         let total_disks = self.disks_model.partitions.len();
         let (disks_status, disks_tone) = if managed_disks > 0 {
-            (format!("{managed_disks} managed"), Tone::Ok)
+            (
+                self.i18n
+                    .fmt(Key::GUI_HUB_STATUS_MANAGED, &[("count", &managed_disks)]),
+                Tone::Ok,
+            )
         } else if total_disks > 0 {
-            (format!("{total_disks} detected"), Tone::Neutral)
+            (
+                self.i18n
+                    .fmt(Key::GUI_HUB_STATUS_DETECTED, &[("count", &total_disks)]),
+                Tone::Neutral,
+            )
         } else {
-            ("Inspect".to_owned(), Tone::Neutral)
+            (self.tr(Key::GUI_COMMON_INSPECT).to_owned(), Tone::Neutral)
         };
 
         let configured_printers = self.printers_report.configured.len();
         let (printers_status, printers_tone) = if self.printers_report.stack.needs_setup() {
-            ("Setup needed".to_owned(), Tone::Warn)
+            (self.tr(Key::GUI_HUB_STATUS_SETUP_NEEDED).to_owned(), Tone::Warn)
         } else if configured_printers > 0 {
-            (format!("{configured_printers} configured"), Tone::Ok)
+            (
+                self.i18n.fmt(
+                    Key::GUI_HUB_STATUS_CONFIGURED,
+                    &[("count", &configured_printers)],
+                ),
+                Tone::Ok,
+            )
         } else {
-            ("Ready".to_owned(), Tone::Neutral)
+            (self.tr(Key::GUI_COMMON_READY).to_owned(), Tone::Neutral)
         };
 
         let snap_count = self.snapshots_model.snapshots.len();
         let (snapshots_status, snapshots_tone) = if self.snapshots_model.apt_hook_present {
             if snap_count > 0 {
-                (format!("{snap_count} snapshots"), Tone::Ok)
+                (
+                    self.i18n
+                        .fmt(Key::GUI_HUB_STATUS_SNAPSHOTS, &[("count", &snap_count)]),
+                    Tone::Ok,
+                )
             } else {
-                ("80snapper active".to_owned(), Tone::Ok)
+                (
+                    self.tr(Key::GUI_HUB_STATUS_SNAPPER_ACTIVE).to_owned(),
+                    Tone::Ok,
+                )
             }
         } else if self.snapshots_model.snapper_configured {
-            ("Snapper ready".to_owned(), Tone::Info)
-        } else {
             (
-                format!("{} logged", self.snapshots_model.transactions.len()),
+                self.tr(Key::GUI_HUB_STATUS_SNAPPER_READY).to_owned(),
+                Tone::Info,
+            )
+        } else {
+            let tx_count = self.snapshots_model.transactions.len();
+            (
+                self.i18n
+                    .fmt(Key::GUI_HUB_STATUS_LOGGED, &[("count", &tx_count)]),
                 Tone::Neutral,
             )
         };
 
         let (firmware_status, firmware_tone) = match &self.firmware_model.log_access {
-            FirmwareLogAccess::PermissionDenied { .. } => {
-                ("Log access needed".to_owned(), Tone::Warn)
-            }
-            FirmwareLogAccess::Unavailable { .. } => ("Unavailable".to_owned(), Tone::Neutral),
+            FirmwareLogAccess::PermissionDenied { .. } => (
+                self.tr(Key::GUI_HUB_STATUS_LOG_ACCESS_NEEDED).to_owned(),
+                Tone::Warn,
+            ),
+            FirmwareLogAccess::Unavailable { .. } => (
+                self.tr(Key::GUI_COMMON_UNAVAILABLE).to_owned(),
+                Tone::Neutral,
+            ),
             FirmwareLogAccess::Readable => {
                 let missing = self.firmware_model.missing.len();
                 if missing == 0 {
-                    ("All loaded".to_owned(), Tone::Ok)
+                    (
+                        self.tr(Key::GUI_HUB_STATUS_ALL_LOADED).to_owned(),
+                        Tone::Ok,
+                    )
                 } else {
-                    (format!("{missing} missing"), Tone::Warn)
+                    (
+                        self.i18n
+                            .fmt(Key::GUI_HUB_STATUS_MISSING, &[("count", &missing)]),
+                        Tone::Warn,
+                    )
                 }
             }
         };
 
         let (firewall_status, firewall_tone) = if self.firewall_status.active {
-            ("Active".to_owned(), Tone::Ok)
+            (self.tr(Key::GUI_COMMON_ACTIVE).to_owned(), Tone::Ok)
         } else {
-            ("Inactive".to_owned(), Tone::Warn)
+            (self.tr(Key::GUI_COMMON_INACTIVE).to_owned(), Tone::Warn)
         };
 
         let failed_count = self.failed_services.len();
         let (services_status, services_tone) = if failed_count == 0 {
-            ("All running".to_owned(), Tone::Ok)
+            (
+                self.tr(Key::GUI_HUB_STATUS_ALL_RUNNING).to_owned(),
+                Tone::Ok,
+            )
         } else {
-            (format!("{failed_count} failed"), Tone::Bad)
+            (
+                self.i18n
+                    .fmt(Key::GUI_HUB_STATUS_FAILED, &[("count", &failed_count)]),
+                Tone::Bad,
+            )
         };
 
         let member_count = self
@@ -3165,37 +4030,62 @@ impl App {
             .iter()
             .filter(|g| g.present_on_system)
             .count();
-        let groups_status = format!("{member_count}/{present_count} active");
+        let groups_status = self.i18n.fmt(
+            Key::GUI_HUB_STATUS_GROUPS_ACTIVE,
+            &[("member", &member_count), ("present", &present_count)],
+        );
 
         let (multilib_status, multilib_tone) = match self.multilib_report.state {
-            MultilibState::Ready => ("Ready".to_owned(), Tone::Ok),
-            MultilibState::ArchEnabledNeedsIndexUpdate => ("Index needed".to_owned(), Tone::Warn),
-            MultilibState::ArchEnabledMissingLibs => (
-                format!("{} missing", self.multilib_report.missing_i386.len()),
+            MultilibState::Ready => (self.tr(Key::GUI_COMMON_READY).to_owned(), Tone::Ok),
+            MultilibState::ArchEnabledNeedsIndexUpdate => (
+                self.tr(Key::GUI_HUB_STATUS_INDEX_NEEDED).to_owned(),
                 Tone::Warn,
             ),
-            MultilibState::Disabled => ("Disabled".to_owned(), Tone::Neutral),
+            MultilibState::ArchEnabledMissingLibs => {
+                let missing = self.multilib_report.missing_i386.len();
+                (
+                    self.i18n
+                        .fmt(Key::GUI_HUB_STATUS_MISSING, &[("count", &missing)]),
+                    Tone::Warn,
+                )
+            }
+            MultilibState::Disabled => (
+                self.tr(Key::GUI_COMMON_DISABLED).to_owned(),
+                Tone::Neutral,
+            ),
         };
 
         let (bootloader_status, bootloader_tone) = if !self.bootloader.shadowing_menus.is_empty() {
-            ("Check menus".to_owned(), Tone::Warn)
+            (
+                self.tr(Key::GUI_HUB_STATUS_CHECK_MENUS).to_owned(),
+                Tone::Warn,
+            )
         } else if self.bootloader.limine_deployed && self.bootloader.grub_present {
             ("GRUB + Limine".to_owned(), Tone::Ok)
         } else if self.bootloader.grub_present {
             ("GRUB".to_owned(), Tone::Info)
         } else {
-            ("Inspect".to_owned(), Tone::Neutral)
+            (self.tr(Key::GUI_COMMON_INSPECT).to_owned(), Tone::Neutral)
         };
 
         let (amd_status, amd_tone) = if self.amd_graphics.report.gpus.is_empty() {
-            ("No AMD GPU".to_owned(), Tone::Neutral)
+            (
+                self.tr(Key::GUI_HUB_STATUS_NO_AMD_GPU).to_owned(),
+                Tone::Neutral,
+            )
         } else if self.amd_graphics.report.amdgpu_dkms_installed
             || !self.amd_graphics.report.foreign_amd_repos.is_empty()
             || self.amd_graphics.report.libamdhip64_5_broken
         {
-            ("Needs attention".to_owned(), Tone::Warn)
+            (
+                self.tr(Key::GUI_COMMON_NEEDS_ATTENTION).to_owned(),
+                Tone::Warn,
+            )
         } else {
-            ("Mesa active".to_owned(), Tone::Ok)
+            (
+                self.tr(Key::GUI_HUB_STATUS_MESA_ACTIVE).to_owned(),
+                Tone::Ok,
+            )
         };
 
         let disks_title = self.tr(Key::GUI_DOCTOR_TAB_DISKS).to_owned();
@@ -3209,21 +4099,27 @@ impl App {
         let multilib_title = self.tr(Key::GUI_DOCTOR_TAB_MULTILIB).to_owned();
         let bootloader_title = self.tr(Key::GUI_DOCTOR_TAB_BOOTLOADER).to_owned();
         let amd_title = self.tr(Key::GUI_DOCTOR_TAB_AMD).to_owned();
+        let firewall_title = self.tr(Key::GUI_HUB_FIREWALL_TITLE).to_owned();
+        let services_title = self.tr(Key::GUI_HUB_SERVICES_TITLE).to_owned();
+        let groups_title = self.tr(Key::GUI_HUB_GROUPS_TITLE).to_owned();
+        let sources_title = self.tr(Key::GUI_HUB_SOURCES_TITLE).to_owned();
+        let conffiles_title = self.tr(Key::GUI_HUB_CONFFILES_TITLE).to_owned();
 
         vec![
             SystemHubCard {
                 target: SystemHubTarget::Bootloader,
                 icon: Icon::Disk,
                 title: bootloader_title.clone(),
-                subtitle: "Inspect GRUB, Limine, and EFI boot status.".to_owned(),
+                subtitle: self.tr(Key::GUI_HUB_BOOTLOADER_SUB).to_owned(),
                 status_label: bootloader_status.clone(),
                 tone: bootloader_tone,
                 help: HelpCardSpec {
                     title: bootloader_title,
-                    plain_summary:
-                        "Monitors EFI partition space, Secure Boot signing mode, Limine coexistence, and GRUB kernel options."
-                            .to_owned(),
-                    badges: vec![bootloader_status, "Dual-boot safe".to_owned()],
+                    plain_summary: self.tr(Key::GUI_HUB_BOOTLOADER_HELP).to_owned(),
+                    badges: vec![
+                        bootloader_status,
+                        self.tr(Key::GUI_HUB_BOOTLOADER_BADGE).to_owned(),
+                    ],
                     tech_detail: Some(self.bootloader.dual_verdict_summary.clone()),
                     related_command: Some("debian-update bootloader".to_owned()),
                 },
@@ -3237,12 +4133,11 @@ impl App {
                 tone: disks_tone,
                 help: HelpCardSpec {
                     title: disks_title,
-                    plain_summary:
-                        "Mount secondary gaming, media, and external drives with boot-safe nofail /etc/fstab entries. Never formats or partitions disks."
-                            .to_owned(),
-                    badges: vec![disks_status, "Mount-only".to_owned()],
-                    tech_detail: Some(format!(
-                        "{total_disks} partition(s) discovered; {managed_disks} managed by debian-update."
+                    plain_summary: self.tr(Key::GUI_HUB_DISKS_HELP).to_owned(),
+                    badges: vec![disks_status, self.tr(Key::GUI_HUB_DISKS_BADGE).to_owned()],
+                    tech_detail: Some(self.i18n.fmt(
+                        Key::GUI_HUB_DISKS_TECH,
+                        &[("total", &total_disks), ("managed", &managed_disks)],
                     )),
                     related_command: Some("lsblk -f".to_owned()),
                 },
@@ -3256,13 +4151,14 @@ impl App {
                 tone: printers_tone,
                 help: HelpCardSpec {
                     title: printers_title,
-                    plain_summary:
-                        "Set up CUPS and Avahi driverless printing, discover network and USB printers, and manage queues."
-                            .to_owned(),
+                    plain_summary: self.tr(Key::GUI_HUB_PRINTERS_HELP).to_owned(),
                     badges: vec![printers_status, "CUPS / IPP".to_owned()],
-                    tech_detail: Some(format!(
-                        "{configured_printers} configured printer queue(s); CUPS service: {}.",
-                        self.printers_report.stack.cups_service.label()
+                    tech_detail: Some(self.i18n.fmt(
+                        Key::GUI_HUB_PRINTERS_TECH,
+                        &[
+                            ("count", &configured_printers),
+                            ("service", &self.printers_report.stack.cups_service.label()),
+                        ],
                     )),
                     related_command: Some("lpstat -p -d -v -a".to_owned()),
                 },
@@ -3276,13 +4172,14 @@ impl App {
                 tone: snapshots_tone,
                 help: HelpCardSpec {
                     title: snapshots_title,
-                    plain_summary:
-                        "Inspects Btrfs/Snapper snapshots alongside recorded APT upgrade transactions."
-                            .to_owned(),
-                    badges: vec![snapshots_status, "Read-only".to_owned()],
-                    tech_detail: Some(format!(
-                        "{} transaction(s) loaded from txlog.",
-                        self.snapshots_model.transactions.len()
+                    plain_summary: self.tr(Key::GUI_HUB_SNAPSHOTS_HELP).to_owned(),
+                    badges: vec![
+                        snapshots_status,
+                        self.tr(Key::GUI_COMMON_READ_ONLY).to_owned(),
+                    ],
+                    tech_detail: Some(self.i18n.fmt(
+                        Key::GUI_HUB_SNAPSHOTS_TECH,
+                        &[("count", &self.snapshots_model.transactions.len())],
                     )),
                     related_command: Some("snapper -c root list".to_owned()),
                 },
@@ -3296,30 +4193,26 @@ impl App {
                 tone: firmware_tone,
                 help: HelpCardSpec {
                     title: firmware_title,
-                    plain_summary:
-                        "Scans kernel logs for missing firmware requests and offers 1-click Debian non-free-firmware package installation."
-                            .to_owned(),
+                    plain_summary: self.tr(Key::GUI_HUB_FIRMWARE_HELP).to_owned(),
                     badges: vec![firmware_status, "non-free-firmware".to_owned()],
                     tech_detail: self
                         .firmware_model
                         .running_kernel
                         .as_ref()
-                        .map(|k| format!("Running kernel: {k}")),
+                        .map(|k| self.i18n.fmt(Key::GUI_HUB_FIRMWARE_TECH, &[("kernel", k)])),
                     related_command: Some("journalctl -k -b | grep -i firmware".to_owned()),
                 },
             },
             SystemHubCard {
                 target: SystemHubTarget::Firewall,
                 icon: Icon::Shield,
-                title: "Firewall".to_owned(),
-                subtitle: "Inspect incoming network protection.".to_owned(),
+                title: firewall_title.clone(),
+                subtitle: self.tr(Key::GUI_HUB_FIREWALL_SUB).to_owned(),
                 status_label: firewall_status.clone(),
                 tone: firewall_tone,
                 help: HelpCardSpec {
-                    title: "Firewall".to_owned(),
-                    plain_summary:
-                        "Checks your firewall status and previews Home or Public profiles while preserving SSH."
-                            .to_owned(),
+                    title: firewall_title,
+                    plain_summary: self.tr(Key::GUI_HUB_FIREWALL_HELP).to_owned(),
                     badges: vec![firewall_status],
                     tech_detail: Some(self.firewall_status.detail.clone()),
                     related_command: None,
@@ -3328,39 +4221,33 @@ impl App {
             SystemHubCard {
                 target: SystemHubTarget::Services,
                 icon: Icon::Settings,
-                title: "Services".to_owned(),
-                subtitle: "Check background system units.".to_owned(),
+                title: services_title,
+                subtitle: self.tr(Key::GUI_HUB_SERVICES_SUB).to_owned(),
                 status_label: services_status.clone(),
                 tone: services_tone,
                 help: HelpCardSpec {
-                    title: "System Services".to_owned(),
-                    plain_summary:
-                        "Lists failed systemd services and lets you inspect logs without disabling core units."
-                            .to_owned(),
-                    badges: vec![services_status, "Protected core".to_owned()],
-                    tech_detail: Some(
-                        "Core boot and networking units are protected from accidental masking."
-                            .to_owned(),
-                    ),
+                    title: self.tr(Key::GUI_HUB_SERVICES_HELP_TITLE).to_owned(),
+                    plain_summary: self.tr(Key::GUI_HUB_SERVICES_HELP).to_owned(),
+                    badges: vec![
+                        services_status,
+                        self.tr(Key::GUI_HUB_SERVICES_BADGE).to_owned(),
+                    ],
+                    tech_detail: Some(self.tr(Key::GUI_HUB_SERVICES_TECH).to_owned()),
                     related_command: Some("systemctl --failed".to_owned()),
                 },
             },
             SystemHubCard {
                 target: SystemHubTarget::Groups,
                 icon: Icon::Lock,
-                title: "Groups".to_owned(),
-                subtitle: "Verify administrator and hardware access.".to_owned(),
+                title: groups_title,
+                subtitle: self.tr(Key::GUI_HUB_GROUPS_SUB).to_owned(),
                 status_label: groups_status.clone(),
                 tone: Tone::Info,
                 help: HelpCardSpec {
-                    title: "Account & Hardware Groups".to_owned(),
-                    plain_summary:
-                        "Shows which Unix groups grant your user sudo, GPU render, serial, or printer access."
-                            .to_owned(),
+                    title: self.tr(Key::GUI_HUB_GROUPS_HELP_TITLE).to_owned(),
+                    plain_summary: self.tr(Key::GUI_HUB_GROUPS_HELP).to_owned(),
                     badges: vec![groups_status],
-                    tech_detail: Some(
-                        "Group changes take effect after logging out and back in.".to_owned(),
-                    ),
+                    tech_detail: Some(self.tr(Key::GUI_HUB_GROUPS_TECH).to_owned()),
                     related_command: Some("id -Gn".to_owned()),
                 },
             },
@@ -3368,19 +4255,19 @@ impl App {
                 target: SystemHubTarget::Multilib,
                 icon: Icon::Layers,
                 title: multilib_title.clone(),
-                subtitle: "Inspect 32-bit compatibility and gaming libraries.".to_owned(),
+                subtitle: self.tr(Key::GUI_HUB_MULTILIB_SUB).to_owned(),
                 status_label: multilib_status.clone(),
                 tone: multilib_tone,
                 help: HelpCardSpec {
                     title: multilib_title,
-                    plain_summary:
-                        "Checks i386 multiarch support and recommended 32-bit graphics libraries for Steam and Wine."
-                            .to_owned(),
+                    plain_summary: self.tr(Key::GUI_HUB_MULTILIB_HELP).to_owned(),
                     badges: vec![multilib_status, "i386".to_owned()],
-                    tech_detail: Some(format!(
-                        "{} installed, {} missing recommended :i386 package(s).",
-                        self.multilib_report.installed_i386.len(),
-                        self.multilib_report.missing_i386.len()
+                    tech_detail: Some(self.i18n.fmt(
+                        Key::GUI_HUB_MULTILIB_TECH,
+                        &[
+                            ("installed", &self.multilib_report.installed_i386.len()),
+                            ("missing", &self.multilib_report.missing_i386.len()),
+                        ],
                     )),
                     related_command: Some("dpkg --print-foreign-architectures".to_owned()),
                 },
@@ -3388,19 +4275,17 @@ impl App {
             SystemHubCard {
                 target: SystemHubTarget::Sources,
                 icon: Icon::Globe,
-                title: "Software Sources".to_owned(),
-                subtitle: "Review where Debian updates come from.".to_owned(),
+                title: sources_title.clone(),
+                subtitle: self.tr(Key::GUI_HUB_SOURCES_SUB).to_owned(),
                 status_label: sources_status.clone(),
                 tone: sources_tone,
                 help: HelpCardSpec {
-                    title: "Software Sources".to_owned(),
-                    plain_summary:
-                        "Inspects APT repositories, signing keys, and firmware components for safety."
-                            .to_owned(),
+                    title: sources_title,
+                    plain_summary: self.tr(Key::GUI_HUB_SOURCES_HELP).to_owned(),
                     badges: vec![sources_status, "APT".to_owned()],
-                    tech_detail: Some(format!(
-                        "{} configured source stanza(s) parsed.",
-                        self.sources_report.entries.len()
+                    tech_detail: Some(self.i18n.fmt(
+                        Key::GUI_HUB_SOURCES_TECH,
+                        &[("count", &self.sources_report.entries.len())],
                     )),
                     related_command: Some("debian-update sources".to_owned()),
                 },
@@ -3408,20 +4293,18 @@ impl App {
             SystemHubCard {
                 target: SystemHubTarget::Conffiles,
                 icon: Icon::File,
-                title: "Configuration Files".to_owned(),
-                subtitle: "Compare saved settings left by updates.".to_owned(),
+                title: conffiles_title.clone(),
+                subtitle: self.tr(Key::GUI_HUB_CONFFILES_SUB).to_owned(),
                 status_label: conffiles_status.clone(),
                 tone: conffiles_tone,
                 help: HelpCardSpec {
-                    title: "Configuration Files".to_owned(),
-                    plain_summary:
-                        "Shows .dpkg-dist and .dpkg-old files so you can keep your settings or adopt new defaults."
-                            .to_owned(),
-                    badges: vec![conffiles_status, "Sensitive files redacted".to_owned()],
-                    tech_detail: Some(
-                        "Security-critical files like /etc/shadow are automatically redacted."
-                            .to_owned(),
-                    ),
+                    title: conffiles_title,
+                    plain_summary: self.tr(Key::GUI_HUB_CONFFILES_HELP).to_owned(),
+                    badges: vec![
+                        conffiles_status,
+                        self.tr(Key::GUI_HUB_CONFFILES_BADGE).to_owned(),
+                    ],
+                    tech_detail: Some(self.tr(Key::GUI_HUB_CONFFILES_TECH).to_owned()),
                     related_command: Some("debian-update conffiles".to_owned()),
                 },
             },
@@ -3429,20 +4312,18 @@ impl App {
                 target: SystemHubTarget::AmdGraphics,
                 icon: Icon::Gpu,
                 title: amd_title.clone(),
-                subtitle: "Check Mesa drivers, firmware, and compute readiness.".to_owned(),
+                subtitle: self.tr(Key::GUI_HUB_AMD_SUB).to_owned(),
                 status_label: amd_status.clone(),
                 tone: amd_tone,
                 help: HelpCardSpec {
                     title: amd_title,
-                    plain_summary:
-                        "Verifies native Debian Mesa drivers, amdgpu firmware, and optional ROCm compute setup."
-                            .to_owned(),
+                    plain_summary: self.tr(Key::GUI_HUB_AMD_HELP).to_owned(),
                     badges: vec![amd_status, "Mesa".to_owned()],
                     tech_detail: self
                         .amd_graphics
                         .mesa_version
                         .as_ref()
-                        .map(|v| format!("Detected Mesa version: {v}")),
+                        .map(|v| self.i18n.fmt(Key::GUI_HUB_AMD_TECH, &[("version", v)])),
                     related_command: Some("debian-update amd".to_owned()),
                 },
             },
@@ -3458,10 +4339,10 @@ impl App {
             pages::doctor::DoctorPageAction::None => {}
             pages::doctor::DoctorPageAction::AskAgent => {
                 self.active_dialog = Some(overlays::DialogKind::Confirm {
-                    title: "Read-only diagnostic help".to_owned(),
-                    body: "Diagnostic assistance inspects your system report in read-only mode. Nothing is changed without your approval.".to_owned(),
-                    confirm_label: "Understood".to_owned(),
-                    cancel_label: "Close".to_owned(),
+                    title: self.tr(Key::GUI_DIAG_HELP_TITLE).to_owned(),
+                    body: self.tr(Key::GUI_DIAG_HELP_BODY).to_owned(),
+                    confirm_label: self.tr(Key::GUI_COMMON_UNDERSTOOD).to_owned(),
+                    cancel_label: self.tr(Key::GUI_COMMON_CLOSE).to_owned(),
                 });
                 ui.ctx().request_repaint();
             }
@@ -3490,11 +4371,10 @@ impl App {
                 }
                 ctx.copy_text(report);
                 let count = self.doctor_report.findings.len();
-                self.push_toast(
-                    &ctx,
-                    overlays::ToastTone::Info,
-                    format!("Copied redacted Doctor report ({count} findings) to clipboard."),
-                );
+                let toast_msg = self
+                    .i18n
+                    .fmt(Key::GUI_DIAG_COPIED_TOAST, &[("count", &count)]);
+                self.push_toast(&ctx, overlays::ToastTone::Info, toast_msg);
             }
             pages::doctor::DoctorPageAction::RunSuggestion { id, needs_root } => {
                 if needs_root {
@@ -3615,18 +4495,35 @@ impl App {
                 }
             }
             DoctorTab::Sources => {
-                match pages::sources::show_sources_page(ui, &self.sources_report) {
+                match pages::sources::show_sources_page_with_profile(
+                    ui,
+                    &self.sources_report,
+                    self.distro_profile.as_ref(),
+                ) {
                     pages::sources::SourcesPageAction::None => {}
                     pages::sources::SourcesPageAction::Refresh => {
                         refresh_requested = true;
                     }
                     pages::sources::SourcesPageAction::ModernizeSourcesRequested => {
-                        self.dispatch_action(
-                            &ctx,
-                            ActionRequest::Helper(HelperRequest::ModernizeSources {
-                                assume_no: false,
-                            }),
-                        );
+                        if let Some(profile) = self.distro_profile.as_ref()
+                            && debian_update_core::shield::evaluate_shield::<
+                                debian_update_core::shield::AptModernizeSourcesWrite,
+                            >(profile)
+                            .is_blocked()
+                        {
+                            self.push_toast(
+                                &ctx,
+                                overlays::ToastTone::Info,
+                                "Legacy sources modernization is managed by your distribution.",
+                            );
+                        } else {
+                            self.dispatch_action(
+                                &ctx,
+                                ActionRequest::Helper(HelperRequest::ModernizeSources {
+                                    assume_no: false,
+                                }),
+                            );
+                        }
                     }
                 }
             }
@@ -3752,6 +4649,19 @@ impl App {
                 });
             }
             DoctorTab::Printers => {
+                if self.live_source.is_some()
+                    && !self.printers_state.telemetry_loaded
+                    && !self.printers_state.telemetry_loading
+                    && !self.printers_report.configured.is_empty()
+                {
+                    self.printers_state.telemetry_loading = true;
+                    self.dispatch_action(
+                        &ctx,
+                        ActionRequest::ProbePrintersTelemetry(
+                            self.printers_report.configured.clone(),
+                        ),
+                    );
+                }
                 pages::body(ui, "tools-printers", |ui| {
                     ui.add_space(space::LG);
                     match pages::printers::show_printers_view(
@@ -3762,6 +4672,17 @@ impl App {
                         PrintersPageAction::None => {}
                         PrintersPageAction::Refresh => {
                             refresh_requested = true;
+                            if self.live_source.is_some()
+                                && !self.printers_report.configured.is_empty()
+                            {
+                                self.printers_state.telemetry_loading = true;
+                                self.dispatch_action(
+                                    &ctx,
+                                    ActionRequest::ProbePrintersTelemetry(
+                                        self.printers_report.configured.clone(),
+                                    ),
+                                );
+                            }
                         }
                         PrintersPageAction::Scan => {
                             self.printers_state.scanning = true;
@@ -3782,6 +4703,32 @@ impl App {
                                 &ctx,
                                 ActionRequest::Helper(HelperRequest::PrinterSetup),
                             );
+                        }
+                        PrintersPageAction::SetupScannerStack => {
+                            let missing: Vec<String> = self
+                                .printers_report
+                                .scanner_stack
+                                .missing_packages()
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect();
+                            if !missing.is_empty() {
+                                self.push_toast(
+                                    &ctx,
+                                    overlays::ToastTone::Info,
+                                    format!(
+                                        "Installing Debian scanning packages ({})...",
+                                        missing.join(", ")
+                                    ),
+                                );
+                                self.dispatch_action(
+                                    &ctx,
+                                    ActionRequest::Helper(HelperRequest::Install {
+                                        packages: missing,
+                                        allow_mixed_archives: self.settings.allow_mixed_archives,
+                                    }),
+                                );
+                            }
                         }
                         PrintersPageAction::AddPrinter {
                             name,
@@ -3819,6 +4766,88 @@ impl App {
                                 }),
                             );
                         }
+                        PrintersPageAction::OpenWebPanel(url) => {
+                            self.push_toast(
+                                &ctx,
+                                overlays::ToastTone::Info,
+                                format!("Opening printer web panel ({url})..."),
+                            );
+                            self.dispatch_action(&ctx, ActionRequest::OpenPrinterWebPanel(url));
+                        }
+                        PrintersPageAction::RunMaintenance {
+                            printer_name,
+                            printer_key,
+                            lan_ipv4,
+                            kind,
+                        } => {
+                            self.printers_state.maint_running = true;
+                            self.printers_state.maint_status_error = false;
+                            self.printers_state.maint_progress_pct = 10;
+                            self.printers_state.maint_status_text =
+                                Some(format!("Starting {} on {printer_name}...", kind.label()));
+                            self.push_toast(
+                                &ctx,
+                                overlays::ToastTone::Info,
+                                format!("{} ({printer_name})...", kind.label()),
+                            );
+                            self.dispatch_action(
+                                &ctx,
+                                ActionRequest::RunPrinterMaintenance {
+                                    printer_name,
+                                    printer_key,
+                                    lan_ipv4,
+                                    kind,
+                                },
+                            );
+                        }
+                        PrintersPageAction::DiscoverScanners => {
+                            self.printers_state.scanner_discovering = true;
+                            self.printers_state.scan_error = None;
+                            self.push_toast(
+                                &ctx,
+                                overlays::ToastTone::Info,
+                                "Searching for SANE / AirScan scanners...",
+                            );
+                            self.dispatch_action(&ctx, ActionRequest::DiscoverScanners);
+                        }
+                        PrintersPageAction::ScanDocumentPage {
+                            device_id,
+                            caps,
+                            mode,
+                            dpi,
+                            source,
+                        } => {
+                            self.printers_state.scan_in_progress = true;
+                            self.printers_state.scan_error = None;
+                            self.printers_state.scan_status = Some(format!(
+                                "Scanning page ({}, {} DPI, {})...",
+                                mode.label(),
+                                dpi,
+                                source.label()
+                            ));
+                            self.dispatch_action(
+                                &ctx,
+                                ActionRequest::ScanDocumentPage {
+                                    device_id,
+                                    caps,
+                                    mode,
+                                    dpi,
+                                    source,
+                                },
+                            );
+                        }
+                        PrintersPageAction::SaveScannedDocument { format, dest_path } => {
+                            self.printers_state.scan_saving = true;
+                            self.printers_state.scan_error = None;
+                            self.dispatch_action(
+                                &ctx,
+                                ActionRequest::SaveScannedDocument {
+                                    pages: self.printers_state.scanned_pages.clone(),
+                                    format,
+                                    dest_path,
+                                },
+                            );
+                        }
                     }
                 });
             }
@@ -3836,7 +4865,15 @@ impl App {
             DoctorTab::Firmware => {
                 pages::body(ui, "doctor-firmware", |ui| {
                     ui.add_space(space::LG);
-                    match pages::firmware::show_firmware_view(ui, &self.firmware_model) {
+                    let is_ubuntu_family = self
+                        .distro_profile
+                        .as_ref()
+                        .is_some_and(|p| p.kind.is_ubuntu_family() || p.base.is_ubuntu_base());
+                    match pages::firmware::show_firmware_view_for_distro(
+                        ui,
+                        &self.firmware_model,
+                        is_ubuntu_family,
+                    ) {
                         FirmwarePageAction::None => {}
                         FirmwarePageAction::Refresh => {
                             refresh_requested = true;
@@ -3851,9 +4888,12 @@ impl App {
                                         packages.join(", ")
                                     ),
                                 );
-                                self.dispatch_action(
+                                self.dispatch_apt_helper_action(
                                     &ctx,
-                                    ActionRequest::Helper(HelperRequest::Install { packages }),
+                                    HelperRequest::Install {
+                                        packages,
+                                        allow_mixed_archives: self.settings.allow_mixed_archives,
+                                    },
                                 );
                             }
                         }
@@ -3863,10 +4903,11 @@ impl App {
             DoctorTab::Firewall => {
                 pages::body(ui, "doctor-firewall", |ui| {
                     ui.add_space(space::LG);
-                    match pages::sysadmin::show_firewall_view(
+                    match pages::sysadmin::show_firewall_view_for_distro(
                         ui,
                         &self.firewall_status,
                         self.firewall_profile,
+                        self.distro_profile.as_ref(),
                     ) {
                         pages::sysadmin::SysadminPageAction::PreviewFirewall(profile) => {
                             self.firewall_profile = profile;
@@ -3899,7 +4940,11 @@ impl App {
             DoctorTab::Services => {
                 pages::body(ui, "doctor-services", |ui| {
                     ui.add_space(space::LG);
-                    match pages::sysadmin::show_services_view(ui, &self.failed_services) {
+                    match pages::sysadmin::show_services_view_for_distro(
+                        ui,
+                        &self.failed_services,
+                        self.distro_profile.as_ref(),
+                    ) {
                         pages::sysadmin::SysadminPageAction::Refresh => {
                             refresh_requested = true;
                         }
@@ -3951,10 +4996,15 @@ impl App {
             DoctorTab::Multilib => {
                 pages::body(ui, "doctor-multilib", |ui| {
                     ui.add_space(space::LG);
-                    match pages::sysadmin::show_multilib_view(
+                    let is_ubuntu_family = self
+                        .distro_profile
+                        .as_ref()
+                        .is_some_and(|p| p.kind.is_ubuntu_family() || p.base.is_ubuntu_base());
+                    match pages::sysadmin::show_multilib_view_for_distro(
                         ui,
                         &self.multilib_report,
                         self.multilib_include_gaming_extras,
+                        is_ubuntu_family,
                     ) {
                         pages::sysadmin::SysadminPageAction::Refresh => {
                             refresh_requested = true;
@@ -4005,7 +5055,7 @@ impl App {
                     }
                     .to_owned();
                     let depth = self.bootloader.snapper_depth.clamp(1, 10);
-                    match pages::bootloader::show_bootloader_view_all_tabs(
+                    match pages::bootloader::show_bootloader_view_all_tabs_with_profile(
                         ui,
                         &self.bootloader,
                         &mut self.grub_cmdline_editor,
@@ -4016,6 +5066,7 @@ impl App {
                         &mut self.refind_wizard,
                         &mut self.refind_customizer,
                         &self.i18n,
+                        self.distro_profile.as_ref(),
                     ) {
                         pages::bootloader::BootloaderViewAction::None => {}
                         pages::bootloader::BootloaderViewAction::Refresh => {
@@ -4109,7 +5160,10 @@ impl App {
                             );
                         }
                         pages::bootloader::BootloaderViewAction::SyncGrubEacBootnext => {
-                            self.dispatch_action(&ctx, ActionRequest::Helper(HelperRequest::Repair));
+                            self.dispatch_action(
+                                &ctx,
+                                ActionRequest::Helper(HelperRequest::Repair),
+                            );
                         }
                         pages::bootloader::BootloaderViewAction::EacRollback => {
                             self.dispatch_action(
@@ -4142,10 +5196,7 @@ impl App {
                             );
                         }
                         pages::bootloader::BootloaderViewAction::ApplySdbootConfig { config } => {
-                            self.dispatch_action(
-                                &ctx,
-                                ActionRequest::ApplySdbootConfig { config },
-                            );
+                            self.dispatch_action(&ctx, ActionRequest::ApplySdbootConfig { config });
                         }
                         pages::bootloader::BootloaderViewAction::SyncSdbootSnapper { depth } => {
                             self.dispatch_action(
@@ -4157,11 +5208,12 @@ impl App {
                             self.dispatch_action(&ctx, ActionRequest::CheckSdboot);
                         }
                         pages::bootloader::BootloaderViewAction::InstallDracutOptional => {
-                            self.dispatch_action(
+                            self.dispatch_apt_helper_action(
                                 &ctx,
-                                ActionRequest::Helper(HelperRequest::Install {
+                                HelperRequest::Install {
                                     packages: vec!["dracut".to_owned()],
-                                }),
+                                    allow_mixed_archives: self.settings.allow_mixed_archives,
+                                },
                             );
                         }
                         pages::bootloader::BootloaderViewAction::RollbackSdbootToGrub => {
@@ -4187,10 +5239,7 @@ impl App {
                             );
                         }
                         pages::bootloader::BootloaderViewAction::ApplyRefindConfig { config } => {
-                            self.dispatch_action(
-                                &ctx,
-                                ActionRequest::ApplyRefindConfig { config },
-                            );
+                            self.dispatch_action(&ctx, ActionRequest::ApplyRefindConfig { config });
                         }
                         pages::bootloader::BootloaderViewAction::CheckRefind => {
                             self.dispatch_action(&ctx, ActionRequest::CheckRefind);
@@ -4207,7 +5256,15 @@ impl App {
             DoctorTab::AmdGraphics => {
                 pages::body(ui, "doctor-amd-graphics", |ui| {
                     ui.add_space(space::LG);
-                    match pages::amd::show_amd_graphics_view(ui, &self.amd_graphics) {
+                    let is_ubuntu_family = self
+                        .distro_profile
+                        .as_ref()
+                        .is_some_and(|p| p.kind.is_ubuntu_family() || p.base.is_ubuntu_base());
+                    match pages::amd::show_amd_graphics_view_for_distro(
+                        ui,
+                        &self.amd_graphics,
+                        is_ubuntu_family,
+                    ) {
                         pages::amd::AmdViewAction::None => {}
                         pages::amd::AmdViewAction::Refresh => {
                             refresh_requested = true;
@@ -4271,12 +5328,19 @@ impl App {
         }
         // the wordmark and the line under it
         let x = icon_box.right() + 10.0;
-        let wm = self.wordmark.current(t.dark());
-        let wm_h = size::WORDMARK_H;
-        let top = icon_box.center().y - (wm_h + 3.0 + 14.0) / 2.0;
-        wm.paint(
+        let avail_w = (rect.right() - x).max(1.0);
+        let slot_h = size::WORDMARK_H;
+        let natural_w = self.wordmark.size_at(slot_h, t.dark()).x;
+        let wm_h = if natural_w > avail_w && natural_w > 0.0 {
+            slot_h * (avail_w / natural_w)
+        } else {
+            slot_h
+        };
+        let top = icon_box.center().y - (slot_h + 3.0 + 14.0) / 2.0;
+        let wm_top = top + (slot_h - wm_h) / 2.0;
+        self.wordmark.current(t.dark()).paint(
             ui,
-            Rect::from_min_size(pos2(x, top), vec2(rect.right() - x, wm_h)),
+            Rect::from_min_size(pos2(x, wm_top), vec2(avail_w, wm_h)),
             t.icon_mask,
         );
         let sub = self
@@ -4284,6 +5348,9 @@ impl App {
             .facts
             .brand_release
             .as_deref()
+            .or_else(|| {
+                (!self.distro_kind.is_pure_debian()).then_some(self.distro_kind.display_name())
+            })
             .unwrap_or_else(|| self.tr(Key::GUI_BRAND_SUB));
         let g = ui.painter().layout_no_wrap(
             sub.to_owned(),
@@ -4291,11 +5358,15 @@ impl App {
             t.text_muted,
         );
         ui.painter()
-            .galley(pos2(x, top + wm_h + 3.0), g, t.text_muted);
+            .galley(pos2(x, top + slot_h + 3.0), g, t.text_muted);
         // the window's name to a screen reader (the wordmark is a picture)
-        let name = self.tr(Key::GUI_APP_NAME);
+        let name = if self.distro_kind.is_pure_debian() {
+            self.tr(Key::GUI_APP_NAME).to_owned()
+        } else {
+            crisp::distro_wordmark_name(self.distro_kind).to_owned()
+        };
         ui.interact(rect, Id::unique("brand"), Sense::hover())
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name));
+            .widget_info(move || egui::WidgetInfo::labeled(egui::Role::Image, true, name.clone()));
     }
 
     /// Maps a single curated APT card install action into a `(label, ActionRequest)` pair.
@@ -4306,7 +5377,10 @@ impl App {
     ) -> Option<(String, ActionRequest)> {
         let cpu_level = self.kernels_model.cpu_level.unwrap_or(CpuLevel::Baseline);
         match id {
-            "lact" => Some(("LACT GPU Control".to_owned(), ActionRequest::InstallCuratedLact)),
+            "lact" => Some((
+                "LACT GPU Control".to_owned(),
+                ActionRequest::InstallCuratedLact,
+            )),
             "scx" => Some((
                 "SCX Schedulers".to_owned(),
                 ActionRequest::InstallCuratedScx { cpu_level },
@@ -4337,7 +5411,10 @@ impl App {
             }
             _ if !packages.is_empty() => Some((
                 packages.join(", "),
-                ActionRequest::Helper(HelperRequest::Install { packages }),
+                ActionRequest::Helper(HelperRequest::Install {
+                    packages,
+                    allow_mixed_archives: self.settings.allow_mixed_archives,
+                }),
             )),
             _ => None,
         }
@@ -4362,8 +5439,18 @@ impl App {
                     ));
                 }
                 pages::curated::CuratedPageAction::InstallCachyosMangohud => {
+                    let is_sid = self.distro_profile.as_ref().is_none_or(|p| {
+                        p.kind == DistroKind::Debian
+                            && p.base == debian_update_core::distro::DebianBase::Sid
+                            && !p.track.is_franken_mixed()
+                    });
+                    let label = if is_sid {
+                        "MangoHud (CachyOS)"
+                    } else {
+                        "MangoHud"
+                    };
                     specialized.push((
-                        "MangoHud (CachyOS)".to_owned(),
+                        label.to_owned(),
                         ActionRequest::InstallCachyosMangohud { cpu_level },
                     ));
                 }
@@ -4415,6 +5502,7 @@ impl App {
                 label,
                 ActionRequest::Helper(HelperRequest::Install {
                     packages: plain_apt,
+                    allow_mixed_archives: self.settings.allow_mixed_archives,
                 }),
             ));
         }
@@ -4424,7 +5512,44 @@ impl App {
 
     /// Starts a single or multi-app installation with a centered Norse Calm Glass percentage
     /// progress modal popup.
-    fn start_install_queue(&mut self, ctx: &egui::Context, items: Vec<(String, ActionRequest)>) {
+    fn start_install_queue(
+        &mut self,
+        ctx: &egui::Context,
+        mut items: Vec<(String, ActionRequest)>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let has_apt_mutation = items.iter().any(|(_, req)| {
+            matches!(
+                req,
+                ActionRequest::Helper(HelperRequest::Install { .. } | HelperRequest::Remove { .. })
+            )
+        });
+        if has_apt_mutation && let Some((warn_code, reason)) = self.apt_mixed_archives_warn_gate() {
+            if !self.settings.allow_mixed_archives {
+                self.pending_mixed_archive_gate = Some(PendingMixedArchiveGate {
+                    warn_code,
+                    reason,
+                    action: PendingMixedArchiveAction::InstallQueue(items),
+                });
+                ctx.request_repaint();
+                return;
+            }
+            for (_, req) in &mut items {
+                if let ActionRequest::Helper(h) = req {
+                    Self::apply_allow_mixed_to_helper_request(h, true);
+                }
+            }
+        }
+        self.start_install_queue_unchecked(ctx, items);
+    }
+
+    fn start_install_queue_unchecked(
+        &mut self,
+        ctx: &egui::Context,
+        items: Vec<(String, ActionRequest)>,
+    ) {
         if items.is_empty() {
             return;
         }
@@ -4521,9 +5646,10 @@ impl App {
         };
         self.pending_confirm_reboot = false;
         self.pending_confirm_eac_boot = true;
-        let body = self
-            .i18n
-            .fmt(Key::GUI_EAC_QUICK_CONFIRM_BODY, &[("kernel", &state.kernel)]);
+        let body = self.i18n.fmt(
+            Key::GUI_EAC_QUICK_CONFIRM_BODY,
+            &[("kernel", &state.kernel)],
+        );
         self.active_dialog = Some(overlays::DialogKind::Confirm {
             title: self.tr(Key::GUI_EAC_QUICK_CONFIRM_TITLE).to_owned(),
             body,
@@ -4560,7 +5686,7 @@ impl App {
         ui.spacing_mut().item_spacing.y = space::XS;
         let mark_left = ui.max_rect().left() - 10.0;
         self.brand(ui, &t);
-        let updates = self.model.ready();
+        let updates = self.model.ready() + self.unified_extras.count();
         let entry = |app: &mut App, ui: &mut Ui, page: Page| {
             let count = (page == Page::Updates && updates > 0).then_some(updates);
             let r = widgets::nav_item(
@@ -4618,10 +5744,8 @@ impl App {
                                 // Row 1: status dot + short title on the left, compact Boot button on the right.
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = space::SM;
-                                    let (dot_rect, _) = ui.allocate_exact_size(
-                                        vec2(7.0, 7.0),
-                                        Sense::hover(),
-                                    );
+                                    let (dot_rect, _) =
+                                        ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
                                     let dot_color = if eac_state.running_eac {
                                         t.success
                                     } else {
@@ -5234,6 +6358,7 @@ fn sample_hyprland_desktop() -> pages::curated::HyprlandDesktopOverview {
         gpu_profile: GpuProfile::SingleNvidia,
         deploy_plan: None,
         pairing,
+        norse_cursor_installed: true,
         checking_noctalia_latest: false,
         installing_hyprland_noctalia: false,
         noctalia_check_error: None,
@@ -5383,7 +6508,7 @@ fn sample_software_model() -> pages::software::SoftwarePageModel {
             id: "btop".to_owned(),
             name: "btop".to_owned(),
             version: "1.4.0-1".to_owned(),
-            origin: "Debian APT".to_owned(),
+            origin: "APT".to_owned(),
         }],
     }
 }
@@ -5669,6 +6794,340 @@ fn sample_printers_report() -> PrintersReport {
             already_configured: false,
         }],
         discovery_notes: Vec::new(),
+        scanner_stack: debian_update_core::scanner::ScannerStackStatus::default(),
+        telemetry: std::collections::BTreeMap::new(),
+        maintenance_log: Vec::new(),
+        hplip_available: false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MixedArchivesDialogResult {
+    Open,
+    AllowOnce,
+    AllowPermanently,
+    OpenSources,
+    Cancel,
+}
+
+fn show_mixed_archives_dialog(
+    ctx: &egui::Context,
+    t: &Tokens,
+    gate: &PendingMixedArchiveGate,
+    source_details: &[String],
+    i18n: &I18n,
+) -> MixedArchivesDialogResult {
+    let mut result = MixedArchivesDialogResult::Open;
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        return MixedArchivesDialogResult::Cancel;
+    }
+
+    let screen = ctx.content_rect();
+
+    egui::Area::new(Id::unique("debian-update-gui-mixed-archives-scrim"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            if ui.is_rect_visible(rect) {
+                ui.painter()
+                    .rect_filled(rect, egui::CornerRadius::ZERO, t.scrim);
+            }
+            if resp.clicked() {
+                result = MixedArchivesDialogResult::Cancel;
+            }
+        });
+
+    let card_w = (screen.width() - 2.0 * space::XXL).clamp(360.0, 520.0);
+    let r = t.r(theme::radius::XXL);
+
+    egui::Area::new(Id::unique("debian-update-gui-mixed-archives-modal"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(t.overlay)
+                .stroke(Stroke::new(t.line, t.border))
+                .corner_radius(egui::CornerRadius::same(r.round() as u8))
+                .shadow(egui::Shadow {
+                    offset: [0, 14],
+                    blur: 36,
+                    spread: 0,
+                    color: t.shadow_window,
+                })
+                .inner_margin(Margin::same(space::XXL as i8))
+                .show(ui, |ui| {
+                    ui.set_width(card_w);
+                    ui.spacing_mut().item_spacing.y = space::MD;
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = space::SM;
+                        widgets::badge(ui, "RustGuard", Tone::Neutral, Some(Icon::Shield));
+                        widgets::label(
+                            ui,
+                            i18n.get(Key::GUI_MIXED_DIALOG_TITLE),
+                            Txt::Heading,
+                            t.text_strong,
+                        );
+                    });
+
+                    widgets::label(ui, i18n.get(Key::GUI_MIXED_DIALOG_BODY), Txt::Body, t.text);
+
+                    Frame::new()
+                        .fill(t.surface)
+                        .stroke(Stroke::new(t.line, t.border))
+                        .corner_radius(egui::CornerRadius::same(
+                            t.r(theme::radius::MD).round() as u8
+                        ))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if source_details.is_empty() {
+                                widgets::label(ui, &gate.reason, Txt::Small, t.text_muted);
+                            } else {
+                                for detail in source_details {
+                                    widgets::label(ui, detail, Txt::Mono, t.text_muted);
+                                }
+                            }
+                        });
+
+                    ui.add_space(space::XS);
+                    let has_retry_action = !matches!(gate.action, PendingMixedArchiveAction::None);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = space::SM;
+                        if has_retry_action
+                            && widgets::button(
+                                ui,
+                                i18n.get(Key::GUI_MIXED_ALLOW_ONCE),
+                                Some(Icon::Check),
+                                Kind::Primary,
+                                Size::Normal,
+                            )
+                            .clicked()
+                        {
+                            result = MixedArchivesDialogResult::AllowOnce;
+                        }
+                        if widgets::button(
+                            ui,
+                            i18n.get(Key::GUI_MIXED_ALLOW_PERMANENTLY),
+                            Some(Icon::Shield),
+                            if has_retry_action {
+                                Kind::Normal
+                            } else {
+                                Kind::Primary
+                            },
+                            Size::Normal,
+                        )
+                        .clicked()
+                        {
+                            result = MixedArchivesDialogResult::AllowPermanently;
+                        }
+                        if widgets::button(
+                            ui,
+                            i18n.get(Key::GUI_MIXED_OPEN_SOURCES),
+                            Some(Icon::Globe),
+                            Kind::Normal,
+                            Size::Normal,
+                        )
+                        .clicked()
+                        {
+                            result = MixedArchivesDialogResult::OpenSources;
+                        }
+                        if widgets::button(
+                            ui,
+                            i18n.get(Key::GUI_MIXED_CANCEL),
+                            None,
+                            Kind::Ghost,
+                            Size::Normal,
+                        )
+                        .clicked()
+                        {
+                            result = MixedArchivesDialogResult::Cancel;
+                        }
+                    });
+                });
+        });
+
+    result
+}
+
+#[cfg(test)]
+mod mixed_archives_gate_tests {
+    use super::*;
+    use debian_update_core::distro::{DebianBase, DebianTrack, DistroKind, DistroProfile};
+    use debian_update_core::testkit::TempDir;
+    use eframe::egui::Role;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    fn mixed_popos_profile() -> DistroProfile {
+        let tmp = TempDir::new("gui-mixed-popos").expect("tempdir");
+        let root = SysRoot::at(tmp.path());
+        std::fs::create_dir_all(root.path("/etc/apt/sources.list.d")).expect("mkdir");
+        std::fs::create_dir_all(root.path("/etc/kernelstub")).expect("mkdir");
+        std::fs::write(
+            root.path("/etc/os-release"),
+            "ID=pop\nVERSION_ID=\"26.04\"\nVERSION_CODENAME=resolute\nUBUNTU_CODENAME=resolute\nPRETTY_NAME=\"Pop!_OS 26.04 LTS\"\n",
+        )
+        .expect("write os-release");
+        std::fs::write(root.path("/etc/kernelstub/configuration"), "{}").expect("write");
+        std::fs::write(
+            root.path("/etc/apt/sources.list.d/system.sources"),
+            "Types: deb\nURIs: https://archive.ubuntu.com/ubuntu\nSuites: resolute resolute-updates\nComponents: main\n",
+        )
+        .expect("write");
+        std::fs::write(
+            root.path("/etc/apt/sources.list.d/stonking-pin.sources"),
+            "Types: deb\nURIs: https://archive.ubuntu.com/ubuntu\nSuites: stonking\nComponents: main\n",
+        )
+        .expect("write");
+        let profile = DistroProfile::detect(&root);
+        assert_eq!(profile.kind, DistroKind::PopOs);
+        assert_eq!(profile.base, DebianBase::UbuntuResolute2604);
+        assert_eq!(profile.track, DebianTrack::UbuntuFrankenMixed);
+        profile
+    }
+
+    #[test]
+    fn mixed_archives_warngate_modal_supports_cancel_allow_once_and_allow_permanently() {
+        let profile = mixed_popos_profile();
+        let mut app = App::new(I18n::new("en"), Model::captured());
+        app.set_distro_profile(profile);
+        app.capture_actions = true;
+        app.settings.auto_include_safe_held = false;
+        assert!(!app.settings.allow_mixed_archives);
+
+        let mut h = Harness::builder()
+            .with_size([1080.0, 760.0])
+            .build_eframe(|_cc| app);
+        h.run();
+
+        // Trigger apply plan -> opens 3-button WarnGate modal without dispatching yet.
+        let ctx = h.ctx.clone();
+        h.state_mut().trigger_apply_plan(&ctx);
+        h.run();
+        assert!(h.state().pending_mixed_archive_gate.is_some());
+        assert!(h.state().captured_actions.is_empty());
+
+        // Cancel closes dialog and dispatches nothing.
+        h.query_by_role_and_label(Role::Button, "Cancel")
+            .expect("Cancel button")
+            .click();
+        h.run();
+        assert!(h.state().pending_mixed_archive_gate.is_none());
+        assert!(h.state().captured_actions.is_empty());
+        assert!(!h.state().settings.allow_mixed_archives);
+
+        // Trigger again -> click "Allow once" -> runs with allow_mixed_archives: true, full_upgrade: false,
+        // and keeps settings.allow_mixed_archives == false.
+        let ctx = h.ctx.clone();
+        h.state_mut().trigger_apply_plan(&ctx);
+        h.run();
+        h.query_by_role_and_label(Role::Button, "Allow once")
+            .expect("Allow once button")
+            .click();
+        h.run();
+        assert!(!h.state().settings.allow_mixed_archives);
+        assert_eq!(h.state().captured_actions.len(), 1);
+        match &h.state().captured_actions[0] {
+            ActionRequest::RunUnifiedUpdate {
+                allow_mixed_archives,
+                full_upgrade,
+                ..
+            } => {
+                assert!(*allow_mixed_archives);
+                assert!(!*full_upgrade);
+            }
+            other => panic!("expected RunUnifiedUpdate, got {other:?}"),
+        }
+
+        // Trigger again -> click "Allow permanently" -> sets settings.allow_mixed_archives = true and runs.
+        h.state_mut().captured_actions.clear();
+        let ctx = h.ctx.clone();
+        h.state_mut().trigger_apply_plan(&ctx);
+        h.run();
+        assert!(h.query_by_label("RustGuard").is_some());
+        assert!(h.query_by_label("franken-mixed-sources").is_none());
+        assert!(
+            h.query_by_role_and_label(Role::Button, "Open Software Sources")
+                .is_some()
+        );
+        h.query_by_role_and_label(Role::Button, "Allow permanently")
+            .expect("Allow permanently button")
+            .click();
+        h.run();
+        assert!(h.state().settings.allow_mixed_archives);
+        assert_eq!(h.state().captured_actions.len(), 1);
+    }
+
+    #[test]
+    fn mixed_archives_helper_failure_opens_gate_with_source_details_and_open_sources() {
+        let tmp = TempDir::new("gui-mixed-helper-fail").expect("tempdir");
+        let root = SysRoot::at(tmp.path());
+        std::fs::create_dir_all(root.path("/etc/apt/sources.list.d")).expect("mkdir");
+        std::fs::create_dir_all(root.path("/etc/kernelstub")).expect("mkdir");
+        std::fs::write(
+            root.path("/etc/os-release"),
+            "ID=pop\nVERSION_ID=\"26.04\"\nVERSION_CODENAME=resolute\nUBUNTU_CODENAME=resolute\nPRETTY_NAME=\"Pop!_OS 26.04 LTS\"\n",
+        )
+        .expect("write os-release");
+        std::fs::write(root.path("/etc/kernelstub/configuration"), "{}").expect("write");
+        std::fs::write(
+            root.path("/etc/apt/sources.list.d/system.sources"),
+            "Types: deb\nURIs: https://archive.ubuntu.com/ubuntu\nSuites: resolute resolute-updates\nComponents: main\n",
+        )
+        .expect("write");
+        std::fs::write(
+            root.path("/etc/apt/sources.list.d/stonking-pin.sources"),
+            "Types: deb\nURIs: https://archive.ubuntu.com/ubuntu\nSuites: stonking\nComponents: main\n",
+        )
+        .expect("write");
+        let profile = DistroProfile::detect(&root);
+        let sources_report = debian_update_core::sources::inspect(&root);
+        let details = debian_update_core::sources::mixed_archive_source_details(&sources_report);
+        assert!(!details.is_empty());
+
+        let mut app = App::new(I18n::new("en"), Model::captured());
+        app.set_distro_profile(profile);
+        app.sources_report = sources_report;
+
+        let mut h = Harness::builder()
+            .with_size([1080.0, 760.0])
+            .build_eframe(|_cc| app);
+        h.run();
+
+        let ctx = h.ctx.clone();
+        let failed = HelperRunOutcome {
+            verb: HelperVerb::ApplyPlan,
+            exit: HelperExitKind::Failed {
+                code: Some(1),
+                message: "Mixed release archives are active.".to_owned(),
+            },
+            events: Vec::new(),
+            stderr: String::new(),
+        };
+        assert!(!h.state_mut().handle_helper_finished(&ctx, failed));
+        h.run();
+
+        assert!(
+            h.state().active_dialog.is_none(),
+            "Mixed release archives helper failure must not open RustGuardFailure modal"
+        );
+        assert!(h.state().pending_mixed_archive_gate.is_some());
+        assert!(h.query_by_label(&details[0]).is_some());
+        assert!(
+            h.query_by_role_and_label(Role::Button, "Allow once")
+                .is_none()
+        );
+
+        h.query_by_role_and_label(Role::Button, "Open Software Sources")
+            .expect("Open Software Sources button")
+            .click();
+        h.run();
+        assert!(h.state().pending_mixed_archive_gate.is_none());
+        assert_eq!(h.state().page, Page::Tools);
+        assert_eq!(h.state().doctor_tab, DoctorTab::Sources);
     }
 }
 
@@ -5794,21 +7253,152 @@ mod eac_quick_action_tests {
         assert_eq!(h.state().page, Page::Tools);
         assert_eq!(h.state().doctor_tab, DoctorTab::Overview);
         assert!(h.query_by_role_and_label(Role::Link, "Printers").is_some());
-        assert!(h.query_by_role_and_label(Role::Link, "Bootloader").is_some());
-        assert!(h.query_by_role_and_label(Role::Link, "Disks & Mounts").is_some());
+        assert!(
+            h.query_by_role_and_label(Role::Link, "Bootloader")
+                .is_some()
+        );
+        assert!(
+            h.query_by_role_and_label(Role::Link, "Disks & Mounts")
+                .is_some()
+        );
 
         // Clicking Printers opens the Printers view with All tools back button.
         h.get_by_role_and_label(Role::Link, "Printers").click();
         h.run_steps(2);
         assert_eq!(h.state().doctor_tab, DoctorTab::Printers);
-        assert!(h.query_by_role_and_label(Role::Button, "All tools").is_some());
-        assert!(h.query_by_role_and_label(Role::Button, "Scan printers").is_some());
+        assert!(
+            h.query_by_role_and_label(Role::Button, "All tools")
+                .is_some()
+        );
+        assert!(
+            h.query_by_role_and_label(Role::Button, "Scan printers")
+                .is_some()
+        );
 
         // Clicking Doctor in bottom sidebar opens pure RustGuard Health directly.
         h.get_by_role_and_label(Role::Button, "Doctor").click();
         h.run_steps(2);
         assert_eq!(h.state().page, Page::Doctor);
-        assert!(h.query_by_role_and_label(Role::Button, "All tools").is_none());
-        assert!(h.query_by_role_and_label(Role::Button, "Ask agent").is_some());
+        assert!(
+            h.query_by_role_and_label(Role::Button, "All tools")
+                .is_none()
+        );
+        assert!(
+            h.query_by_role_and_label(Role::Button, "Ask agent")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn live_mode_clears_sample_held_judgements_and_evaluates_real_kept_back() {
+        use debian_update_core::runner::{Cmd, Output};
+        use debian_update_core::testkit::TempDir;
+        use std::io;
+
+        struct EmptyLiveRunner;
+        impl debian_update_core::runner::CommandRunner for EmptyLiveRunner {
+            fn run(&self, _cmd: &Cmd) -> io::Result<Output> {
+                Ok(Output {
+                    code: Some(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                })
+            }
+        }
+
+        let tmp = TempDir::new("live-held-clear").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+        std::fs::create_dir_all(root.path("/etc")).expect("mkdir etc");
+        std::fs::write(
+            root.path("/etc/os-release"),
+            "ID=debian\nPRETTY_NAME=\"Debian GNU/Linux forky/sid\"\nVERSION_CODENAME=forky\n",
+        )
+        .expect("os-release");
+
+        let app = App::new_live_with(
+            root,
+            &EmptyLiveRunner,
+            None,
+            Some(tmp.path().to_path_buf()),
+            None,
+            "tester".to_owned(),
+        );
+        assert!(
+            app.held_judgements.is_empty(),
+            "live mode must never retain sample held_judgements (gimp / mesa-vulkan-drivers): {:?}",
+            app.held_judgements
+        );
+    }
+
+    #[test]
+    fn model_ready_clears_live_loading_while_held_judging_continues_independently() {
+        let mut app = App::new(I18n::new("en"), Model::captured());
+        app.live_loading = true;
+        app.held_judging = true;
+        let (tx, rx) = mpsc::channel();
+        app.live_load_rx = Some(rx);
+
+        let mut model = Model::captured();
+        if let Ok(sim) = &mut model.apt {
+            sim.kept_back = vec!["libabsl20260526".to_owned()];
+        }
+        tx.send(LiveLoadUpdate::ModelReady(Box::new(model)))
+            .expect("send ModelReady");
+
+        let ctx = egui::Context::default();
+        app.poll_live_load(&ctx);
+        assert!(
+            !app.live_loading,
+            "Overview/Updates must leave Checking state as soon as ModelReady arrives"
+        );
+        assert!(
+            app.held_judging,
+            "Held-back package RustGuard judging must stay active until HeldJudgementsFinished"
+        );
+
+        tx.send(LiveLoadUpdate::HeldJudgementsFinished)
+            .expect("send HeldJudgementsFinished");
+        app.poll_live_load(&ctx);
+        assert!(!app.held_judging);
+    }
+
+    #[test]
+    fn live_mode_clears_sample_curated_and_apt_versions_before_stage1() {
+        let mut app = App::new(I18n::new("en"), Model::captured());
+        assert!(app.curated_desktop.is_some());
+        assert!(!app.installed_apt_versions.is_empty());
+        assert!(!app.tx_history.is_empty());
+
+        app.clear_sample_data_for_live();
+        assert!(app.curated_desktop.is_none());
+        assert!(app.curated_gaming_apps.is_empty());
+        assert!(app.installed_apt_versions.is_empty());
+        assert!(app.held_judgements.is_empty());
+        assert!(app.tx_history.is_empty());
+        assert!(app.appimages.is_empty());
+    }
+
+    #[test]
+    fn sidebar_wordmark_switches_and_clamps_wide_distros_without_clipping() {
+        let mut app = App::new(I18n::new("en"), Model::captured());
+        app.set_distro_kind(DistroKind::UbuntuCinnamon);
+        app.unified_extras
+            .curated_app_updates
+            .push(crate::actions::CuratedAppUpdateInfo {
+                id: "heroic".to_owned(),
+                display_name: "Heroic Games Launcher".to_owned(),
+                installed_version: "2.15.0".to_owned(),
+                available_version: "2.16.0".to_owned(),
+            });
+        let mut h = Harness::builder()
+            .with_size(vec2(1080.0, 740.0))
+            .build_eframe(move |_| app);
+        h.run_steps(2);
+        assert!(
+            h.query_by_role_and_label(Role::Image, "CinnamonUpdate")
+                .is_some(),
+            "wide wordmark accessible label must match CinnamonUpdate"
+        );
     }
 }

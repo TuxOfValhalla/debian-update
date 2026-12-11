@@ -105,26 +105,49 @@ fn help_spec(
 
 /// Renders the Missing Firmware view and returns any [`FirmwarePageAction`].
 pub fn show_firmware_view(ui: &mut Ui, model: &FirmwarePageModel) -> FirmwarePageAction {
+    show_firmware_view_for_distro(ui, model, false)
+}
+
+/// Renders the Missing Firmware view with Ubuntu-family vs Debian archive labeling.
+pub fn show_firmware_view_for_distro(
+    ui: &mut Ui,
+    model: &FirmwarePageModel,
+    is_ubuntu_family: bool,
+) -> FirmwarePageAction {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let t = theme::tokens_of(ui);
     let mut action = FirmwarePageAction::None;
+    let component_label = if is_ubuntu_family {
+        "linux-firmware (main)"
+    } else {
+        "non-free-firmware"
+    };
+    let distro_label = if is_ubuntu_family { "Ubuntu" } else { "Debian" };
 
     ui.spacing_mut().item_spacing.y = space::LG;
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::MD;
-        widgets::label_line(ui, "Missing Firmware", Txt::Title, t.text);
+        widgets::label_line(ui, i18n.get(Key::GUI_FW_TITLE), Txt::Title, t.text);
         if let Some(kernel) = &model.running_kernel
             && !kernel.trim().is_empty()
         {
             widgets::badge(ui, kernel, Tone::Neutral, None);
         }
-        let refresh = widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small);
+        let refresh = widgets::button(
+            ui,
+            i18n.get(Key::GUI_COMMON_REFRESH),
+            Some(Icon::Restart),
+            Kind::Ghost,
+            Size::Small,
+        );
         help_card::attach(
             &refresh,
             &help_spec(
                 "Refresh firmware scan",
                 "Re-scans the current boot's kernel log for missing firmware requests without modifying your system.",
-                &["Read-only", "non-free-firmware"],
+                &[i18n.get(Key::GUI_COMMON_READ_ONLY), component_label],
                 Some("Inspects journalctl -k / dmesg for 'Direct firmware load ... failed' messages."),
                 Some("journalctl -k -b | grep -i firmware"),
             ),
@@ -137,15 +160,10 @@ pub fn show_firmware_view(ui: &mut Ui, model: &FirmwarePageModel) -> FirmwarePag
     match &model.log_access {
         FirmwareLogAccess::PermissionDenied { detail } => {
             widgets::notice(ui, Tone::Warn, Icon::Lock, |ui| {
+                widgets::label(ui, i18n.get(Key::GUI_FW_LOG_DENIED_TITLE), Txt::Label, t.text);
                 widgets::label(
                     ui,
-                    "Kernel log access required",
-                    Txt::Label,
-                    t.text,
-                );
-                widgets::label(
-                    ui,
-                    "Reading kernel firmware messages requires membership in the adm or systemd-journal group. Open Account access to check your groups, or grant read access and log back in.",
+                    i18n.get(Key::GUI_FW_LOG_DENIED_BODY),
                     Txt::Body,
                     t.text_muted,
                 );
@@ -157,11 +175,11 @@ pub fn show_firmware_view(ui: &mut Ui, model: &FirmwarePageModel) -> FirmwarePag
         }
         FirmwareLogAccess::Unavailable { detail } => {
             widgets::notice(ui, Tone::Warn, Icon::Info, |ui| {
-                widgets::label(ui, "Kernel log unavailable", Txt::Label, t.text);
+                widgets::label(ui, i18n.get(Key::GUI_FW_LOG_UNAVAIL_TITLE), Txt::Label, t.text);
                 widgets::label(
                     ui,
                     if detail.trim().is_empty() {
-                        "Could not read kernel firmware messages on this system."
+                        i18n.get(Key::GUI_FW_LOG_UNAVAIL_FALLBACK)
                     } else {
                         detail.as_str()
                     },
@@ -180,13 +198,18 @@ pub fn show_firmware_view(ui: &mut Ui, model: &FirmwarePageModel) -> FirmwarePag
                 ui.spacing_mut().item_spacing.x = space::LG;
                 widgets::tile(ui, Icon::Ok, Tone::Neutral, true, size::TILE);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    widgets::badge(ui, "Verified clean", Tone::Ok, Some(Icon::Check));
+                    widgets::badge(
+                        ui,
+                        i18n.get(Key::GUI_FW_VERIFIED_CLEAN),
+                        Tone::Ok,
+                        Some(Icon::Check),
+                    );
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.y = space::XS;
-                        widgets::label(ui, "All firmware loaded", Txt::Title, t.text);
+                        widgets::label(ui, i18n.get(Key::GUI_FW_ALL_LOADED_TITLE), Txt::Title, t.text);
                         widgets::label(
                             ui,
-                            "The running Linux kernel reported no missing firmware files during this boot.",
+                            i18n.get(Key::GUI_FW_ALL_LOADED_BODY),
                             Txt::Body,
                             t.text_muted,
                         );
@@ -206,31 +229,44 @@ pub fn show_firmware_view(ui: &mut Ui, model: &FirmwarePageModel) -> FirmwarePag
                 .as_deref()
                 .is_none_or(|p| p.trim().is_empty())
             {
-                set.insert(
+                let pkg = if is_ubuntu_family {
+                    "linux-firmware"
+                } else {
                     debian_update_core::firmware::map_blob_to_package(&item.firmware_path)
-                        .to_owned(),
-                );
+                };
+                set.insert(pkg.to_owned());
             }
         }
         set.into_iter().collect()
     };
     let count = model.missing.len();
     let (card_tone, card_title, summary) = if mapped_pkgs.is_empty() {
+        let pkgs_joined = already_installed_pkgs.join(", ");
         (
             Tone::Neutral,
-            "Firmware packages already installed",
-            format!(
-                "{count} kernel firmware request(s) were logged, while the matching Debian package(s) ({}) are already installed (commonly optional driver revision probes or pending a restart).",
-                already_installed_pkgs.join(", ")
+            i18n.get(Key::GUI_FW_ALREADY_INSTALLED_TITLE),
+            i18n.fmt(
+                Key::GUI_FW_ALREADY_INSTALLED_BODY,
+                &[
+                    ("count", &count),
+                    ("distro", &distro_label),
+                    ("packages", &pkgs_joined),
+                ],
             ),
         )
     } else {
+        let pkgs_joined = mapped_pkgs.join(", ");
         (
             Tone::Warn,
-            "Missing firmware detected",
-            format!(
-                "{count} missing firmware file(s) reported by the kernel. Mapped Debian non-free-firmware package(s): {}.",
-                mapped_pkgs.join(", ")
+            i18n.get(Key::GUI_FW_MISSING_TITLE),
+            i18n.fmt(
+                Key::GUI_FW_MISSING_BODY,
+                &[
+                    ("count", &count),
+                    ("distro", &distro_label),
+                    ("component", &component_label),
+                    ("packages", &pkgs_joined),
+                ],
             ),
         )
     };
@@ -243,7 +279,7 @@ pub fn show_firmware_view(ui: &mut Ui, model: &FirmwarePageModel) -> FirmwarePag
                 if !mapped_pkgs.is_empty() {
                     let install_btn = widgets::button(
                         ui,
-                        "Install missing firmware",
+                        i18n.get(Key::GUI_FW_INSTALL_BTN),
                         Some(Icon::Package),
                         Kind::Primary,
                         Size::Normal,
@@ -251,9 +287,11 @@ pub fn show_firmware_view(ui: &mut Ui, model: &FirmwarePageModel) -> FirmwarePag
                     help_card::attach(
                         &install_btn,
                         &help_spec(
-                            "Install mapped non-free-firmware packages",
-                            "Installs the Debian non-free-firmware packages that provide the missing microcode files reported by the kernel.",
-                            &["Debian", "non-free-firmware"],
+                            &format!("Install mapped {component_label} packages"),
+                            &format!(
+                                "Installs the {distro_label} {component_label} packages that provide the missing microcode files reported by the kernel."
+                            ),
+                            &[distro_label, component_label],
                             Some(&format!("Packages: {}", mapped_pkgs.join(", "))),
                             Some(&format!("apt-get install {}", mapped_pkgs.join(" "))),
                         ),
@@ -271,7 +309,7 @@ pub fn show_firmware_view(ui: &mut Ui, model: &FirmwarePageModel) -> FirmwarePag
         });
     });
 
-    widgets::section_cap(ui, "Reported firmware requests", false);
+    widgets::section_cap(ui, i18n.get(Key::GUI_FW_REQUESTS_CAP), false);
     widgets::list(ui, false, |ui| {
         for (idx, item) in model.missing.iter().enumerate() {
             ui.push_id(("firmware-row", idx, &item.firmware_path), |ui| {
@@ -288,7 +326,7 @@ pub fn show_firmware_view(ui: &mut Ui, model: &FirmwarePageModel) -> FirmwarePag
                             widgets::label(ui, &item.firmware_path, Txt::Mono, t.text);
                             widgets::label(
                                 ui,
-                                format!("Driver: {}", item.driver),
+                                i18n.fmt(Key::GUI_FW_DRIVER_LINE, &[("driver", &item.driver)]),
                                 Txt::Small,
                                 t.text_muted,
                             );
@@ -298,7 +336,10 @@ pub fn show_firmware_view(ui: &mut Ui, model: &FirmwarePageModel) -> FirmwarePag
                                 let exp_id =
                                     Id::unique(("firmware-log-details", idx, &item.firmware_path));
                                 let open = details_open(ui, exp_id);
-                                let exp_label = format!("Details ({})", item.firmware_path);
+                                let exp_label = i18n.fmt(
+                                    Key::GUI_FW_DETAILS_EXP,
+                                    &[("path", &item.firmware_path)],
+                                );
                                 if widgets::expander(ui, &exp_label, open).clicked() {
                                     toggle_details(ui, exp_id, open);
                                 }
@@ -314,10 +355,15 @@ pub fn show_firmware_view(ui: &mut Ui, model: &FirmwarePageModel) -> FirmwarePag
                         {
                             widgets::badge(ui, pkg, Tone::Info, Some(Icon::Package));
                         } else {
-                            let pkg = debian_update_core::firmware::map_blob_to_package(
-                                &item.firmware_path,
-                            );
-                            let installed_badge = format!("{pkg} (installed)");
+                            let pkg = if is_ubuntu_family {
+                                "linux-firmware"
+                            } else {
+                                debian_update_core::firmware::map_blob_to_package(
+                                    &item.firmware_path,
+                                )
+                            };
+                            let installed_badge =
+                                i18n.fmt(Key::GUI_FW_PKG_INSTALLED, &[("pkg", &pkg)]);
                             widgets::badge(ui, &installed_badge, Tone::Ok, Some(Icon::Check));
                         }
                     },
@@ -505,6 +551,32 @@ mod tests {
         assert!(
             h.query_by_role_and_label(Role::Button, "Install missing firmware")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn firmware_view_uses_ubuntu_linux_firmware_labels_for_ubuntu_family() {
+        let model = FirmwarePageModel {
+            log_access: FirmwareLogAccess::Readable,
+            missing: vec![MissingFirmwareItem {
+                firmware_path: "amdgpu/gc_11_0_0_mes.bin".to_owned(),
+                driver: "amdgpu".to_owned(),
+                suggested_package: Some("linux-firmware".to_owned()),
+                log_line: None,
+            }],
+            running_kernel: Some("6.8.0-45-generic".to_owned()),
+        };
+
+        let mut h = Harness::builder()
+            .with_size([1000.0, 700.0])
+            .build_ui(move |ui| {
+                let _ = show_firmware_view_for_distro(ui, &model, true);
+            });
+        h.run();
+        assert_all_controls_named(&h);
+        assert!(
+            h.query_by_label_contains("Ubuntu linux-firmware (main)")
+                .is_some()
         );
     }
 }

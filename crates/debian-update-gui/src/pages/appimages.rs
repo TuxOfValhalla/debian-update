@@ -42,19 +42,19 @@ pub fn show_appimages_page(
     apps: &[DiscoveredAppImage],
     fuse: &FuseStatus,
 ) -> AppImagesPageAction {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let t = theme::tokens_of(ui);
     let mut action = AppImagesPageAction::None;
 
     head(
         ui,
-        "Portable apps (AppImages)",
-        Some(
-            "Standalone applications packaged as a single file. Inspected as your user without running them.",
-        ),
+        i18n.get(Key::GUI_AI_TITLE),
+        Some(i18n.get(Key::GUI_AI_SUB)),
         |ui| {
             let check_btn = widgets::button(
                 ui,
-                "Check updates",
+                i18n.get(Key::GUI_AI_CHECK_UPDATES),
                 Some(Icon::Update),
                 Kind::Primary,
                 Size::Small,
@@ -72,14 +72,19 @@ pub fn show_appimages_page(
             if check_btn.clicked() {
                 action = AppImagesPageAction::CheckUpdates;
             }
-            let refresh_btn =
-                widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small);
+            let refresh_btn = widgets::button(
+                ui,
+                i18n.get(Key::GUI_COMMON_REFRESH),
+                Some(Icon::Restart),
+                Kind::Ghost,
+                Size::Small,
+            );
             help_card::attach(
                 &refresh_btn,
                 &HelpCardSpec {
                     title: "Refresh AppImage scan".to_owned(),
                     plain_summary: "Rescans ~/Applications, ~/AppImages, ~/.local/bin, /opt, desktop entries, and FUSE status.".to_owned(),
-                    badges: vec!["Read-only".to_owned()],
+                    badges: vec![i18n.get(Key::GUI_COMMON_READ_ONLY).to_owned()],
                     tech_detail: None,
                     related_command: None,
                 },
@@ -102,17 +107,12 @@ pub fn show_appimages_page(
 
         widgets::section_cap(
             ui,
-            "Discovered AppImages",
+            i18n.get(Key::GUI_AI_DISCOVERED_CAP),
             !has_fuse_warn && prev_count == 0,
         );
 
         if apps.is_empty() {
-            widgets::label(
-                ui,
-                "No AppImages found in ~/Applications, ~/AppImages, ~/.local/bin, /opt, or desktop entries.",
-                Txt::Small,
-                t.text_muted,
-            );
+            widgets::label(ui, i18n.get(Key::GUI_AI_EMPTY), Txt::Small, t.text_muted);
             return;
         }
 
@@ -162,10 +162,11 @@ fn show_summary_card(ui: &mut Ui, apps: &[DiscoveredAppImage], t: &Tokens) {
         .map(|a| a.prev_size_bytes)
         .sum();
 
-    let title = format!(
-        "Previous versions: {} ({})",
-        prev_count,
-        bytes(prev_total_bytes)
+    let i18n = crate::i18n_of(ui);
+    let size_str = bytes(prev_total_bytes);
+    let title = i18n.fmt(
+        debian_update_i18n::Key::GUI_AI_PREV_TITLE,
+        &[("count", &prev_count), ("size", &size_str)],
     );
 
     widgets::list(ui, false, |ui| {
@@ -180,7 +181,7 @@ fn show_summary_card(ui: &mut Ui, apps: &[DiscoveredAppImage], t: &Tokens) {
                 widgets::title_sub(
                     ui,
                     &title,
-                    Some("One .prev backup is kept per updated AppImage for rollback."),
+                    Some(i18n.get(debian_update_i18n::Key::GUI_AI_PREV_SUB)),
                     t,
                 );
             },
@@ -190,13 +191,15 @@ fn show_summary_card(ui: &mut Ui, apps: &[DiscoveredAppImage], t: &Tokens) {
 }
 
 fn show_install_appimage_row(ui: &mut Ui, t: &Tokens) -> Option<PathBuf> {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let mut install_path = None;
     let id = Id::unique("appimages-install-path");
     let mut path_text = ui
         .ctx()
         .data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
 
-    widgets::section_cap(ui, "Install local AppImage", false);
+    widgets::section_cap(ui, i18n.get(Key::GUI_AI_INSTALL_CAP), false);
     widgets::card(ui, widgets::pad(), radius::LG, |ui| {
         ui.spacing_mut().item_spacing.y = space::SM;
         ui.horizontal_wrapped(|ui| {
@@ -213,7 +216,7 @@ fn show_install_appimage_row(ui: &mut Ui, t: &Tokens) -> Option<PathBuf> {
             ui.add_enabled_ui(!trimmed.is_empty(), |ui| {
                 let install_btn = widgets::button(
                     ui,
-                    "Install AppImage",
+                    i18n.get(Key::GUI_AI_INSTALL_BTN),
                     Some(Icon::AppImage),
                     Kind::Normal,
                     Size::Small,
@@ -221,7 +224,7 @@ fn show_install_appimage_row(ui: &mut Ui, t: &Tokens) -> Option<PathBuf> {
                 help_card::attach(
                     &install_btn,
                     &HelpCardSpec {
-                        title: "Install local AppImage".to_owned(),
+                        title: i18n.get(Key::GUI_AI_INSTALL_CAP).to_owned(),
                         plain_summary: "Verifies the ELF header, copies the .AppImage into ~/Applications without running it, and creates a desktop entry.".to_owned(),
                         badges: vec!["User scope".to_owned(), "Safe".to_owned()],
                         tech_detail: Some("Enter a local .AppImage path first to enable this button. Previous versions are kept as .prev for rollback.".to_owned()),
@@ -235,7 +238,7 @@ fn show_install_appimage_row(ui: &mut Ui, t: &Tokens) -> Option<PathBuf> {
         });
         widgets::label(
             ui,
-            "Copies a verified ELF .AppImage into ~/Applications without executing it and keeps .prev for instant rollback.",
+            i18n.get(Key::GUI_AI_INSTALL_NOTE),
             Txt::Small,
             t.text_muted,
         );
@@ -316,7 +319,12 @@ fn show_appimage_card(
                         widgets::label_line(ui, display_name(&app.path), Txt::Title, t.text);
                         widgets::badge(ui, mgr_label, mgr_tone, mgr_icon);
                         if is_signed {
-                            widgets::badge(ui, "Signed", Tone::Ok, Some(Icon::Shield));
+                            widgets::badge(
+                            ui,
+                            crate::tr(ui, debian_update_i18n::Key::GUI_AI_SIGNED_BADGE),
+                            Tone::Ok,
+                            Some(Icon::Shield),
+                        );
                         }
                     });
                     widgets::label(
@@ -353,7 +361,7 @@ fn show_appimage_card(
                             Size::Small,
                         )
                         .on_hover_text(
-                            "Check and stage an update for this AppImage using its verified HTTPS metadata.",
+                            "Check for a newer version of this AppImage",
                         );
                         help_card::attach(
                             &resp,
@@ -378,7 +386,7 @@ fn show_appimage_card(
                             Size::Small,
                         )
                         .on_hover_text(
-                            "Non-destructively adopt this AppImage into debian-update management without deleting the original file.",
+                            "Manage updates for this AppImage without moving the original file",
                         );
                         help_card::attach(
                             &resp,

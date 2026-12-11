@@ -6,12 +6,16 @@
 //! read-only: interactive controls return [`NvidiaPageAction`] intent values
 //! and never execute shell commands. Every colour comes from [`theme::Tokens`].
 
+use debian_update_core::distro::DistroProfile;
 use debian_update_core::nvidia::{
     DkmsKernelAction, DkmsKernelMatrix, DkmsMatrixEntry, KernelModulePlan, KernelTopology,
     ModuleSource, MultiarchStatus, NVIDIA_INSTALL_OPEN, NvidiaDriverOffer, NvidiaHardware,
     NvidiaOneClickPlan, NvidiaOneClickStage, RustGuardDriverAdvice, TrinityReport, TrinityVerdict,
 };
 use debian_update_core::secureboot::{MokState, SecureBoot};
+use debian_update_core::shield::{
+    self, CachyosNvidiaMasterApply, DebianNvidiaApply, ShieldVerdict,
+};
 use eframe::egui::Ui;
 
 use super::{body, head};
@@ -44,18 +48,24 @@ pub struct NvidiaPageModel {
 
 /// Renders the read-only NVIDIA Driver page.
 pub fn show_nvidia_page(ui: &mut Ui, model: &NvidiaPageModel) -> NvidiaPageAction {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let t = theme::tokens_of(ui);
     let mut action = NvidiaPageAction::None;
 
     head(
         ui,
-        "NVIDIA driver",
-        Some(
-            "Inspect NVIDIA graphics hardware, 32-bit runtime libraries, and driver version coherence across installed kernels.",
-        ),
+        i18n.get(Key::GUI_NV_TITLE),
+        Some(i18n.get(Key::GUI_NV_SUB_BASE)),
         |ui| {
-            if widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small)
-                .clicked()
+            if widgets::button(
+                ui,
+                i18n.get(Key::GUI_COMMON_REFRESH),
+                Some(Icon::Restart),
+                Kind::Ghost,
+                Size::Small,
+            )
+            .clicked()
             {
                 action = NvidiaPageAction::Refresh;
             }
@@ -68,13 +78,13 @@ pub fn show_nvidia_page(ui: &mut Ui, model: &NvidiaPageModel) -> NvidiaPageActio
                 ui.spacing_mut().item_spacing.y = space::XS;
                 widgets::label(
                     ui,
-                    "Standalone NVIDIA .run installer artifacts detected",
+                    i18n.get(Key::GUI_NV_RUN_DETECTED_TITLE),
                     Txt::Title,
                     t.text,
                 );
                 widgets::label(
                     ui,
-                    "Leftover files from NVIDIA's standalone .run installer (/usr/bin/nvidia-uninstall or /var/lib/nvidia) conflict with package management and block safe package-managed driver updates. Remove the standalone installation before running automated updates.",
+                    i18n.get(Key::GUI_NV_RUN_DETECTED_BODY),
                     Txt::Body,
                     t.text,
                 );
@@ -93,7 +103,11 @@ pub fn show_nvidia_page(ui: &mut Ui, model: &NvidiaPageModel) -> NvidiaPageActio
 }
 
 fn show_hardware_summary(ui: &mut Ui, hardware: &NvidiaHardware, t: &Tokens) {
-    widgets::section_cap(ui, "Hardware and kernel module", true);
+    widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_NV_HW_CAP),
+        true,
+    );
 
     let tile_tone = if hardware.run_installer_detected {
         Tone::Bad
@@ -275,7 +289,11 @@ fn source_badge(source: ModuleSource) -> (&'static str, Tone) {
 fn show_trinity_section(ui: &mut Ui, report: &TrinityReport, t: &Tokens) -> NvidiaPageAction {
     let mut action = NvidiaPageAction::None;
 
-    widgets::section_cap(ui, "Holy Trinity coherence", false);
+    widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_NV_TRINITY_CAP),
+        false,
+    );
 
     let (tone, icon, title, badge_text) = verdict_meta(&report.verdict);
     let is_issue = matches!(
@@ -395,14 +413,43 @@ fn show_trinity_section(ui: &mut Ui, report: &TrinityReport, t: &Tokens) -> Nvid
     }
 
     if !report.per_kernel.is_empty() {
-        widgets::section_cap(ui, "Per-kernel modules", false);
-        show_per_kernel_list(ui, &report.per_kernel, t);
+        widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_NV_PER_KERNEL_CAP),
+        false,
+    );
+        show_per_kernel_list(ui, &report.per_kernel, None, t);
     }
 
     action
 }
 
-fn show_per_kernel_list(ui: &mut Ui, plans: &[KernelModulePlan], t: &Tokens) {
+fn stock_distro_badge_label(profile: Option<&DistroProfile>) -> String {
+    match profile {
+        Some(p) => format!("Stock {}", p.kind.display_name()),
+        None => "Stock Debian".to_owned(),
+    }
+}
+
+fn topology_badge_label(topo: KernelTopology, profile: Option<&DistroProfile>) -> String {
+    match profile {
+        Some(p) => match topo {
+            KernelTopology::NoKernels => "No kernels".to_owned(),
+            KernelTopology::StandaloneDebian => format!("Standalone {}", p.kind.display_name()),
+            KernelTopology::CachyOsOnly => "CachyOS".to_owned(),
+            KernelTopology::Hybrid => format!("Hybrid {} + CachyOS", p.kind.display_name()),
+        },
+        None => topo.display_label().to_owned(),
+    }
+}
+
+fn show_per_kernel_list(
+    ui: &mut Ui,
+    plans: &[KernelModulePlan],
+    profile: Option<&DistroProfile>,
+    t: &Tokens,
+) {
+    let stock_label = stock_distro_badge_label(profile);
     widgets::list(ui, false, |ui| {
         for (idx, plan) in plans.iter().enumerate() {
             widgets::row(
@@ -428,7 +475,7 @@ fn show_per_kernel_list(ui: &mut Ui, plans: &[KernelModulePlan], t: &Tokens) {
                             if plan.is_cachyos {
                                 widgets::badge(ui, "CachyOS", Tone::Info, None);
                             } else {
-                                widgets::badge(ui, "Stock Debian", Tone::Neutral, None);
+                                widgets::badge(ui, &stock_label, Tone::Neutral, None);
                             }
                             let (src_text, src_tone) = source_badge(plan.required_source);
                             widgets::badge(ui, src_text, src_tone, None);
@@ -516,24 +563,39 @@ pub fn show_nvidia_page_full(
     model: &NvidiaFullModel,
     state: &mut NvidiaFullState,
 ) -> NvidiaFullAction {
+    show_nvidia_page_full_with_profile(ui, model, state, None)
+}
+
+/// Renders the full NVIDIA Driver page with [`DistroProfile`] RustGuard gating.
+pub fn show_nvidia_page_full_with_profile(
+    ui: &mut Ui,
+    model: &NvidiaFullModel,
+    state: &mut NvidiaFullState,
+    profile: Option<&DistroProfile>,
+) -> NvidiaFullAction {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let t = theme::tokens_of(ui);
     let mut action = NvidiaFullAction::None;
 
     head(
         ui,
-        "NVIDIA driver",
-        Some(
-            "RustGuard hardware-approved NVIDIA driver, per-kernel module readiness, and Secure Boot MOK signing.",
-        ),
+        i18n.get(Key::GUI_NV_TITLE),
+        Some(i18n.get(Key::GUI_NV_SUB_FULL)),
         |ui| {
-            let refresh =
-                widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small);
+            let refresh = widgets::button(
+                ui,
+                i18n.get(Key::GUI_COMMON_REFRESH),
+                Some(Icon::Restart),
+                Kind::Ghost,
+                Size::Small,
+            );
             help_card::attach(
                 &refresh,
                 &HelpCardSpec {
                     title: "Refresh NVIDIA probe".to_owned(),
                     plain_summary: "Re-checks PCI NVIDIA GPUs, installed userspace and kernel module versions, 32-bit gaming libraries, and Secure Boot MOK state.".to_owned(),
-                    badges: vec!["Read-only".to_owned()],
+                    badges: vec![i18n.get(Key::GUI_COMMON_READ_ONLY).to_owned()],
                     tech_detail: None,
                     related_command: Some("nvidia-smi".to_owned()),
                 },
@@ -550,7 +612,7 @@ pub fn show_nvidia_page_full(
                 ui.spacing_mut().item_spacing.y = space::XS;
                 widgets::label(
                     ui,
-                    "Standalone NVIDIA .run installer artifacts detected",
+                    i18n.get(Key::GUI_NV_RUN_DETECTED_TITLE),
                     Txt::Title,
                     t.text,
                 );
@@ -564,7 +626,76 @@ pub fn show_nvidia_page_full(
         }
 
         let topology = model.dkms_matrix.as_ref().map(|m| m.topology);
-        show_rustguard_offer_section(ui, &model.advice, &model.base.trinity, topology, &t);
+        show_rustguard_offer_section(
+            ui,
+            &model.advice,
+            &model.base.trinity,
+            topology,
+            profile,
+            &t,
+        );
+
+        let cachyos_master_verdict = profile.map(shield::evaluate_shield::<CachyosNvidiaMasterApply>);
+        let debian_nvidia_verdict = profile.map(shield::evaluate_shield::<DebianNvidiaApply>);
+        let cachyos_master_blocked = cachyos_master_verdict.as_ref().and_then(|v| match v {
+            ShieldVerdict::HardBlock {
+                reason,
+                recommended_alternative,
+                ..
+            } => Some((reason.clone(), *recommended_alternative)),
+            ShieldVerdict::Hide { reason } => Some((reason.clone(), None)),
+            _ => None,
+        });
+
+        if let Some((reason, alt)) = cachyos_master_blocked.as_ref() {
+            widgets::notice(ui, Tone::Info, Icon::Shield, |ui| {
+                ui.spacing_mut().item_spacing.y = space::XS;
+                widgets::label(
+                    ui,
+                    "NVIDIA driver mutations blocked by RustGuard",
+                    Txt::Title,
+                    t.text,
+                );
+                widgets::label(ui, reason, Txt::Body, t.text_muted);
+                if let Some(alt_text) = alt {
+                    widgets::label(
+                        ui,
+                        format!("Recommended native path: {alt_text}"),
+                        Txt::Small,
+                        t.text_muted,
+                    );
+                }
+            });
+        } else if let Some(p) = profile
+            && p.kind.is_ubuntu_family()
+            && let Some(ShieldVerdict::HardBlock {
+                block_code: "ubuntu-nvidia-lock",
+                reason,
+                ..
+            }) = debian_nvidia_verdict.as_ref()
+        {
+            widgets::card(ui, widgets::pad(), radius::LG, |ui| {
+                ui.spacing_mut().item_spacing.y = space::XS;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::MD;
+                    widgets::label_line(
+                        ui,
+                        "CachyOS NVIDIA Master active policy",
+                        Txt::Title,
+                        t.text,
+                    );
+                    widgets::badge(ui, "ubuntu-nvidia-lock", Tone::Neutral, Some(Icon::Lock));
+                    widgets::badge(ui, "CachyOS Master enabled", Tone::Ok, Some(Icon::Check));
+                });
+                widgets::label(ui, reason, Txt::Small, t.text_muted);
+                widgets::label(
+                    ui,
+                    "CachyOS NVIDIA Master replaces ubuntu-drivers / nvidia-driver-* cleanly with a managed APT pin and DKMS fallback for Ubuntu kernels.",
+                    Txt::Small,
+                    t.text_muted,
+                );
+            });
+        }
 
         if let Some(plan) = model.one_click.as_ref() {
             let needs_apply = !matches!(model.base.trinity.verdict, TrinityVerdict::Coherent)
@@ -574,7 +705,13 @@ pub fn show_nvidia_page_full(
                     .is_some_and(|m| !m.dkms_build_kernels.is_empty() || !m.ready)
                 || !plan.dkms_modules_needing_sign.is_empty();
 
-            if let Some(a) = show_one_click_and_mok_section(ui, plan, needs_apply, &t) {
+            if let Some(a) = show_one_click_and_mok_section(
+                ui,
+                plan,
+                needs_apply,
+                cachyos_master_blocked.as_ref().map(|(r, _)| r.as_str()),
+                &t,
+            ) {
                 action = a;
             }
         }
@@ -596,11 +733,11 @@ pub fn show_nvidia_page_full(
         if let Some(matrix) = model.dkms_matrix.as_ref()
             && !matrix.ready
         {
-            widgets::section_cap(ui, "Per-kernel module status", false);
-            show_dkms_matrix_list(ui, &matrix.entries, &t);
+            widgets::section_cap(ui, i18n.get(Key::GUI_NV_PER_KERNEL_STATUS_CAP), false);
+            show_dkms_matrix_list(ui, &matrix.entries, profile, &t);
         }
 
-        let exp = widgets::expander(ui, "Details", state.details_open);
+        let exp = widgets::expander(ui, i18n.get(Key::GUI_COMMON_DETAILS), state.details_open);
         help_card::attach(
             &exp,
             &HelpCardSpec {
@@ -619,11 +756,15 @@ pub fn show_nvidia_page_full(
             show_hardware_summary(ui, &model.base.hardware, &t);
             show_multiarch_section(ui, &model.base.hardware, model.base.multiarch.as_ref(), &t);
             if let Some(matrix) = model.dkms_matrix.as_ref() {
-                widgets::section_cap(ui, "Selective DKMS and prebuilt kernel matrix", false);
-                show_dkms_matrix_list(ui, &matrix.entries, &t);
+                widgets::section_cap(ui, i18n.get(Key::GUI_NV_MATRIX_CAP), false);
+                show_dkms_matrix_list(ui, &matrix.entries, profile, &t);
             } else if !model.base.trinity.per_kernel.is_empty() {
-                widgets::section_cap(ui, "Per-kernel modules", false);
-                show_per_kernel_list(ui, &model.base.trinity.per_kernel, &t);
+                widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_NV_PER_KERNEL_CAP),
+        false,
+    );
+                show_per_kernel_list(ui, &model.base.trinity.per_kernel, profile, &t);
             }
             if let Some(plan) = model.one_click.as_ref() {
                 show_mok_and_steps_details(ui, plan, &t);
@@ -639,6 +780,7 @@ fn show_rustguard_offer_section(
     advice: &RustGuardDriverAdvice,
     trinity: &TrinityReport,
     topology: Option<KernelTopology>,
+    profile: Option<&DistroProfile>,
     t: &Tokens,
 ) {
     match advice {
@@ -652,7 +794,12 @@ fn show_rustguard_offer_section(
                         widgets::tile(ui, Icon::Gpu, Tone::Neutral, true, size::TILE);
                     },
                     |ui| {
-                        widgets::label(ui, "No NVIDIA PCI graphics hardware", Txt::Label, t.text);
+                        widgets::label(
+                ui,
+                crate::tr(ui, debian_update_i18n::Key::GUI_NV_NO_GPU),
+                Txt::Label,
+                t.text,
+            );
                     },
                     |ui| {
                         widgets::badge(ui, "Not present", Tone::Neutral, None);
@@ -693,7 +840,7 @@ fn show_rustguard_offer_section(
             });
         }
         RustGuardDriverAdvice::Offer { offer, .. } => {
-            show_approved_offer_row(ui, offer, trinity, topology, t);
+            show_approved_offer_row(ui, offer, trinity, topology, profile, t);
         }
     }
 }
@@ -703,6 +850,7 @@ fn show_approved_offer_row(
     offer: &NvidiaDriverOffer,
     trinity: &TrinityReport,
     topology: Option<KernelTopology>,
+    profile: Option<&DistroProfile>,
     t: &Tokens,
 ) {
     let (tone, icon, _, verdict_badge) = verdict_meta(&trinity.verdict);
@@ -730,7 +878,8 @@ fn show_approved_offer_row(
                     if let Some(topo) = topology
                         && topo != KernelTopology::NoKernels
                     {
-                        widgets::badge(ui, topo.display_label(), Tone::Info, None);
+                        let topo_label = topology_badge_label(topo, profile);
+                        widgets::badge(ui, &topo_label, Tone::Info, None);
                     }
                     if offer.oldest_card_wins {
                         widgets::badge(ui, "Oldest card wins", Tone::Warn, None);
@@ -748,9 +897,11 @@ fn show_one_click_and_mok_section(
     ui: &mut Ui,
     plan: &NvidiaOneClickPlan,
     needs_apply: bool,
+    distro_blocked_reason: Option<&str>,
     t: &Tokens,
 ) -> Option<NvidiaFullAction> {
     let mut triggered = None;
+    let action_allowed = plan.gate_open && distro_blocked_reason.is_none();
 
     match &plan.stage {
         NvidiaOneClickStage::Blocked { reason } => {
@@ -788,7 +939,7 @@ fn show_one_click_and_mok_section(
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = space::MD;
-                    ui.add_enabled_ui(plan.gate_open, |ui| {
+                    ui.add_enabled_ui(action_allowed, |ui| {
                         let resp = widgets::button(
                             ui,
                             "Enroll MOK",
@@ -797,7 +948,9 @@ fn show_one_click_and_mok_section(
                             Size::Normal,
                         )
                         .on_disabled_hover_text(
-                            "MOK enrollment is currently read-only pending real-hardware verification.",
+                            distro_blocked_reason.unwrap_or(
+                                "MOK enrollment is currently read-only pending real-hardware verification.",
+                            ),
                         );
                         help_card::attach(
                             &resp,
@@ -866,7 +1019,7 @@ fn show_one_click_and_mok_section(
                 );
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = space::MD;
-                    ui.add_enabled_ui(plan.gate_open, |ui| {
+                    ui.add_enabled_ui(action_allowed, |ui| {
                         let resp = widgets::button(
                             ui,
                             "Apply",
@@ -875,7 +1028,9 @@ fn show_one_click_and_mok_section(
                             Size::Normal,
                         )
                         .on_disabled_hover_text(
-                            "NVIDIA driver installation is currently read-only pending real-hardware verification.",
+                            distro_blocked_reason.unwrap_or(
+                                "NVIDIA driver installation is currently read-only pending real-hardware verification.",
+                            ),
                         );
                         help_card::attach(
                             &resp,
@@ -913,10 +1068,16 @@ fn dkms_action_badge(action: &DkmsKernelAction) -> (&'static str, Tone) {
     }
 }
 
-fn show_dkms_matrix_list(ui: &mut Ui, entries: &[DkmsMatrixEntry], t: &Tokens) {
+fn show_dkms_matrix_list(
+    ui: &mut Ui,
+    entries: &[DkmsMatrixEntry],
+    profile: Option<&DistroProfile>,
+    t: &Tokens,
+) {
     if entries.is_empty() {
         return;
     }
+    let stock_label = stock_distro_badge_label(profile);
     widgets::list(ui, false, |ui| {
         for (idx, entry) in entries.iter().enumerate() {
             let (action_label, action_tone) = dkms_action_badge(&entry.action);
@@ -941,7 +1102,7 @@ fn show_dkms_matrix_list(ui: &mut Ui, entries: &[DkmsMatrixEntry], t: &Tokens) {
                             if entry.is_cachyos {
                                 widgets::badge(ui, "CachyOS", Tone::Info, None);
                             } else {
-                                widgets::badge(ui, "Stock Debian", Tone::Neutral, None);
+                                widgets::badge(ui, &stock_label, Tone::Neutral, None);
                             }
                             if entry.is_rc {
                                 widgets::badge(ui, "RC", Tone::Warn, None);
@@ -1549,6 +1710,247 @@ mod tests {
         assert!(
             h_legacy
                 .query_by_role_and_label(Role::Button, "Apply")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn nvidia_page_allows_cachyos_master_on_ubuntu_noble_and_blocks_popos() {
+        use debian_update_core::cachyos::CpuLevel;
+        use debian_update_core::kernel::KernelRelease;
+        use debian_update_core::nvidia::{
+            KernelDkmsObservation, NvidiaOneClickInput, PciNvidiaGpu, advise_driver_for_hardware,
+            classify_pci_device_id, plan_dkms_kernel_matrix, plan_nvidia_one_click_flow,
+        };
+        use debian_update_core::runner::{Cmd, CommandRunner, Output};
+        use debian_update_core::sysroot::SysRoot;
+        use debian_update_core::testkit::TempDir;
+        use std::io;
+        use std::path::PathBuf;
+
+        struct NoopRunner;
+        impl CommandRunner for NoopRunner {
+            fn run(&self, _cmd: &Cmd) -> io::Result<Output> {
+                Err(io::Error::new(io::ErrorKind::NotFound, "unused"))
+            }
+        }
+
+        let gtx1080 = PciNvidiaGpu {
+            slot: "0000:01:00.0".to_owned(),
+            device_id: 0x1b80,
+            generation: classify_pci_device_id(0x1b80),
+        };
+        let obs = vec![KernelDkmsObservation {
+            kernel: KernelRelease::parse("6.8.0-45-generic").expect("kernel"),
+            headers_present: true,
+            prebuilt_module_version: None,
+            cachyos_ships_prebuilt: false,
+            dkms_built_version: None,
+        }];
+        let matrix = plan_dkms_kernel_matrix("580.196.07", &obs).expect("matrix");
+        let empty_root = SysRoot::at(PathBuf::from("/nonexistent-test-root"));
+        let plan = plan_nvidia_one_click_flow(
+            &empty_root,
+            &NoopRunner,
+            &NvidiaOneClickInput {
+                hardware: NvidiaHardware {
+                    pci_gpu_present: true,
+                    ..NvidiaHardware::default()
+                },
+                pci_gpus: vec![gtx1080.clone()],
+                cpu_level: CpuLevel::V3,
+                driver_version: "580.196.07".to_owned(),
+                kernels: obs,
+                include_i386: false,
+                allow_legacy_470xx: false,
+                secure_boot: SecureBoot::Disabled,
+                mok_state: MokState::Enrolled,
+                mok_keypair: None,
+                dkms_available: true,
+                enrolled_mok_cns: None,
+                manifest_path: PathBuf::from("/var/cache/debian-update/nvidia.json"),
+                manifest_sha256: "a".repeat(64),
+            },
+        );
+        let model = NvidiaFullModel {
+            base: NvidiaPageModel {
+                hardware: NvidiaHardware {
+                    pci_gpu_present: true,
+                    ..NvidiaHardware::default()
+                },
+                multiarch: None,
+                trinity: TrinityReport {
+                    verdict: TrinityVerdict::WaitForModules {
+                        missing_kernels: vec!["6.8.0-45-generic".to_owned()],
+                    },
+                    userspace_version: Some("580.196.07".to_owned()),
+                    per_kernel: Vec::new(),
+                    summary: "Waiting for DKMS module.".to_owned(),
+                },
+            },
+            advice: advise_driver_for_hardware(&[gtx1080]),
+            dkms_matrix: Some(matrix),
+            one_click: Some(plan),
+        };
+
+        let noble_tmp = TempDir::new("nv-noble").expect("tmp");
+        let noble_root = SysRoot::at(noble_tmp.path());
+        std::fs::create_dir_all(noble_root.path("/etc")).expect("mkdir");
+        std::fs::write(
+            noble_root.path("/etc/os-release"),
+            "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n",
+        )
+        .expect("os-release");
+        let noble_profile = DistroProfile::detect(&noble_root);
+        let model_noble = model.clone();
+        let mut h_noble = Harness::builder()
+            .with_size([960.0, 1100.0])
+            .build_ui(move |ui| {
+                let mut state = NvidiaFullState {
+                    details_open: true,
+                    ..NvidiaFullState::default()
+                };
+                let _ = show_nvidia_page_full_with_profile(
+                    ui,
+                    &model_noble,
+                    &mut state,
+                    Some(&noble_profile),
+                );
+            });
+        h_noble.run();
+        assert_all_controls_named(&h_noble);
+        assert!(
+            h_noble
+                .query_by_role_and_label(Role::Label, "CachyOS Master enabled")
+                .is_some()
+        );
+        let apply_btn = h_noble
+            .query_by_role_and_label(Role::Button, "Apply")
+            .expect("Apply button");
+        assert!(!apply_btn.accesskit_node().is_disabled());
+
+        let pop_tmp = TempDir::new("nv-popos").expect("tmp");
+        let pop_root = SysRoot::at(pop_tmp.path());
+        std::fs::create_dir_all(pop_root.path("/etc/kernelstub")).expect("mkdir");
+        std::fs::write(
+            pop_root.path("/etc/os-release"),
+            "ID=pop\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\nPRETTY_NAME=\"Pop!_OS 24.04 LTS\"\n",
+        )
+        .expect("os-release");
+        std::fs::write(pop_root.path("/etc/kernelstub/configuration"), "{}").expect("cfg");
+        let pop_profile = DistroProfile::detect(&pop_root);
+        let mut h_pop = Harness::builder()
+            .with_size([960.0, 1100.0])
+            .build_ui(move |ui| {
+                let mut state = NvidiaFullState {
+                    details_open: true,
+                    ..NvidiaFullState::default()
+                };
+                let _ = show_nvidia_page_full_with_profile(
+                    ui,
+                    &model,
+                    &mut state,
+                    Some(&pop_profile),
+                );
+            });
+        h_pop.run();
+        assert_all_controls_named(&h_pop);
+        let pop_apply = h_pop
+            .query_by_role_and_label(Role::Button, "Apply")
+            .expect("Apply button");
+        assert!(pop_apply.accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn nvidia_page_uses_kubuntu_stock_and_standalone_labels() {
+        use debian_update_core::kernel::KernelRelease;
+        use debian_update_core::nvidia::{
+            KernelDkmsObservation, PciNvidiaGpu, advise_driver_for_hardware,
+            classify_pci_device_id, plan_dkms_kernel_matrix,
+        };
+        use debian_update_core::sysroot::SysRoot;
+        use debian_update_core::testkit::TempDir;
+
+        let kubuntu_tmp = TempDir::new("nv-kubuntu").expect("tmp");
+        let kubuntu_root = SysRoot::at(kubuntu_tmp.path());
+        std::fs::create_dir_all(kubuntu_root.path("/etc")).expect("mkdir");
+        std::fs::create_dir_all(kubuntu_root.path("/var/lib/dpkg")).expect("mkdir dpkg");
+        std::fs::write(
+            kubuntu_root.path("/etc/os-release"),
+            "ID=ubuntu\nVERSION_ID=\"26.10\"\nVERSION_CODENAME=stonking\nPRETTY_NAME=\"Ubuntu 26.10\"\n",
+        )
+        .expect("os-release");
+        std::fs::write(
+            kubuntu_root.path("/var/lib/dpkg/status"),
+            "Package: kubuntu-desktop\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.0\n\n",
+        )
+        .expect("status");
+        let kubuntu_profile = DistroProfile::detect(&kubuntu_root);
+
+        let gtx1080 = PciNvidiaGpu {
+            slot: "0000:01:00.0".to_owned(),
+            device_id: 0x1b80,
+            generation: classify_pci_device_id(0x1b80),
+        };
+        let obs = vec![KernelDkmsObservation {
+            kernel: KernelRelease::parse("7.3.0-11-generic").expect("kernel"),
+            headers_present: true,
+            prebuilt_module_version: None,
+            cachyos_ships_prebuilt: false,
+            dkms_built_version: None,
+        }];
+        let matrix = plan_dkms_kernel_matrix("580.196.07", &obs).expect("matrix");
+        let model = NvidiaFullModel {
+            base: NvidiaPageModel {
+                hardware: NvidiaHardware {
+                    pci_gpu_present: true,
+                    ..NvidiaHardware::default()
+                },
+                multiarch: None,
+                trinity: TrinityReport {
+                    verdict: TrinityVerdict::WaitForModules {
+                        missing_kernels: vec!["7.3.0-11-generic".to_owned()],
+                    },
+                    userspace_version: Some("580.196.07".to_owned()),
+                    per_kernel: Vec::new(),
+                    summary: "Waiting for DKMS module.".to_owned(),
+                },
+            },
+            advice: advise_driver_for_hardware(&[gtx1080]),
+            dkms_matrix: Some(matrix),
+            one_click: None,
+        };
+
+        let mut h = Harness::builder()
+            .with_size([960.0, 1100.0])
+            .build_ui(move |ui| {
+                let mut state = NvidiaFullState {
+                    details_open: true,
+                    ..NvidiaFullState::default()
+                };
+                let _ = show_nvidia_page_full_with_profile(
+                    ui,
+                    &model,
+                    &mut state,
+                    Some(&kubuntu_profile),
+                );
+            });
+        h.run();
+        assert_all_controls_named(&h);
+        assert!(
+            h.query_by_role_and_label(Role::Label, "Standalone Kubuntu")
+                .is_some()
+        );
+        assert!(
+            h.query_by_role_and_label(Role::Label, "Stock Kubuntu")
+                .is_some()
+        );
+        assert!(
+            h.query_by_role_and_label(Role::Label, "Standalone Debian")
+                .is_none()
+        );
+        assert!(
+            h.query_by_role_and_label(Role::Label, "Stock Debian")
                 .is_none()
         );
     }

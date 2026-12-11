@@ -79,24 +79,28 @@ fn help_spec(
     }
 }
 
-fn tx_status_badge(status: TxStatus) -> (&'static str, Tone, Option<Icon>) {
+fn tx_status_badge(ui: &Ui, status: TxStatus) -> (&'static str, Tone, Option<Icon>) {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     match status {
-        TxStatus::Succeeded => ("Succeeded", Tone::Ok, Some(Icon::Check)),
-        TxStatus::Running => ("Running", Tone::Info, Some(Icon::Hourglass)),
-        TxStatus::Planned => ("Planned", Tone::Neutral, None),
-        TxStatus::Interrupted => ("Interrupted", Tone::Warn, Some(Icon::Info)),
-        TxStatus::Failed => ("Failed", Tone::Bad, Some(Icon::Info)),
+        TxStatus::Succeeded => (i18n.get(Key::GUI_TX_STATUS_SUCCEEDED), Tone::Ok, Some(Icon::Check)),
+        TxStatus::Running => (i18n.get(Key::GUI_TX_STATUS_RUNNING), Tone::Info, Some(Icon::Hourglass)),
+        TxStatus::Planned => (i18n.get(Key::GUI_TX_STATUS_PLANNED), Tone::Neutral, None),
+        TxStatus::Interrupted => (i18n.get(Key::GUI_TX_STATUS_INTERRUPTED), Tone::Warn, Some(Icon::Info)),
+        TxStatus::Failed => (i18n.get(Key::GUI_TX_STATUS_FAILED), Tone::Bad, Some(Icon::Info)),
     }
 }
 
-fn delta_kind_badge(kind: DeltaKind) -> (&'static str, Tone) {
+fn delta_kind_badge(ui: &Ui, kind: DeltaKind) -> (&'static str, Tone) {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     match kind {
-        DeltaKind::Upgrade => ("Upgrade", Tone::Info),
-        DeltaKind::Install => ("Install", Tone::Ok),
-        DeltaKind::Remove => ("Remove", Tone::Warn),
-        DeltaKind::Purge => ("Purge", Tone::Bad),
-        DeltaKind::Downgrade => ("Downgrade", Tone::Warn),
-        DeltaKind::Reinstall => ("Reinstall", Tone::Neutral),
+        DeltaKind::Upgrade => (i18n.get(Key::GUI_DELTA_UPGRADE), Tone::Info),
+        DeltaKind::Install => (i18n.get(Key::GUI_DELTA_INSTALL), Tone::Ok),
+        DeltaKind::Remove => (i18n.get(Key::GUI_DELTA_REMOVE), Tone::Warn),
+        DeltaKind::Purge => (i18n.get(Key::GUI_DELTA_PURGE), Tone::Bad),
+        DeltaKind::Downgrade => (i18n.get(Key::GUI_DELTA_DOWNGRADE), Tone::Warn),
+        DeltaKind::Reinstall => (i18n.get(Key::GUI_DELTA_REINSTALL), Tone::Neutral),
     }
 }
 
@@ -111,6 +115,8 @@ fn format_delta_version(delta: &PackageDelta) -> String {
 }
 
 fn render_snapper_status_card(ui: &mut Ui, model: &SnapshotsPageModel, t: &Tokens) {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let snapper_ready = model.snapper_configured || !model.snapshots.is_empty();
     let (badge_label, badge_tone, badge_icon, summary) = if model.apt_hook_present && snapper_ready {
         let path = model
@@ -118,12 +124,10 @@ fn render_snapper_status_card(ui: &mut Ui, model: &SnapshotsPageModel, t: &Token
             .as_deref()
             .unwrap_or("/etc/apt/apt.conf.d/80snapper");
         (
-            "80snapper active",
+            i18n.get(Key::GUI_HUB_STATUS_SNAPPER_ACTIVE),
             Tone::Ok,
             Some(Icon::Check),
-            format!(
-                "Automatic APT pre/post snapshots are handled by {path}. No duplicate snapshots are created."
-            ),
+            i18n.fmt(Key::GUI_SNAP_HOOK_ACTIVE_DESC, &[("path", &path)]),
         )
     } else if model.apt_hook_present {
         let path = model
@@ -131,31 +135,28 @@ fn render_snapper_status_card(ui: &mut Ui, model: &SnapshotsPageModel, t: &Token
             .as_deref()
             .unwrap_or("/etc/apt/apt.conf.d/80snapper");
         (
-            "Snapper unconfigured",
+            i18n.get(Key::GUI_SNAP_UNCONFIGURED),
             Tone::Neutral,
             None,
-            format!(
-                "The APT hook ({path}) is installed, but /etc/snapper/configs/root is not configured yet, so automatic APT snapshots are inactive."
-            ),
+            i18n.fmt(Key::GUI_SNAP_UNCONFIGURED_DESC, &[("path", &path)]),
         )
     } else if model.snapper_configured {
         (
-            "Snapper configured",
+            i18n.get(Key::GUI_SNAP_CONFIGURED),
             Tone::Info,
             Some(Icon::Layers),
-            "Snapper root configuration is present, but no 80snapper APT hook was detected."
-                .to_owned(),
+            i18n.get(Key::GUI_SNAP_CONFIGURED_DESC).to_owned(),
         )
     } else {
         let fs_desc = match model.root_fs.as_deref() {
-            Some(fs) if !fs.is_empty() => format!("Root filesystem is {fs}."),
-            _ => "No Snapper root configuration or APT snapshot hook was detected.".to_owned(),
+            Some(fs) if !fs.is_empty() => i18n.fmt(Key::GUI_SNAP_ROOT_FS, &[("fs", &fs)]),
+            _ => i18n.get(Key::GUI_SNAP_NO_CONFIG).to_owned(),
         };
         (
-            "No snapshots",
+            i18n.get(Key::GUI_SNAP_NONE_BADGE),
             Tone::Neutral,
             None,
-            format!("{fs_desc} APT package history is still recorded below."),
+            i18n.fmt(Key::GUI_SNAP_HISTORY_STILL, &[("prefix", &fs_desc)]),
         )
     };
 
@@ -173,7 +174,7 @@ fn render_snapper_status_card(ui: &mut Ui, model: &SnapshotsPageModel, t: &Token
                 }
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = space::XS;
-                    widgets::label(ui, "Snapper & Btrfs status", Txt::Title, t.text);
+                    widgets::label(ui, i18n.get(Key::GUI_SNAP_SNAPPER_STATUS), Txt::Title, t.text);
                     widgets::label(ui, summary, Txt::Body, t.text_muted);
                 });
             });
@@ -188,12 +189,14 @@ fn render_snapper_status_card(ui: &mut Ui, model: &SnapshotsPageModel, t: &Token
 }
 
 fn render_snapshot_list(ui: &mut Ui, snapshots: &[SnapshotRow], t: &Tokens) {
-    widgets::section_cap(ui, "System snapshots", false);
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
+    widgets::section_cap(ui, i18n.get(Key::GUI_SNAP_LIST_CAP), false);
     if snapshots.is_empty() {
         widgets::card(ui, widgets::pad(), radius::LG, |ui| {
             widgets::label(
                 ui,
-                "No Snapper snapshots are currently listed.",
+                i18n.get(Key::GUI_SNAP_LIST_EMPTY),
                 Txt::Body,
                 t.text_muted,
             );
@@ -206,7 +209,7 @@ fn render_snapshot_list(ui: &mut Ui, snapshots: &[SnapshotRow], t: &Tokens) {
             ui.push_id(("snapshot-row", idx, snap.number), |ui| {
                 let num_label = format!("#{}", snap.number);
                 let title = if snap.description.trim().is_empty() {
-                    format!("Snapshot #{num}", num = snap.number)
+                    i18n.fmt(Key::GUI_SNAP_ITEM_DEFAULT, &[("num", &snap.number)])
                 } else {
                     snap.description.clone()
                 };
@@ -242,12 +245,14 @@ fn render_snapshot_list(ui: &mut Ui, snapshots: &[SnapshotRow], t: &Tokens) {
 }
 
 fn render_transactions(ui: &mut Ui, transactions: &[TransactionRecord], t: &Tokens) {
-    widgets::section_cap(ui, "APT transaction history", false);
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
+    widgets::section_cap(ui, i18n.get(Key::GUI_SNAP_TX_CAP), false);
     if transactions.is_empty() {
         widgets::card(ui, widgets::pad(), radius::LG, |ui| {
             widgets::label(
                 ui,
-                "No APT transactions have been recorded yet.",
+                i18n.get(Key::GUI_SNAP_TX_EMPTY),
                 Txt::Body,
                 t.text_muted,
             );
@@ -258,16 +263,16 @@ fn render_transactions(ui: &mut Ui, transactions: &[TransactionRecord], t: &Toke
     widgets::list(ui, false, |ui| {
         for (idx, tx) in transactions.iter().enumerate() {
             ui.push_id(("tx-row", idx, &tx.id), |ui| {
-                let (status_label, status_tone, status_icon) = tx_status_badge(tx.status);
+                let (status_label, status_tone, status_icon) = tx_status_badge(ui, tx.status);
                 let tile_tone = match status_tone {
                     Tone::Warn | Tone::Bad => status_tone,
                     _ => Tone::Neutral,
                 };
                 let delta_count = tx.deltas.len();
                 let count_text = if delta_count == 1 {
-                    "1 package changed".to_owned()
+                    i18n.get(Key::GUI_SNAP_TX_ONE_CHANGE).to_owned()
                 } else {
-                    format!("{delta_count} packages changed")
+                    i18n.fmt(Key::GUI_SNAP_TX_MANY_CHANGES, &[("count", &delta_count)])
                 };
                 let mut sub_parts = vec![tx.started_utc.clone(), count_text];
                 if !tx.snapshot_note.trim().is_empty() {
@@ -287,7 +292,7 @@ fn render_transactions(ui: &mut Ui, transactions: &[TransactionRecord], t: &Toke
                             ui.spacing_mut().item_spacing.y = space::XS;
                             widgets::label(
                                 ui,
-                                format!("Transaction {}", tx.id),
+                                i18n.fmt(Key::GUI_SNAP_TX_TITLE, &[("id", &tx.id)]),
                                 Txt::Label,
                                 t.text,
                             );
@@ -296,8 +301,10 @@ fn render_transactions(ui: &mut Ui, transactions: &[TransactionRecord], t: &Toke
                             if !tx.deltas.is_empty() {
                                 let exp_id = Id::unique(("snapshots-tx-deltas", idx, &tx.id));
                                 let open = tx_open(ui, exp_id);
-                                let exp_label =
-                                    format!("Package changes ({}, {})", tx.id, tx.deltas.len());
+                                let exp_label = i18n.fmt(
+                                    Key::GUI_SNAP_TX_EXPANDER,
+                                    &[("id", &tx.id), ("count", &tx.deltas.len())],
+                                );
                                 if widgets::expander(ui, &exp_label, open).clicked() {
                                     toggle_tx(ui, exp_id, open);
                                 }
@@ -305,7 +312,8 @@ fn render_transactions(ui: &mut Ui, transactions: &[TransactionRecord], t: &Toke
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = space::XS;
                                         for delta in &tx.deltas {
-                                            let (k_label, k_tone) = delta_kind_badge(delta.kind);
+                                            let (k_label, k_tone) =
+                                                delta_kind_badge(ui, delta.kind);
                                             let pkg_name = match &delta.arch {
                                                 Some(arch) if !arch.is_empty() => {
                                                     format!("{}:{arch}", delta.name)
@@ -350,10 +358,22 @@ pub fn show_snapshots_view(ui: &mut Ui, model: &SnapshotsPageModel) -> Snapshots
 
     ui.spacing_mut().item_spacing.y = space::LG;
 
+    let i18n = crate::i18n_of(ui);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::MD;
-        widgets::label_line(ui, "Snapshots & History", Txt::Title, t.text);
-        let refresh = widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small);
+        widgets::label_line(
+            ui,
+            i18n.get(debian_update_i18n::Key::GUI_DOCTOR_TAB_SNAPSHOTS),
+            Txt::Title,
+            t.text,
+        );
+        let refresh = widgets::button(
+            ui,
+            i18n.get(debian_update_i18n::Key::GUI_COMMON_REFRESH),
+            Some(Icon::Restart),
+            Kind::Ghost,
+            Size::Small,
+        );
         help_card::attach(
             &refresh,
             &help_spec(

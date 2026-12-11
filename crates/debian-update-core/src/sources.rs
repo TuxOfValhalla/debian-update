@@ -8,8 +8,10 @@
 //!
 //! This module is strictly read-only and never modifies any file on disk.
 
+use crate::distro::{self, DistroKind, DistroProfile};
+use crate::plan;
 use crate::sysroot::SysRoot;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -137,8 +139,16 @@ pub struct SourcesReport {
     pub entries: Vec<SourceEntry>,
     /// All parse and diagnostic findings.
     pub findings: Vec<SourceFinding>,
-    /// Distinct recognized Debian suites found across enabled entries, sorted.
+    /// Distinct recognized distribution suites found across enabled entries, sorted.
     pub detected_debian_suites: Vec<String>,
+}
+
+impl SourcesReport {
+    /// Returns the distinct recognized distribution suites found across enabled entries.
+    #[must_use]
+    pub fn detected_suites(&self) -> &[String] {
+        &self.detected_debian_suites
+    }
 }
 
 /// Parses a legacy one-line APT `.list` file.
@@ -272,11 +282,47 @@ pub fn parse_deb822(path: &Path, content: &str) -> (Vec<SourceEntry>, Vec<Source
     (entries, findings)
 }
 
-/// Analyzes parsed [`SourceEntry`] values and combines them with any parse findings into a
-/// [`SourcesReport`].
+/// Analyzes parsed [`SourceEntry`] values under pure Debian rules and combines them with any
+/// parse findings into a [`SourcesReport`].
 ///
 /// Only enabled entries (`entry.enabled == true`) participate in active risk rules.
+/// For distribution-aware inspection, see [`analyze_for_distro`] and [`inspect`].
 pub fn analyze(entries: &[SourceEntry], parse_findings: Vec<SourceFinding>) -> SourcesReport {
+    analyze_for_distro_with_codename(entries, parse_findings, DistroKind::Debian, None)
+}
+
+/// Analyzes parsed [`SourceEntry`] values using distribution-aware two-way isolation rules for
+/// `distro`.
+///
+/// * On [`DistroKind::Debian`] (and [`DistroKind::UnknownDebianLike`]), pure Debian rules apply
+///   strictly and unchanged.
+/// * On Ubuntu, official Ubuntu flavors, Ubuntu-based Linux Mint, Pop!_OS, and Zorin OS, official
+///   Ubuntu/Mint/Pop!_OS archives and Launchpad PPAs are accepted cleanly, Debian's
+///   `non-free-firmware` component is NOT demanded, and foreign Debian or cross-distro archives
+///   are flagged as errors.
+/// * On MX Linux (`mx.list`) and LMDE (`official-package-repositories.list`), each distribution's
+///   official repositories are accepted alongside Debian while Ubuntu/PPAs remain hard errors.
+pub fn analyze_for_distro(
+    entries: &[SourceEntry],
+    parse_findings: Vec<SourceFinding>,
+    distro: DistroKind,
+) -> SourcesReport {
+    analyze_for_distro_with_codename(entries, parse_findings, distro, None)
+}
+
+/// Distro-aware variant of [`analyze_for_distro`] that also validates Launchpad PPA suite targets
+/// against `host_ubuntu_codename` (e.g. `"resolute"` or `"noble"`) when running on an
+/// Ubuntu-family host.
+pub fn analyze_for_distro_with_codename(
+    entries: &[SourceEntry],
+    parse_findings: Vec<SourceFinding>,
+    distro: DistroKind,
+    host_ubuntu_codename: Option<&str>,
+) -> SourcesReport {
+    if distro.is_ubuntu_family() {
+        return analyze_ubuntu_family(entries, parse_findings, distro, host_ubuntu_codename);
+    }
+
     let mut findings = parse_findings;
     let mut detected_suites = BTreeSet::new();
 
@@ -287,18 +333,21 @@ pub fn analyze(entries: &[SourceEntry], parse_findings: Vec<SourceFinding>) -> S
     let mut stable_suites_seen = BTreeSet::new();
     let mut testing_suites_seen = BTreeSet::new();
     let mut sid_suites_seen = BTreeSet::new();
+    let mut debian_deb_suites_by_path: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
 
     let mut has_official_debian_main = false;
     let mut has_official_debian_firmware = false;
 
     let mut legacy_paths = BTreeSet::new();
+    // `apt modernize-sources` is permitted ONLY on pure Debian (`AptModernizeSourcesWrite` in shield.rs).
+    let suppress_legacy_modernize = distro != DistroKind::Debian;
 
     for entry in entries {
         if !entry.enabled {
             continue;
         }
 
-        if entry.format == SourceFormat::OneLine {
+        if entry.format == SourceFormat::OneLine && !suppress_legacy_modernize {
             legacy_paths.insert(entry.path.clone());
         }
 
@@ -352,21 +401,39 @@ pub fn analyze(entries: &[SourceEntry], parse_findings: Vec<SourceFinding>) -> S
                         DebianSuiteFamily::Stable => {
                             if entry.has_deb() {
                                 has_stable_deb = true;
-                                stable_suites_seen.insert(lower);
+                                stable_suites_seen.insert(lower.clone());
+                                push_unique_suite(
+                                    debian_deb_suites_by_path
+                                        .entry(entry.path.clone())
+                                        .or_default(),
+                                    &lower,
+                                );
                             }
                         }
                         DebianSuiteFamily::Testing => {
                             has_testing_or_sid_any = true;
                             if entry.has_deb() {
                                 has_testing_deb = true;
-                                testing_suites_seen.insert(lower);
+                                testing_suites_seen.insert(lower.clone());
+                                push_unique_suite(
+                                    debian_deb_suites_by_path
+                                        .entry(entry.path.clone())
+                                        .or_default(),
+                                    &lower,
+                                );
                             }
                         }
                         DebianSuiteFamily::Sid => {
                             has_testing_or_sid_any = true;
                             if entry.has_deb() {
                                 has_sid_deb = true;
-                                sid_suites_seen.insert(lower);
+                                sid_suites_seen.insert(lower.clone());
+                                push_unique_suite(
+                                    debian_deb_suites_by_path
+                                        .entry(entry.path.clone())
+                                        .or_default(),
+                                    &lower,
+                                );
                             }
                         }
                         DebianSuiteFamily::Experimental | DebianSuiteFamily::Backports => {}
@@ -394,30 +461,7 @@ pub fn analyze(entries: &[SourceEntry], parse_findings: Vec<SourceFinding>) -> S
         }
 
         // Explicit insecure options.
-        if entry.has_explicit_insecure_option() {
-            let mut flags = Vec::new();
-            if entry.trusted {
-                flags.push("trusted=yes");
-            }
-            if entry.allow_insecure {
-                flags.push("allow-insecure=yes");
-            }
-            if entry.check_valid_until_disabled {
-                flags.push("check-valid-until=no");
-            }
-            findings.push(SourceFinding {
-                severity: FindingSeverity::Warning,
-                kind: FindingKind::InsecureRepo,
-                source_path: Some(entry.path.clone()),
-                summary: "A software source disables security checks for package verification."
-                    .to_string(),
-                detail: format!(
-                    "{}: insecure option(s): {}",
-                    entry.path.display(),
-                    flags.join(", ")
-                ),
-            });
-        }
+        push_insecure_option_finding(entry, &mut findings);
     }
 
     // Rule 1: MixedSuites (FrankenDebian Error, or testing + sid Warning).
@@ -425,22 +469,32 @@ pub fn analyze(entries: &[SourceEntry], parse_findings: Vec<SourceFinding>) -> S
         let mut combined: Vec<String> = stable_suites_seen.into_iter().collect();
         combined.extend(testing_suites_seen);
         combined.extend(sid_suites_seen);
+        let (source_path, sources_detail) = format_source_suite_map(&debian_deb_suites_by_path);
         findings.push(SourceFinding {
             severity: FindingSeverity::Error,
             kind: FindingKind::MixedSuites,
-            source_path: None,
+            source_path,
             summary: "Your system mixes Debian stable with testing or unstable repositories, which can break updates.".to_string(),
-            detail: format!("Enabled Debian binary suites: {}", combined.join(", ")),
+            detail: format!(
+                "Enabled Debian binary suites: {} — {}",
+                combined.join(", "),
+                sources_detail
+            ),
         });
     } else if has_testing_deb && has_sid_deb {
         let mut combined: Vec<String> = testing_suites_seen.into_iter().collect();
         combined.extend(sid_suites_seen);
+        let (source_path, sources_detail) = format_source_suite_map(&debian_deb_suites_by_path);
         findings.push(SourceFinding {
             severity: FindingSeverity::Warning,
             kind: FindingKind::MixedSuites,
-            source_path: None,
+            source_path,
             summary: "Your system mixes Debian testing and unstable repositories, which can cause unexpected upgrades.".to_string(),
-            detail: format!("Enabled Debian binary suites: {}", combined.join(", ")),
+            detail: format!(
+                "Enabled Debian binary suites: {} — {}",
+                combined.join(", "),
+                sources_detail
+            ),
         });
     }
 
@@ -500,6 +554,383 @@ pub fn analyze(entries: &[SourceEntry], parse_findings: Vec<SourceFinding>) -> S
         findings,
         detected_debian_suites: detected_suites.into_iter().collect(),
     }
+}
+
+fn is_mint_archive_entry(entry: &SourceEntry) -> bool {
+    entry.uris.iter().any(|u| {
+        extract_uri_host(u).is_some_and(|host| {
+            let h = host.to_ascii_lowercase();
+            h == "packages.linuxmint.com" || h.ends_with(".linuxmint.com")
+        })
+    })
+}
+
+fn is_pop_archive_entry(entry: &SourceEntry) -> bool {
+    entry.uris.iter().any(|u| {
+        extract_uri_host(u).is_some_and(|host| {
+            let h = host.to_ascii_lowercase();
+            h == "apt.pop-os.org" || h.ends_with(".pop-os.org")
+        })
+    })
+}
+
+fn is_zorin_archive_entry(entry: &SourceEntry) -> bool {
+    entry.uris.iter().any(|u| {
+        extract_uri_host(u).is_some_and(|host| {
+            let h = host.to_ascii_lowercase();
+            h == "packages.zorinos.com" || h.ends_with(".zorinos.com")
+        })
+    })
+}
+
+fn analyze_ubuntu_family(
+    entries: &[SourceEntry],
+    parse_findings: Vec<SourceFinding>,
+    distro: DistroKind,
+    host_ubuntu_codename: Option<&str>,
+) -> SourcesReport {
+    let mut findings = parse_findings;
+    let mut detected_suites = BTreeSet::new();
+    let mut ubuntu_base_suites_seen = BTreeSet::new();
+    let mut ubuntu_deb_suites_by_path: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    let mut legacy_paths = BTreeSet::new();
+
+    // `AptModernizeSourcesWrite` is hard-blocked on all Ubuntu-family distros (Mint, Pop!_OS,
+    // Zorin, Ubuntu, and all official Ubuntu flavors). Never emit LegacyFormat modernize hints.
+    let suppress_legacy_modernize = distro != DistroKind::Debian;
+    let expected_ubuntu_base = host_ubuntu_codename
+        .map(|s| strip_known_suite_suffix(&s.to_ascii_lowercase()).to_owned())
+        .filter(|s| is_ubuntu_suite(s));
+
+    for entry in entries {
+        if !entry.enabled {
+            continue;
+        }
+
+        if entry.format == SourceFormat::OneLine && !suppress_legacy_modernize {
+            legacy_paths.insert(entry.path.clone());
+        }
+
+        let is_ppa = entry.uris.iter().any(|u| is_ubuntu_ppa_uri(u));
+        if is_ppa {
+            // PPAs are first-class third-party repositories on Ubuntu/Mint/Pop!_OS.
+            // Only emit a Warning when a PPA targets a different Ubuntu codename than the host.
+            if let Some(ref expected) = expected_ubuntu_base {
+                let mismatched: Vec<&str> = entry
+                    .suites
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|s| {
+                        let lower = s.to_ascii_lowercase();
+                        let base = strip_known_suite_suffix(&lower);
+                        is_ubuntu_suite(base) && base != expected.as_str()
+                    })
+                    .collect();
+                if !mismatched.is_empty() {
+                    findings.push(SourceFinding {
+                        severity: FindingSeverity::Warning,
+                        kind: FindingKind::UbuntuPpa,
+                        source_path: Some(entry.path.clone()),
+                        summary: "A Launchpad PPA targets a different Ubuntu release than this system."
+                            .to_string(),
+                        detail: format!(
+                            "{}: PPA suite(s) [{}] do not match host Ubuntu release '{expected}'",
+                            entry.path.display(),
+                            mismatched.join(", ")
+                        ),
+                    });
+                }
+            }
+        } else {
+            let has_debian_uri = is_debian_archive_entry(entry);
+            let debian_exclusive_suites: Vec<&str> = entry
+                .suites
+                .iter()
+                .map(String::as_str)
+                .filter(|s| is_debian_exclusive_suite(s))
+                .collect();
+            if has_debian_uri || !debian_exclusive_suites.is_empty() {
+                findings.push(SourceFinding {
+                    severity: FindingSeverity::Error,
+                    kind: FindingKind::MixedSuites,
+                    source_path: Some(entry.path.clone()),
+                    summary: format!(
+                        "A Debian repository is configured on this {} system, which can break updates.",
+                        distro.display_name()
+                    ),
+                    detail: format!(
+                        "{}: foreign Debian URIs [{}] / suites [{}]",
+                        entry.path.display(),
+                        entry.uris.join(", "),
+                        entry.suites.join(", ")
+                    ),
+                });
+            } else {
+                let foreign_uris: Vec<&str> = entry
+                    .uris
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|u| plan::is_foreign_apt_origin_for_distro(u, distro))
+                    .collect();
+                if !foreign_uris.is_empty() {
+                    findings.push(SourceFinding {
+                        severity: FindingSeverity::Error,
+                        kind: FindingKind::MixedSuites,
+                        source_path: Some(entry.path.clone()),
+                        summary: format!(
+                            "A repository from another Linux distribution is configured on this {} system, which can break updates.",
+                            distro.display_name()
+                        ),
+                        detail: format!(
+                            "{}: foreign repository URI(s): {}",
+                            entry.path.display(),
+                            foreign_uris.join(", ")
+                        ),
+                    });
+                }
+            }
+
+            let has_ubuntu_uri = is_ubuntu_archive_entry(entry);
+            let is_mint_repo = distro == DistroKind::LinuxMint && is_mint_archive_entry(entry);
+            let is_pop_repo = distro == DistroKind::PopOs && is_pop_archive_entry(entry);
+            let is_zorin_repo = distro == DistroKind::Zorin && is_zorin_archive_entry(entry);
+
+            if entry.has_deb() && has_ubuntu_uri {
+                for suite in &entry.suites {
+                    let lower = suite.to_ascii_lowercase();
+                    let base = strip_known_suite_suffix(&lower);
+                    if is_ubuntu_suite(base) {
+                        ubuntu_base_suites_seen.insert(base.to_owned());
+                        detected_suites.insert(lower.clone());
+                        push_unique_suite(
+                            ubuntu_deb_suites_by_path
+                                .entry(entry.path.clone())
+                                .or_default(),
+                            &lower,
+                        );
+                    }
+                }
+            }
+            if entry.has_deb() && (is_mint_repo || is_pop_repo || is_zorin_repo) {
+                for suite in &entry.suites {
+                    let lower = suite.to_ascii_lowercase();
+                    if !lower.is_empty() && !lower.ends_with('/') {
+                        detected_suites.insert(lower);
+                    }
+                }
+            }
+        }
+
+        push_insecure_option_finding(entry, &mut findings);
+    }
+
+    if ubuntu_base_suites_seen.len() > 1 {
+        let combined: Vec<String> = ubuntu_base_suites_seen.into_iter().collect();
+        let (source_path, sources_detail) = format_source_suite_map(&ubuntu_deb_suites_by_path);
+        findings.push(SourceFinding {
+            severity: FindingSeverity::Error,
+            kind: FindingKind::MixedSuites,
+            source_path,
+            summary: "Your system mixes multiple Ubuntu releases in APT sources, which can break updates."
+                .to_string(),
+            detail: format!(
+                "Enabled Ubuntu binary suites: {} — {}",
+                combined.join(", "),
+                sources_detail
+            ),
+        });
+    }
+
+    for path in legacy_paths {
+        findings.push(SourceFinding {
+            severity: FindingSeverity::Info,
+            kind: FindingKind::LegacyFormat,
+            source_path: Some(path.clone()),
+            summary: "This software source uses the older one-line list format, which can be upgraded later with apt modernize-sources.".to_string(),
+            detail: format!("{}: legacy one-line format (.list)", path.display()),
+        });
+    }
+
+    SourcesReport {
+        entries: entries.to_vec(),
+        findings,
+        detected_debian_suites: detected_suites.into_iter().collect(),
+    }
+}
+
+fn push_unique_suite(list: &mut Vec<String>, suite: &str) {
+    if !list.iter().any(|existing| existing == suite) {
+        list.push(suite.to_owned());
+    }
+}
+
+fn format_source_suite_map(by_path: &BTreeMap<PathBuf, Vec<String>>) -> (Option<PathBuf>, String) {
+    let single_path = (by_path.len() == 1)
+        .then(|| by_path.keys().next().cloned())
+        .flatten();
+    let parts: Vec<String> = by_path
+        .iter()
+        .map(|(path, suites)| format!("{} ({})", path.display(), suites.join(", ")))
+        .collect();
+    (single_path, parts.join("; "))
+}
+
+/// Returns concise formatted lines (e.g.
+/// `"/etc/apt/sources.list.d/ubuntu.sources (stonking, resolute-proposed)"`) for offending source
+/// files responsible for mixed-suite or foreign-archive findings in `report`.
+#[must_use]
+pub fn mixed_archive_source_details(report: &SourcesReport) -> Vec<String> {
+    let has_relevant_finding = report.findings.iter().any(|f| {
+        matches!(
+            f.kind,
+            FindingKind::MixedSuites
+                | FindingKind::UbuntuReleaseOnDebian
+                | FindingKind::UbuntuPpa
+        )
+    });
+    if !has_relevant_finding {
+        return Vec::new();
+    }
+
+    let mut by_path: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+
+    // 1. Offending Debian archive files when incompatible Debian suites are mixed.
+    let mut has_stable_deb = false;
+    let mut has_testing_deb = false;
+    let mut has_sid_deb = false;
+    let mut debian_by_path: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for entry in &report.entries {
+        if !entry.enabled || !entry.has_deb() || !is_debian_archive_entry(entry) {
+            continue;
+        }
+        for suite in &entry.suites {
+            let lower = suite.to_ascii_lowercase();
+            match classify_debian_suite(&lower) {
+                Some(DebianSuiteFamily::Stable) => {
+                    has_stable_deb = true;
+                    push_unique_suite(debian_by_path.entry(entry.path.clone()).or_default(), &lower);
+                }
+                Some(DebianSuiteFamily::Testing) => {
+                    has_testing_deb = true;
+                    push_unique_suite(debian_by_path.entry(entry.path.clone()).or_default(), &lower);
+                }
+                Some(DebianSuiteFamily::Sid) => {
+                    has_sid_deb = true;
+                    push_unique_suite(debian_by_path.entry(entry.path.clone()).or_default(), &lower);
+                }
+                _ => {}
+            }
+        }
+    }
+    if (has_stable_deb && (has_testing_deb || has_sid_deb)) || (has_testing_deb && has_sid_deb) {
+        for (path, suites) in debian_by_path {
+            let dst = by_path.entry(path).or_default();
+            for suite in suites {
+                push_unique_suite(dst, &suite);
+            }
+        }
+    }
+
+    // 2. Offending Ubuntu archive files when multiple Ubuntu releases are mixed.
+    let mut ubuntu_bases = BTreeSet::new();
+    let mut ubuntu_by_path: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for entry in &report.entries {
+        if !entry.enabled || !entry.has_deb() || !is_ubuntu_archive_entry(entry) {
+            continue;
+        }
+        for suite in &entry.suites {
+            let lower = suite.to_ascii_lowercase();
+            let base = strip_known_suite_suffix(&lower);
+            if is_ubuntu_suite(base) {
+                ubuntu_bases.insert(base.to_owned());
+                push_unique_suite(ubuntu_by_path.entry(entry.path.clone()).or_default(), &lower);
+            }
+        }
+    }
+    if ubuntu_bases.len() > 1 {
+        for (path, suites) in ubuntu_by_path {
+            let dst = by_path.entry(path).or_default();
+            for suite in suites {
+                push_unique_suite(dst, &suite);
+            }
+        }
+    }
+
+    // 3. Fall back to any MixedSuites / foreign findings carrying `source_path`.
+    let mut fallback_lines = Vec::new();
+    for finding in &report.findings {
+        if !matches!(
+            finding.kind,
+            FindingKind::MixedSuites
+                | FindingKind::UbuntuReleaseOnDebian
+                | FindingKind::UbuntuPpa
+        ) {
+            continue;
+        }
+        let Some(path) = &finding.source_path else {
+            continue;
+        };
+        if by_path.contains_key(path) {
+            continue;
+        }
+        let mut entry_suites = Vec::new();
+        for entry in &report.entries {
+            if entry.enabled && &entry.path == path {
+                for suite in &entry.suites {
+                    let trimmed = suite.trim();
+                    if !trimmed.is_empty() {
+                        push_unique_suite(&mut entry_suites, trimmed);
+                    }
+                }
+            }
+        }
+        if !entry_suites.is_empty() {
+            by_path.insert(path.clone(), entry_suites);
+        } else {
+            let line = if finding.detail.trim().is_empty() {
+                path.display().to_string()
+            } else {
+                format!("{} ({})", path.display(), finding.detail.trim())
+            };
+            if !fallback_lines.contains(&line) {
+                fallback_lines.push(line);
+            }
+        }
+    }
+
+    let mut out: Vec<String> = by_path
+        .into_iter()
+        .map(|(path, suites)| format!("{} ({})", path.display(), suites.join(", ")))
+        .collect();
+    out.extend(fallback_lines);
+    out
+}
+
+fn push_insecure_option_finding(entry: &SourceEntry, findings: &mut Vec<SourceFinding>) {
+    if !entry.has_explicit_insecure_option() {
+        return;
+    }
+    let mut flags = Vec::new();
+    if entry.trusted {
+        flags.push("trusted=yes");
+    }
+    if entry.allow_insecure {
+        flags.push("allow-insecure=yes");
+    }
+    if entry.check_valid_until_disabled {
+        flags.push("check-valid-until=no");
+    }
+    findings.push(SourceFinding {
+        severity: FindingSeverity::Warning,
+        kind: FindingKind::InsecureRepo,
+        source_path: Some(entry.path.clone()),
+        summary: "A software source disables security checks for package verification.".to_string(),
+        detail: format!(
+            "{}: insecure option(s): {}",
+            entry.path.display(),
+            flags.join(", ")
+        ),
+    });
 }
 
 /// Inspects APT software sources under `root` (`/etc/apt/sources.list` and
@@ -612,7 +1043,71 @@ pub fn inspect(root: &SysRoot) -> SourcesReport {
         }
     }
 
-    analyze(&entries, parse_findings)
+    if !distro::has_os_identity(root) {
+        return analyze(&entries, parse_findings);
+    }
+
+    // Pass parsed entries directly to `DistroProfile::detect_with_sources` to avoid re-entering
+    // `sources::inspect` while still letting Mint vs LMDE disambiguation inspect URIs if needed.
+    let raw_report = SourcesReport {
+        entries: entries.clone(),
+        findings: Vec::new(),
+        detected_debian_suites: Vec::new(),
+    };
+    let profile = DistroProfile::detect_with_sources(root, Some(&raw_report));
+    let host_ubuntu_codename = if profile.kind.is_ubuntu_family() {
+        read_host_ubuntu_codename(root)
+    } else {
+        None
+    };
+
+    analyze_for_distro_with_codename(
+        &entries,
+        parse_findings,
+        profile.kind,
+        host_ubuntu_codename.as_deref(),
+    )
+}
+
+fn read_host_ubuntu_codename(root: &SysRoot) -> Option<String> {
+    const MAX_OS_RELEASE_BYTES: u64 = 16 * 1024;
+    let text = ["/etc/os-release", "/usr/lib/os-release"]
+        .into_iter()
+        .find_map(|rel| {
+            let path = root.path(rel);
+            let file = fs::File::open(&path).ok()?;
+            let meta = file.metadata().ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            let mut buf = Vec::new();
+            file.take(MAX_OS_RELEASE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .ok()?;
+            if buf.len() as u64 > MAX_OS_RELEASE_BYTES {
+                return None;
+            }
+            String::from_utf8(buf).ok()
+        })?;
+    let mut ubuntu_codename = None;
+    let mut version_codename = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+        if val.is_empty() {
+            continue;
+        }
+        if key == "UBUNTU_CODENAME" {
+            ubuntu_codename = Some(val);
+        } else if key == "VERSION_CODENAME" {
+            version_codename = Some(val);
+        }
+    }
+    ubuntu_codename.or(version_codename)
 }
 
 fn inspect_file(
@@ -1175,8 +1670,58 @@ fn is_official_debian_host(host: &str) -> bool {
     ) || (h.starts_with("ftp.") && h.ends_with(".debian.org") && h.len() > "ftp..debian.org".len())
 }
 
-fn is_debian_archive_entry(entry: &SourceEntry) -> bool {
+pub(crate) fn is_debian_archive_entry(entry: &SourceEntry) -> bool {
     entry.uris.iter().any(|u| is_debian_archive_uri(u))
+}
+
+/// True when an entry targets Debian itself OR a Debian-derivative OS archive
+/// (Devuan, MX Linux, LMDE/Linux Mint), preventing third-party vendor channels
+/// like Google Chrome or Syncthing `stable` from being misclassified as OS suites.
+pub(crate) fn is_debian_os_or_derivative_archive_entry(entry: &SourceEntry) -> bool {
+    is_debian_archive_entry(entry)
+        || entry.uris.iter().any(|u| {
+            extract_uri_host(u).is_some_and(|host| {
+                let h = host.to_ascii_lowercase();
+                h == "devuan.org"
+                    || h.ends_with(".devuan.org")
+                    || h == "mxrepo.com"
+                    || h.ends_with(".mxrepo.com")
+                    || h == "mxlinux.org"
+                    || h.ends_with(".mxlinux.org")
+                    || h == "packages.linuxmint.com"
+            })
+        })
+}
+
+/// True when an entry points at an official Ubuntu archive mirror.
+pub(crate) fn is_ubuntu_archive_entry(entry: &SourceEntry) -> bool {
+    entry.uris.iter().any(|u| {
+        if extract_uri_host(u).is_some_and(|h| is_ubuntu_archive_host(&h)) {
+            return true;
+        }
+        let Some((_, after_scheme)) = u.split_once("://") else {
+            return false;
+        };
+        let path = after_scheme
+            .find('/')
+            .map(|idx| &after_scheme[idx..])
+            .unwrap_or("");
+        let path_clean = path
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        matches!(
+            path_clean.as_str(),
+            "/ubuntu"
+                | "/ubuntu-ports"
+                | "/pub/ubuntu"
+                | "/pub/linux/ubuntu"
+                | "/mirror/ubuntu"
+                | "/mirrors/ubuntu"
+        )
+    })
 }
 
 fn is_debian_archive_uri(uri: &str) -> bool {
@@ -1248,7 +1793,34 @@ fn is_ubuntu_suite(suite: &str) -> bool {
     let base = strip_known_suite_suffix(&lower);
     matches!(
         base,
-        "focal" | "jammy" | "noble" | "oracular" | "plucky" | "questing"
+        "focal"
+            | "jammy"
+            | "noble"
+            | "oracular"
+            | "plucky"
+            | "questing"
+            | "resolute"
+            | "stonking"
+    )
+}
+
+fn is_debian_exclusive_suite(suite: &str) -> bool {
+    let lower = suite.to_ascii_lowercase();
+    if matches!(lower.as_str(), "sid" | "unstable" | "experimental" | "rc-buggy") {
+        return true;
+    }
+    let base = strip_known_suite_suffix(&lower);
+    matches!(
+        base,
+        "buster"
+            | "bullseye"
+            | "bookworm"
+            | "trixie"
+            | "forky"
+            | "duke"
+            | "testing"
+            | "oldstable"
+            | "oldoldstable"
     )
 }
 
@@ -1346,8 +1918,15 @@ mod tests {
     use crate::testkit::TempDir;
     use std::os::unix::fs::symlink;
 
-    const SID_FIXTURE_RAW: &str =
-        include_str!("../../../tests/fixtures/debian/sid-container-20261121/apt_sources.out");
+    const SID_FIXTURE_RAW: &str = "\
+== /etc/apt/sources.list.d/debian.sources
+Types: deb
+# http://snapshot.debian.org/archive/debian/20261104T212339Z
+URIs: http://deb.debian.org/debian
+Suites: sid
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
+";
 
     fn fixture_debian_sources_body() -> String {
         let mut lines = SID_FIXTURE_RAW.lines();
@@ -1951,5 +2530,108 @@ Components: main
             "custom Debian mirror with non-free-firmware must satisfy firmware check: {:?}",
             report.findings
         );
+    }
+
+    #[test]
+    fn ubuntu_family_populates_suites_covers_regional_mirrors_and_suppresses_legacy_hint() {
+        // 1. Regional Ubuntu mirror mixing noble + jammy triggers MixedSuites and populates suites.
+        let mixed_content = "\
+deb https://mirrors.kernel.org/ubuntu noble main restricted universe
+deb https://mirror.init7.net/mirror/ubuntu jammy-updates main universe
+";
+        let (mixed_entries, parse_findings) =
+            parse_list(Path::new("/etc/apt/sources.list"), mixed_content);
+        let mixed_report =
+            analyze_for_distro(&mixed_entries, parse_findings, DistroKind::Ubuntu);
+        assert!(
+            mixed_report
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::MixedSuites && f.severity == FindingSeverity::Error),
+            "regional Ubuntu mirror mixing noble + jammy must report MixedSuites: {:?}",
+            mixed_report.findings
+        );
+        assert_eq!(
+            mixed_report.detected_debian_suites,
+            vec!["jammy-updates", "noble"]
+        );
+
+        // 2. LegacyFormat is suppressed on all non-pure-Debian distros where modernize-sources is
+        //    hard-blocked (Ubuntu flavors, Pop!_OS, Linux Mint, LMDE, MX Linux).
+        let legacy_ubuntu = "deb https://mirrors.kernel.org/ubuntu noble main universe\n";
+        let (u_entries, u_parse) = parse_list(Path::new("/etc/apt/sources.list"), legacy_ubuntu);
+        for kind in [
+            DistroKind::Ubuntu,
+            DistroKind::Kubuntu,
+            DistroKind::PopOs,
+            DistroKind::LinuxMint,
+        ] {
+            let rep = analyze_for_distro(&u_entries, u_parse.clone(), kind);
+            assert!(
+                !rep.findings
+                    .iter()
+                    .any(|f| f.kind == FindingKind::LegacyFormat),
+                "{kind:?} must suppress LegacyFormat hint: {:?}",
+                rep.findings
+            );
+            assert_eq!(rep.detected_debian_suites, vec!["noble"]);
+        }
+
+        let legacy_debian = "deb http://deb.debian.org/debian trixie main non-free-firmware\n";
+        let (d_entries, d_parse) = parse_list(Path::new("/etc/apt/sources.list"), legacy_debian);
+        for kind in [DistroKind::Lmde, DistroKind::MxLinux, DistroKind::Devuan] {
+            let rep = analyze_for_distro(&d_entries, d_parse.clone(), kind);
+            assert!(
+                !rep.findings
+                    .iter()
+                    .any(|f| f.kind == FindingKind::LegacyFormat),
+                "{kind:?} must suppress LegacyFormat hint: {:?}",
+                rep.findings
+            );
+        }
+        let pure_deb = analyze_for_distro(&d_entries, d_parse, DistroKind::Debian);
+        assert!(
+            pure_deb
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::LegacyFormat),
+            "pure Debian must still emit LegacyFormat info hint"
+        );
+    }
+
+    #[test]
+    fn mixed_archive_source_details_reports_offending_sources_files_and_suites() {
+        let ubuntu_path = Path::new("/etc/apt/sources.list.d/ubuntu.sources");
+        let ubuntu_mixed = "\
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu
+Suites: stonking resolute-proposed
+Components: main universe
+";
+        let (entries, parse_findings) = parse_deb822(ubuntu_path, ubuntu_mixed);
+        let report = analyze_for_distro(&entries, parse_findings, DistroKind::Kubuntu);
+        let mixed = report
+            .findings
+            .iter()
+            .find(|f| f.kind == FindingKind::MixedSuites)
+            .expect("MixedSuites finding");
+        assert_eq!(mixed.source_path.as_deref(), Some(ubuntu_path));
+        assert!(mixed.detail.contains("/etc/apt/sources.list.d/ubuntu.sources"));
+        assert!(mixed.detail.contains("stonking"));
+        assert!(mixed.detail.contains("resolute-proposed"));
+        assert_eq!(
+            mixed_archive_source_details(&report),
+            vec!["/etc/apt/sources.list.d/ubuntu.sources (stonking, resolute-proposed)".to_owned()]
+        );
+
+        let clean = "\
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu
+Suites: stonking stonking-updates
+Components: main universe
+";
+        let (clean_entries, clean_parse) = parse_deb822(ubuntu_path, clean);
+        let clean_report = analyze_for_distro(&clean_entries, clean_parse, DistroKind::Kubuntu);
+        assert!(mixed_archive_source_details(&clean_report).is_empty());
     }
 }

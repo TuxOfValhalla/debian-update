@@ -201,7 +201,16 @@ pub fn check_i386_readiness(
             .any(|p| p.is_installed() && p.arch == "i386" && p.name == name)
     };
 
-    let has_meta = has_i386_pkg("nvidia-driver-libs") || has_i386_pkg("cachyos-nvidia-libs-norse");
+    let has_ubuntu_i386_gl = installed.iter().any(|p| {
+        p.is_installed()
+            && p.arch == "i386"
+            && p.name
+                .strip_prefix("libnvidia-gl-")
+                .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+    });
+    let has_meta = has_i386_pkg("nvidia-driver-libs")
+        || has_i386_pkg("cachyos-nvidia-libs-norse")
+        || has_ubuntu_i386_gl;
     let has_glx = has_i386_pkg("libglx-nvidia0");
     let has_glcore = has_i386_pkg("libnvidia-glcore");
 
@@ -1300,8 +1309,13 @@ pub fn render_userspace_control(
         "libgles-nvidia2",
         "libcuda1",
         "libnvidia-ml1",
-        "libnvidia-cfg1",
         "libnvidia-encode1",
+        "libnvidia-gl",
+        "libnvidia-compute",
+        "libnvidia-decode",
+        "libnvidia-encode",
+        "libnvidia-extra",
+        "libnvidia-fbc1",
         "nvidia-egl-icd",
         "nvidia-vulkan-icd",
         "nvidia-opencl-icd",
@@ -1309,9 +1323,11 @@ pub fn render_userspace_control(
     ];
     let shared_cr = versioned_conflict_replaces(&shared_multiarch_pkgs);
     let amd64_only_cr = "nvidia-driver, nvidia-alternative, glx-alternative-nvidia, \
-         nvidia-driver-bin, nvidia-driver-cuda, xserver-xorg-video-nvidia, \
+         nvidia-driver-bin, nvidia-driver-cuda, nvidia-driver-binary, \
+         nvidia-utils, nvidia-compute-utils, nvidia-kernel-common, nvidia-kernel-source, \
+         xserver-xorg-video-nvidia, \
          libcudadebugger1, libnvcuvid1, libnvoptix1, libnvidia-allocator1, \
-         libnvidia-api1, libnvidia-eglcore, libnvidia-fbc1, libnvidia-fmdrv1, \
+         libnvidia-api1, libnvidia-cfg1, libnvidia-common, libnvidia-eglcore, libnvidia-fmdrv1, \
          libnvidia-glvkspirv, libnvidia-gpucomp, libnvidia-imex1, libnvidia-ngx1, \
          libnvidia-nvvm4, libnvidia-nvvm704, libnvidia-opticalflow1, \
          libnvidia-pkcs11-openssl3, libnvidia-present, libnvidia-ptxjitcompiler1, \
@@ -1332,9 +1348,12 @@ pub fn render_userspace_control(
          libnvidia-egl-wayland21 | libnvidia-egl-wayland1, libnvidia-egl-gbm1, libnvidia-egl-xlib1, libnvidia-egl-xcb1, \
          nvidia-modprobe, nvidia-vaapi-driver, {dkms_pkg} (= {deb_ver}) | cachyos-nvidia-kmod-{ver}\n\
          Recommends: cachyos-nvidia-libs-norse:i386 (= {deb_ver})\n\
-         Provides: nvidia-driver (= {deb_ver}), nvidia-driver-any, nvidia-driver-libs (= {deb_ver}), \
+         Provides: nvidia-driver (= {deb_ver}), nvidia-driver-any, nvidia-driver-binary, nvidia-driver-libs (= {deb_ver}), \
          nvidia-driver-cuda (= {deb_ver}), libcuda1 (= {deb_ver}), libnvidia-ml1 (= {deb_ver}), \
-         libnvidia-cfg1 (= {deb_ver}), libnvidia-encode1 (= {deb_ver}), \
+         libnvidia-gl (= {deb_ver}), libnvidia-compute (= {deb_ver}), libnvidia-decode (= {deb_ver}), \
+         libnvidia-encode (= {deb_ver}), libnvidia-extra (= {deb_ver}), libnvidia-fbc1 (= {deb_ver}), \
+         libnvidia-cfg1 (= {deb_ver}), libnvidia-common (= {deb_ver}), libnvidia-encode1 (= {deb_ver}), \
+         nvidia-utils (= {deb_ver}), nvidia-compute-utils (= {deb_ver}), nvidia-kernel-common (= {deb_ver}), \
          libglx-nvidia0 (= {deb_ver}), libnvidia-glcore (= {deb_ver}), nvidia-egl-icd (= {deb_ver}), \
          nvidia-vulkan-icd (= {deb_ver}), nvidia-opencl-icd (= {deb_ver}), nvidia-vdpau-driver (= {deb_ver}), \
          nvidia-persistenced (= {deb_ver}), nvidia-powerd (= {deb_ver}), nvidia-settings (= {deb_ver}), \
@@ -1368,6 +1387,11 @@ pub fn render_libs_i386_control(
         "libnvidia-ml1",
         "libnvidia-encode1",
         "libnvidia-fbc1",
+        "libnvidia-gl",
+        "libnvidia-compute",
+        "libnvidia-decode",
+        "libnvidia-encode",
+        "libnvidia-extra",
         "libnvidia-ptxjitcompiler1",
         "libnvidia-opticalflow1",
         "nvidia-egl-icd",
@@ -1391,7 +1415,9 @@ pub fn render_libs_i386_control(
          Installed-Size: {installed_size_kib}\n\
          Depends: cachyos-nvidia-userspace-norse:any (= {deb_ver}), libglvnd0:i386, libegl1:i386, libvulkan1:i386\n\
          Provides: nvidia-driver-libs (= {deb_ver}), libglx-nvidia0 (= {deb_ver}), \
-         libnvidia-glcore (= {deb_ver}), nvidia-vulkan-icd (= {deb_ver})\n\
+         libnvidia-glcore (= {deb_ver}), nvidia-vulkan-icd (= {deb_ver}), \
+         libnvidia-gl (= {deb_ver}), libnvidia-compute (= {deb_ver}), libnvidia-decode (= {deb_ver}), \
+         libnvidia-encode (= {deb_ver}), libnvidia-extra (= {deb_ver}), libnvidia-fbc1 (= {deb_ver})\n\
          Conflicts: {i386_cr}\n\
          Replaces: {i386_cr}\n\
          Description: Repackaged CachyOS NVIDIA 32-bit runtime libraries ({ver})\n \
@@ -1451,9 +1477,9 @@ pub fn render_dkms_control(
          Priority: optional\n\
          Installed-Size: {installed_size_kib}\n\
          Depends: dkms, make, gcc | clang\n\
-         Provides: cachyos-nvidia-kmod-{ver}\n\
-         Conflicts: nvidia-kernel-dkms, nvidia-kernel-open-dkms\n\
-         Replaces: nvidia-kernel-dkms, nvidia-kernel-open-dkms\n\
+         Provides: cachyos-nvidia-kmod-{ver}, nvidia-dkms-kernel\n\
+         Conflicts: nvidia-kernel-dkms, nvidia-kernel-open-dkms, nvidia-dkms-kernel, nvidia-kernel-source\n\
+         Replaces: nvidia-kernel-dkms, nvidia-kernel-open-dkms, nvidia-dkms-kernel, nvidia-kernel-source\n\
          Description: Repackaged CachyOS NVIDIA DKMS module source ({ver})\n \
          Locally verified CachyOS NVIDIA DKMS source for Debian stock and fallback kernels.\n"
     ))
@@ -1480,24 +1506,35 @@ pub const NVIDIA_MASTER_APT_PIN_PATH: &str =
 
 /// Renders `/etc/apt/preferences.d/95-norse-cachyos-nvidia-master.pref`.
 ///
-/// Pins conflicting Debian/CUDA NVIDIA driver packages to `-1` while keeping CUDA SDKs
+/// Pins conflicting Debian/Ubuntu/PPA/CUDA NVIDIA driver packages to `-1` while keeping CUDA SDKs
 /// (`cuda-toolkit*`, `libcublas*`, `libcudnn*`), `libxnvctrl0`, `nvidia-modprobe`,
 /// `nvidia-vaapi-driver`, `firmware-nvidia-graphics`, and `libnvidia-egl-*` bridges available.
 pub fn render_cachyos_nvidia_master_apt_pin() -> String {
-    "\
+    const DEBIAN_CUDA_PKGS: &str = "nvidia-driver nvidia-driver-* nvidia-open nvidia-open-* nvidia-kernel-* nvidia-alternative glx-alternative-nvidia xserver-xorg-video-nvidia libglx-nvidia0 libegl-nvidia0 libgles-nvidia1 libgles-nvidia2 libnvidia-glcore libnvidia-eglcore libnvidia-glvkspirv libnvidia-gpucomp libnvidia-allocator1 libnvidia-api1 libnvidia-cfg1 libnvidia-encode1 libnvidia-fbc1 libnvidia-fmdrv1 libnvidia-imex1 libnvidia-ml1 libnvidia-ngx1 libnvidia-nvvm4 libnvidia-nvvm704 libnvidia-opticalflow1 libnvidia-pkcs11-openssl3 libnvidia-present libnvidia-ptxjitcompiler1 libnvidia-rtcore libnvidia-sandboxutils libnvidia-tileiras libnvidia-vksc-core libcuda1 libcudadebugger1 libnvcuvid1 libnvoptix1 nvidia-egl-icd nvidia-vulkan-icd nvidia-opencl-icd nvidia-vdpau-driver nvidia-persistenced nvidia-powerd firmware-nvidia-gsp nvidia-legacy-check";
+    const UBUNTU_PPA_PKGS: &str = "nvidia-driver nvidia-driver-* nvidia-open nvidia-open-* nvidia-dkms-* nvidia-headless-* nvidia-headless-no-dkms-* nvidia-utils-* nvidia-compute-utils-* nvidia-kernel-common-* nvidia-kernel-source-* nvidia-kernel-* nvidia-firmware-* linux-modules-nvidia-* linux-objects-nvidia-* linux-signatures-nvidia-* xserver-xorg-video-nvidia xserver-xorg-video-nvidia-* libnvidia-gl-* libnvidia-compute-* libnvidia-decode-* libnvidia-encode-* libnvidia-extra-* libnvidia-fbc1-* libnvidia-cfg1-* libnvidia-common-* libnvidia-gpucomp-* nvidia-alternative glx-alternative-nvidia libglx-nvidia0 libegl-nvidia0 libgles-nvidia1 libgles-nvidia2 libnvidia-glcore libnvidia-eglcore libnvidia-glvkspirv libnvidia-gpucomp libnvidia-allocator1 libnvidia-api1 libnvidia-cfg1 libnvidia-encode1 libnvidia-fbc1 libnvidia-fmdrv1 libnvidia-imex1 libnvidia-ml1 libnvidia-ngx1 libnvidia-nvvm4 libnvidia-nvvm704 libnvidia-opticalflow1 libnvidia-pkcs11-openssl3 libnvidia-present libnvidia-ptxjitcompiler1 libnvidia-rtcore libnvidia-sandboxutils libnvidia-tileiras libnvidia-vksc-core libcuda1 libcudadebugger1 libnvcuvid1 libnvoptix1 nvidia-egl-icd nvidia-vulkan-icd nvidia-opencl-icd nvidia-vdpau-driver nvidia-persistenced nvidia-powerd nvidia-settings firmware-nvidia-gsp nvidia-legacy-check";
+    format!(
+        "\
 # Managed by debian-update (CachyOS Master of NVIDIA)
-# Prevents Debian non-free and NVIDIA CUDA repositories from overwriting CachyOS NVIDIA
-# userspace or kernel modules during apt upgrade, while preserving CUDA SDK packages,
+# Prevents Debian non-free, Ubuntu/PPA, and NVIDIA CUDA repositories from overwriting CachyOS
+# NVIDIA userspace or kernel modules during apt upgrade, while preserving CUDA SDK packages,
 # libxnvctrl0, nvidia-modprobe, nvidia-vaapi-driver, and EGL external platform bridges.
-Package: nvidia-driver nvidia-driver-* nvidia-open nvidia-open-* nvidia-kernel-* nvidia-alternative glx-alternative-nvidia xserver-xorg-video-nvidia libglx-nvidia0 libegl-nvidia0 libgles-nvidia1 libgles-nvidia2 libnvidia-glcore libnvidia-eglcore libnvidia-glvkspirv libnvidia-gpucomp libnvidia-allocator1 libnvidia-api1 libnvidia-cfg1 libnvidia-encode1 libnvidia-fbc1 libnvidia-fmdrv1 libnvidia-imex1 libnvidia-ml1 libnvidia-ngx1 libnvidia-nvvm4 libnvidia-nvvm704 libnvidia-opticalflow1 libnvidia-pkcs11-openssl3 libnvidia-present libnvidia-ptxjitcompiler1 libnvidia-rtcore libnvidia-sandboxutils libnvidia-tileiras libnvidia-vksc-core libcuda1 libcudadebugger1 libnvcuvid1 libnvoptix1 nvidia-egl-icd nvidia-vulkan-icd nvidia-opencl-icd nvidia-vdpau-driver nvidia-persistenced nvidia-powerd firmware-nvidia-gsp nvidia-legacy-check
+Package: {DEBIAN_CUDA_PKGS}
 Pin: origin \"developer.download.nvidia.com\"
 Pin-Priority: -1
 
-Package: nvidia-driver nvidia-driver-* nvidia-open nvidia-open-* nvidia-kernel-* nvidia-alternative glx-alternative-nvidia xserver-xorg-video-nvidia libglx-nvidia0 libegl-nvidia0 libgles-nvidia1 libgles-nvidia2 libnvidia-glcore libnvidia-eglcore libnvidia-glvkspirv libnvidia-gpucomp libnvidia-allocator1 libnvidia-api1 libnvidia-cfg1 libnvidia-encode1 libnvidia-fbc1 libnvidia-fmdrv1 libnvidia-imex1 libnvidia-ml1 libnvidia-ngx1 libnvidia-nvvm4 libnvidia-nvvm704 libnvidia-opticalflow1 libnvidia-pkcs11-openssl3 libnvidia-present libnvidia-ptxjitcompiler1 libnvidia-rtcore libnvidia-sandboxutils libnvidia-tileiras libnvidia-vksc-core libcuda1 libcudadebugger1 libnvcuvid1 libnvoptix1 nvidia-egl-icd nvidia-vulkan-icd nvidia-opencl-icd nvidia-vdpau-driver nvidia-persistenced nvidia-powerd firmware-nvidia-gsp nvidia-legacy-check
+Package: {DEBIAN_CUDA_PKGS}
 Pin: release o=Debian
 Pin-Priority: -1
+
+Package: {UBUNTU_PPA_PKGS}
+Pin: release o=Ubuntu
+Pin-Priority: -1
+
+Package: {UBUNTU_PPA_PKGS}
+Pin: release o=LP-PPA-graphics-drivers
+Pin-Priority: -1
 "
-    .to_owned()
+    )
 }
 
 /// Returns `true` when kernel `release` under `root` was built with Clang (`CONFIG_CC_IS_CLANG=y`),
@@ -1531,10 +1568,7 @@ pub const DEFER_DKMS_FLAG_PATH: &str = "/run/debian-update/defer-nvidia-dkms";
 pub fn apt_sim_upgrades_debian_kernel(sim: &crate::apt::Simulation) -> bool {
     sim.changes.iter().any(|c| {
         let name = c.name.split_once(':').map_or(c.name.as_str(), |(n, _)| n);
-        name.starts_with("linux-image-")
-            && !name.contains("cachyos")
-            && name != "linux-image-amd64"
-            && name != "linux-image-generic"
+        !name.contains("cachyos") && extract_kernel_image_release(name).is_some()
     })
 }
 
@@ -2423,8 +2457,174 @@ pub fn extract_nvidia_upstream_version(deb_version: &str) -> Option<String> {
     Some(upstream.to_owned())
 }
 
+fn has_digit_branch_suffix(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+}
+
+fn nvidia_userspace_tier(name: &str) -> Option<u8> {
+    if name == "nvidia-driver-assistant" {
+        return None;
+    }
+    if matches!(
+        name,
+        "cachyos-nvidia-userspace-norse"
+            | "cachyos-nvidia-libs-norse"
+            | "nvidia-driver"
+            | "nvidia-open"
+            | "nvidia-driver-libs"
+            | "xserver-xorg-video-nvidia"
+            | "libglx-nvidia0"
+            | "libnvidia-glcore"
+    ) {
+        return Some(1);
+    }
+    if has_digit_branch_suffix(name, "nvidia-utils-")
+        || has_digit_branch_suffix(name, "libnvidia-gl-")
+        || has_digit_branch_suffix(name, "xserver-xorg-video-nvidia-")
+    {
+        return Some(2);
+    }
+    if has_digit_branch_suffix(name, "nvidia-driver-")
+        || has_digit_branch_suffix(name, "nvidia-headless-")
+        || has_digit_branch_suffix(name, "nvidia-headless-no-dkms-")
+    {
+        return Some(3);
+    }
+    None
+}
+
+/// Detects the installed NVIDIA userspace driver version from `installed` packages.
+///
+/// Packages are grouped into three priority tiers (Tier 1 > Tier 2 > Tier 3):
+/// 1. Concrete/Norse/Debian userspace packages (`cachyos-nvidia-userspace-norse`,
+///    `cachyos-nvidia-libs-norse`, `nvidia-driver`, `nvidia-open`, `nvidia-driver-libs`,
+///    `xserver-xorg-video-nvidia`, `libglx-nvidia0`, `libnvidia-glcore`).
+/// 2. Ubuntu concrete runtime payloads (`nvidia-utils-<digit...>`, `libnvidia-gl-<digit...>`,
+///    `xserver-xorg-video-nvidia-<digit...>`).
+/// 3. Ubuntu driver metapackages fallback (`nvidia-driver-<digit...>`,
+///    `nvidia-headless-<digit...>`, `nvidia-headless-no-dkms-<digit...>`), explicitly
+///    excluding `nvidia-driver-assistant`.
+///
+/// Within the highest populated tier, non-`i386` packages are preferred (falling back to
+/// `i386` only when no non-`i386` package exists in that tier), and the highest upstream
+/// version according to [`crate::debver::compare`] is returned.
+pub fn detect_nvidia_userspace_version(installed: &[dpkg::Package]) -> Option<String> {
+    let mut tiered: [Vec<(bool, String)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+
+    for pkg in installed.iter().filter(|p| p.is_installed()) {
+        let base = strip_arch_suffix(&pkg.name);
+        let Some(tier) = nvidia_userspace_tier(base) else {
+            continue;
+        };
+        let Some(upstream) = extract_nvidia_upstream_version(&pkg.version) else {
+            continue;
+        };
+        tiered[usize::from(tier - 1)].push((pkg.arch != "i386", upstream));
+    }
+
+    for candidates in tiered {
+        if candidates.is_empty() {
+            continue;
+        }
+        let has_native = candidates.iter().any(|(is_non_i386, _)| *is_non_i386);
+        let mut best: Option<String> = None;
+        for (is_non_i386, ver) in candidates {
+            if has_native && !is_non_i386 {
+                continue;
+            }
+            let is_higher = match &best {
+                None => true,
+                Some(cur) => {
+                    crate::debver::compare(&ver, cur).unwrap_or_else(|| ver.cmp(cur))
+                        == std::cmp::Ordering::Greater
+                }
+            };
+            if is_higher {
+                best = Some(ver);
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+
+    None
+}
+
 fn strip_arch_suffix(pkg: &str) -> &str {
     pkg.split_once(':').map_or(pkg, |(base, _)| base)
+}
+
+/// Role of a concrete installed Ubuntu versioned NVIDIA package that conflicts with
+/// CachyOS Master of NVIDIA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UbuntuNvidiaPkgRole {
+    /// Userspace libraries/utilities/firmware (`cachyos-nvidia-userspace-norse` / `:i386`).
+    Userspace,
+    /// DKMS/kernel module packages (`cachyos-nvidia-*-dkms-norse`).
+    KernelDkms,
+}
+
+/// Classifies a concrete Ubuntu versioned NVIDIA package name (without `:arch`).
+///
+/// Strictly excludes `cachyos-nvidia-*`, `nvidia-modprobe`, `nvidia-vaapi-driver`,
+/// `libnvidia-egl-*`, `libxnvctrl0`, `firmware-nvidia-graphics`, `cuda-toolkit*`,
+/// `nvidia-driver-libs`, `nvidia-driver-bin`, `nvidia-driver-cuda`, and
+/// `nvidia-driver-assistant`.
+#[must_use]
+pub fn classify_conflicting_ubuntu_nvidia_pkg(base: &str) -> Option<UbuntuNvidiaPkgRole> {
+    if base.starts_with("cachyos-nvidia-")
+        || matches!(
+            base,
+            "nvidia-modprobe"
+                | "nvidia-vaapi-driver"
+                | "libxnvctrl0"
+                | "firmware-nvidia-graphics"
+                | "nvidia-driver-libs"
+                | "nvidia-driver-bin"
+                | "nvidia-driver-cuda"
+                | "nvidia-driver-assistant"
+        )
+        || base.starts_with("libnvidia-egl-")
+        || base.starts_with("cuda-toolkit")
+    {
+        return None;
+    }
+
+    const DKMS_PREFIXES: &[&str] = &[
+        "nvidia-dkms-",
+        "nvidia-kernel-source-",
+        "linux-modules-nvidia-",
+        "linux-objects-nvidia-",
+        "linux-signatures-nvidia-",
+    ];
+    if DKMS_PREFIXES.iter().any(|p| base.starts_with(p)) {
+        return Some(UbuntuNvidiaPkgRole::KernelDkms);
+    }
+
+    const USERSPACE_PREFIXES: &[&str] = &[
+        "nvidia-driver-",
+        "nvidia-headless-",
+        "nvidia-kernel-common-",
+        "nvidia-firmware-",
+        "nvidia-utils-",
+        "nvidia-compute-utils-",
+        "xserver-xorg-video-nvidia-",
+        "libnvidia-gl-",
+        "libnvidia-compute-",
+        "libnvidia-decode-",
+        "libnvidia-encode-",
+        "libnvidia-extra-",
+        "libnvidia-fbc1-",
+        "libnvidia-cfg1-",
+        "libnvidia-common-",
+        "libnvidia-gpucomp-",
+    ];
+    if USERSPACE_PREFIXES.iter().any(|p| base.starts_with(p)) {
+        return Some(UbuntuNvidiaPkgRole::Userspace);
+    }
+    None
 }
 
 fn is_nvidia_userspace_pkg(base: &str) -> bool {
@@ -2433,13 +2633,18 @@ fn is_nvidia_userspace_pkg(base: &str) -> bool {
         "cachyos-nvidia-userspace-norse"
             | "cachyos-nvidia-libs-norse"
             | "nvidia-driver"
+            | "nvidia-open"
             | "nvidia-driver-libs"
             | "nvidia-driver-bin"
             | "libglx-nvidia0"
             | "libnvidia-glcore"
             | "libegl-nvidia0"
             | "xserver-xorg-video-nvidia"
-    )
+    ) || (base.starts_with("nvidia-open-") && base != "nvidia-open-dkms")
+        || matches!(
+            classify_conflicting_ubuntu_nvidia_pkg(base),
+            Some(UbuntuNvidiaPkgRole::Userspace)
+        )
 }
 
 fn is_nvidia_dkms_pkg(base: &str) -> bool {
@@ -2450,6 +2655,9 @@ fn is_nvidia_dkms_pkg(base: &str) -> bool {
             | "cachyos-nvidia-470xx-dkms-norse"
             | "nvidia-kernel-dkms"
             | "nvidia-kernel-open-dkms"
+    ) || matches!(
+        classify_conflicting_ubuntu_nvidia_pkg(base),
+        Some(UbuntuNvidiaPkgRole::KernelDkms)
     )
 }
 
@@ -2471,9 +2679,17 @@ fn extract_prebuilt_module_kernel(base: &str) -> Option<&str> {
     None
 }
 
+fn is_concrete_kernel_release_suffix(rest: &str) -> bool {
+    rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && rest.contains('-')
+        && rest.split('-').next().is_some_and(|v| v.contains('.'))
+}
+
 fn extract_kernel_image_release(base: &str) -> Option<&str> {
-    let rest = base.strip_prefix("linux-image-")?;
-    if !rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+    let rest = base
+        .strip_prefix("linux-image-unsigned-")
+        .or_else(|| base.strip_prefix("linux-image-"))?;
+    if !is_concrete_kernel_release_suffix(rest) {
         return None;
     }
     Some(rest.strip_suffix("-norse").unwrap_or(rest))
@@ -2481,7 +2697,7 @@ fn extract_kernel_image_release(base: &str) -> Option<&str> {
 
 fn extract_kernel_headers_release(base: &str) -> Option<&str> {
     let rest = base.strip_prefix("linux-headers-")?;
-    if !rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+    if !is_concrete_kernel_release_suffix(rest) {
         return None;
     }
     Some(rest.strip_suffix("-norse").unwrap_or(rest))
@@ -3211,7 +3427,7 @@ pub fn render_depmod_priority_conf() -> String {
 # Managed by debian-update (CachyOS NVIDIA Master)
 # Prefer newly built DKMS modules in updates/ over stale extramodules/ on older retained kernels,
 # while newest CachyOS kernels (with no DKMS override) load upstream extramodules/ directly.
-search updates extramodules built-in
+search updates extramodules ubuntu built-in
 "
     .to_owned()
 }
@@ -3516,6 +3732,12 @@ mod tests {
                 .expect("i386 meta");
         assert!(ready_meta.nvidia_i386_libs_installed);
         assert!(ready_meta.missing_i386_libs.is_empty());
+
+        let ready_ubuntu =
+            check_i386_readiness(&with_i386, &[pkg("libnvidia-gl-550", "i386", "ii ")])
+                .expect("ubuntu i386 meta");
+        assert!(ready_ubuntu.nvidia_i386_libs_installed);
+        assert!(ready_ubuntu.missing_i386_libs.is_empty());
 
         // Foreign architecture not enabled.
         let no_i386 = FakeRunner::new().on(
@@ -3846,11 +4068,16 @@ mod tests {
             .expect("userspace control");
         assert!(userspace.contains("Package: cachyos-nvidia-userspace-norse"));
         assert!(userspace.contains("Provides: nvidia-driver (= 620.73.04-1norse1)"));
+        assert!(userspace.contains("nvidia-driver-binary"));
+        assert!(userspace.contains("libnvidia-gl (= 620.73.04-1norse1)"));
+        assert!(userspace.contains("nvidia-utils (= 620.73.04-1norse1)"));
+        assert!(userspace.contains("nvidia-kernel-common (= 620.73.04-1norse1)"));
         assert!(
             userspace
                 .contains("Conflicts: nvidia-driver, nvidia-alternative, glx-alternative-nvidia")
         );
         assert!(userspace.contains("nvidia-driver-libs (<< 620.73.04-1norse1), nvidia-driver-libs (>> 620.73.04-1norse1)"));
+        assert!(userspace.contains("libnvidia-gl (<< 620.73.04-1norse1), libnvidia-gl (>> 620.73.04-1norse1)"));
         assert!(userspace.contains("Replaces: nvidia-driver"));
         assert!(userspace.contains("nvidia-modprobe"));
 
@@ -3859,7 +4086,9 @@ mod tests {
         assert!(libs32.contains("Architecture: i386"));
         assert!(libs32.contains("Multi-Arch: same"));
         assert!(libs32.contains("Provides: nvidia-driver-libs (= 620.73.04-1norse1)"));
+        assert!(libs32.contains("libnvidia-gl (= 620.73.04-1norse1)"));
         assert!(libs32.contains("nvidia-driver-libs (<< 620.73.04-1norse1), nvidia-driver-libs (>> 620.73.04-1norse1)"));
+        assert!(libs32.contains("libnvidia-gl (<< 620.73.04-1norse1), libnvidia-gl (>> 620.73.04-1norse1)"));
 
         let prebuilt = render_prebuilt_module_control(
             "7.3.5-2-cachyos",
@@ -3874,6 +4103,30 @@ mod tests {
         let dkms_ctrl = render_dkms_control("620.73.04", NvidiaDriverBranch::Open620, 90_000)
             .expect("dkms control");
         assert!(dkms_ctrl.contains("Package: cachyos-nvidia-open-dkms-norse"));
+        assert!(dkms_ctrl.contains("Provides: cachyos-nvidia-kmod-620.73.04, nvidia-dkms-kernel"));
+        assert!(dkms_ctrl.contains("Conflicts: nvidia-kernel-dkms, nvidia-kernel-open-dkms, nvidia-dkms-kernel, nvidia-kernel-source"));
+
+        let apt_pin = render_cachyos_nvidia_master_apt_pin();
+        assert!(apt_pin.contains("Pin: release o=Ubuntu"));
+        assert!(apt_pin.contains("Pin: release o=LP-PPA-graphics-drivers"));
+        assert!(apt_pin.contains("nvidia-driver-*"));
+        assert!(apt_pin.contains("linux-modules-nvidia-*"));
+        for pkg_line in apt_pin.lines().filter(|l| l.starts_with("Package:")) {
+            let tokens: Vec<&str> = pkg_line
+                .trim_start_matches("Package:")
+                .split_whitespace()
+                .collect();
+            assert!(!tokens.contains(&"libnvidia-*"));
+            assert!(!tokens.contains(&"nvidia-*"));
+            assert!(!tokens.contains(&"nvidia-modprobe"));
+            assert!(!tokens.contains(&"nvidia-vaapi-driver"));
+            assert!(!tokens.contains(&"libxnvctrl0"));
+            assert!(!tokens.contains(&"firmware-nvidia-graphics"));
+            assert!(!tokens.iter().any(|t| t.starts_with("libnvidia-egl-")));
+        }
+
+        let depmod = render_depmod_priority_conf();
+        assert!(depmod.contains("search updates extramodules ubuntu built-in"));
 
         // Hooks
         let hook = render_dkms_kernel_hook("620.73.04").expect("dkms hook");
@@ -4246,6 +4499,26 @@ mod tests {
             ..NvidiaTransactionState::default()
         };
         assert!(check_transaction_coherence(&plain_sim, &nouveau_state).is_ok());
+
+        // 6. Ubuntu unsigned kernel without headers -> VETO; Ubuntu kernel metapackage -> ignored.
+        let ubuntu_unsigned_no_hdr = Simulation {
+            changes: vec![make_chg(
+                "linux-image-unsigned-6.8.0-51-generic",
+                None,
+                "6.8.0-51.52",
+            )],
+            ..Simulation::default()
+        };
+        assert!(check_transaction_coherence(&ubuntu_unsigned_no_hdr, &state).is_err());
+
+        let ubuntu_meta = Simulation {
+            changes: vec![
+                make_chg("linux-image-generic-hwe-24.04", None, "6.14.0-15"),
+                make_chg("linux-image-686-pae", None, "6.12"),
+            ],
+            ..Simulation::default()
+        };
+        assert!(check_transaction_coherence(&ubuntu_meta, &state).is_ok());
     }
 
     #[test]
@@ -4444,5 +4717,85 @@ mod tests {
         assert!(!broken.all_coherent);
         assert!(!broken.purge_old_kernels_allowed);
         assert!(!broken.defects.is_empty());
+    }
+
+    #[test]
+    fn detect_nvidia_userspace_version_tiers_highest_branch_and_excludes_assistant() {
+        let mk = |name: &str, version: &str, arch: &str, status: &str| dpkg::Package {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            arch: arch.to_owned(),
+            status: status.to_owned(),
+            source: "nvidia-graphics-drivers".to_owned(),
+        };
+
+        // 1. Kubuntu transitional setup: Tier 2 concrete payload wins & picks highest branch.
+        let kubuntu_transitional = vec![
+            mk(
+                "nvidia-driver-610-open",
+                "615.78.08-0ubuntu1.26.10.1",
+                "amd64",
+                "ii ",
+            ),
+            mk(
+                "nvidia-driver-620-open",
+                "620.73.04-0ubuntu0.26.10.1",
+                "amd64",
+                "ii ",
+            ),
+            mk(
+                "nvidia-utils-620",
+                "620.73.04-0ubuntu0.26.10.1",
+                "amd64",
+                "ii ",
+            ),
+        ];
+        assert_eq!(
+            detect_nvidia_userspace_version(&kubuntu_transitional).as_deref(),
+            Some("620.73.04")
+        );
+
+        // 2. Tier 3 only: picks highest version via debver::compare.
+        let tier3_only = vec![
+            mk(
+                "nvidia-driver-610-open",
+                "615.78.08-0ubuntu1.26.10.1",
+                "amd64",
+                "ii ",
+            ),
+            mk(
+                "nvidia-driver-620-open",
+                "620.73.04-0ubuntu0.26.10.1",
+                "amd64",
+                "ii ",
+            ),
+        ];
+        assert_eq!(
+            detect_nvidia_userspace_version(&tier3_only).as_deref(),
+            Some("620.73.04")
+        );
+
+        // 3. Explicitly ignores nvidia-driver-assistant (even with a high version).
+        let assistant_only = vec![
+            mk("nvidia-driver-assistant", "999.0.0-1", "all", "ii "),
+            mk("nvidia-utils-580", "580.95.05-0ubuntu1", "amd64", "rc "),
+        ];
+        assert_eq!(detect_nvidia_userspace_version(&assistant_only), None);
+
+        // 4. Prefers non-i386 in highest populated tier, falls back to i386 if alone.
+        let arch_pref = vec![
+            mk("libnvidia-gl-610", "615.78.08-0ubuntu1", "amd64", "ii "),
+            mk("libnvidia-gl-620", "620.73.04-0ubuntu1", "i386", "ii "),
+        ];
+        assert_eq!(
+            detect_nvidia_userspace_version(&arch_pref).as_deref(),
+            Some("615.78.08")
+        );
+
+        let i386_only = vec![mk("libnvidia-gl-620", "620.73.04-0ubuntu1", "i386", "ii ")];
+        assert_eq!(
+            detect_nvidia_userspace_version(&i386_only).as_deref(),
+            Some("620.73.04")
+        );
     }
 }

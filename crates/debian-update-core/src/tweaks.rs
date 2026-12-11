@@ -9,9 +9,12 @@
 //! plans without touching `/etc` or `$HOME`. System-scope writes stay behind
 //! [`TWEAKS_SYSTEM_WRITE_OPEN`] until a real drill has passed.
 
+use crate::distro::DistroProfile;
+use crate::kernel;
+use crate::shield::{self, ShieldVerdict};
 use crate::sysroot::SysRoot;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -123,6 +126,14 @@ pub struct TweakStatus {
     pub resolved_path: PathBuf,
     /// Current state of the target path.
     pub state: TweakState,
+}
+
+impl TweakStatus {
+    /// Returns `true` when this tweak is inspectable and supported on the current host/kernel.
+    #[must_use]
+    pub const fn is_available(&self) -> bool {
+        !matches!(self.state, TweakState::Unreadable(_))
+    }
 }
 
 /// Pure file action produced by [`plan_apply`] or [`plan_revert`].
@@ -268,6 +279,82 @@ pub fn render_file(id: TweakId) -> String {
     format!("{MARKER_LINE}\n{body}")
 }
 
+/// Returns `true` when PipeWire appears installed under `root`
+/// (`/usr/bin/pipewire` or `/usr/share/pipewire`).
+#[must_use]
+pub fn pipewire_installed(root: &SysRoot) -> bool {
+    root.path("/usr/bin/pipewire").exists() || root.path("/usr/share/pipewire").is_dir()
+}
+
+/// Returns `true` when the running kernel under `root` provides the `ntsync` driver.
+///
+/// Checks `/dev/ntsync`, `/sys/module/ntsync`, and the running kernel's
+/// `/lib/modules/<release>/kernel/drivers/misc/ntsync.ko*` or `modules.builtin`
+/// (also checking `/usr/lib/modules/<release>` for usr-merged layouts).
+/// Fails soft to `true` only when `/lib/modules/<release>` cannot be inspected on minimal
+/// synthetic test roots without kernel module trees.
+#[must_use]
+pub fn ntsync_kernel_available(root: &SysRoot) -> bool {
+    const MAX_MODULES_BUILTIN_BYTES: u64 = 4 * 1024 * 1024;
+
+    if root.path("/dev/ntsync").exists() || root.path("/sys/module/ntsync").is_dir() {
+        return true;
+    }
+
+    let Some(running) = kernel::running(root) else {
+        return true;
+    };
+
+    let mod_dir = [
+        root.path(format!("/lib/modules/{}", running.release)),
+        root.path(format!("/usr/lib/modules/{}", running.release)),
+    ]
+    .into_iter()
+    .find(|p| p.is_dir());
+
+    let Some(mod_dir) = mod_dir else {
+        // Minimal synthetic test root without `/lib/modules/<release>` fails soft.
+        return true;
+    };
+
+    let misc_dir = mod_dir.join("kernel/drivers/misc");
+    if let Ok(entries) = fs::read_dir(&misc_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && name.starts_with("ntsync.ko")
+            {
+                return true;
+            }
+        }
+    }
+
+    let builtin_path = mod_dir.join("modules.builtin");
+    if let Ok(meta) = fs::symlink_metadata(&builtin_path)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_file()
+        && meta.len() <= MAX_MODULES_BUILTIN_BYTES
+        && let Ok(file) = fs::File::open(&builtin_path)
+    {
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_MODULES_BUILTIN_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_ok()
+            && buf.len() as u64 <= MAX_MODULES_BUILTIN_BYTES
+            && let Ok(text) = String::from_utf8(buf)
+        {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed == "ntsync.ko" || trimmed.ends_with("/ntsync.ko") {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
 /// Inspects the on-disk state of a single tweak without modifying any files.
 pub fn inspect_one(root: &SysRoot, home: Option<&Path>, id: TweakId) -> TweakStatus {
     let spec = spec(id);
@@ -290,10 +377,19 @@ pub fn inspect_one(root: &SysRoot, home: Option<&Path>, id: TweakId) -> TweakSta
     let meta = match fs::symlink_metadata(&resolved_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let state = match detect_external_tweak(root, home, id) {
+            let mut state = match detect_external_tweak(root, home, id) {
                 Some(source) => TweakState::ActiveExternally { source },
                 None => TweakState::NotApplied,
             };
+            if id == TweakId::Ntsync
+                && matches!(state, TweakState::NotApplied)
+                && !ntsync_kernel_available(root)
+            {
+                state = TweakState::Unreadable(
+                    "Kernel ntsync module is unavailable on the running kernel (requires Linux 6.14+ or backported ntsync)."
+                        .to_string(),
+                );
+            }
             return TweakStatus {
                 spec,
                 resolved_path,
@@ -380,6 +476,55 @@ pub fn inspect_all(root: &SysRoot, home: Option<&Path>) -> Vec<TweakStatus> {
     TweakId::ALL
         .into_iter()
         .map(|id| inspect_one(root, home, id))
+        .collect()
+}
+
+/// Inspects every supported tweak in canonical [`TweakId::ALL`] order and annotates
+/// [`DistroProfile`]-aware init/platform compatibility via [`shield::allows_tweak`].
+///
+/// Adapts `PipewireQuantum` post-apply instructions when `!profile.init.is_systemd()` and marks
+/// tweaks blocked/hidden by [`shield::allows_tweak`] (or `PipewireQuantum` on hosts with a
+/// populated `/usr` tree lacking PipeWire) when not already applied on disk.
+pub fn inspect_all_for_profile(
+    root: &SysRoot,
+    home: Option<&Path>,
+    profile: &DistroProfile,
+) -> Vec<TweakStatus> {
+    let has_usr_tree = root.base() == Path::new("/")
+        || root.path("/usr/bin").is_dir()
+        || root.path("/usr/share").is_dir();
+
+    TweakId::ALL
+        .into_iter()
+        .map(|id| {
+            let mut status = inspect_one(root, home, id);
+            if id == TweakId::PipewireQuantum && !profile.init.is_systemd() {
+                status.spec.post_apply_hint =
+                    "Restart PipeWire in your session or log out and back in for the new audio buffer quantum to apply.";
+            }
+            if id == TweakId::PipewireQuantum
+                && matches!(status.state, TweakState::NotApplied)
+                && has_usr_tree
+                && !pipewire_installed(root)
+            {
+                status.state = TweakState::Unreadable(
+                    "PipeWire is not installed on this system (/usr/bin/pipewire and /usr/share/pipewire not found)."
+                        .to_string(),
+                );
+            }
+            if matches!(status.state, TweakState::NotApplied) {
+                match shield::allows_tweak(profile, id) {
+                    ShieldVerdict::Hide { reason }
+                    | ShieldVerdict::HardBlock { reason, .. } => {
+                        status.state = TweakState::Unreadable(reason);
+                    }
+                    ShieldVerdict::Allow
+                    | ShieldVerdict::AllowWithNote { .. }
+                    | ShieldVerdict::WarnGate { .. } => {}
+                }
+            }
+            status
+        })
         .collect()
 }
 
@@ -504,12 +649,22 @@ fn detect_external_tweak(root: &SysRoot, home: Option<&Path>, id: TweakId) -> Op
             {
                 return Some(display_logical(root, &limits_conf));
             }
-            for dir in ["/etc/systemd/system.conf.d", "/etc/systemd/user.conf.d"] {
+            for dir in [
+                "/etc/systemd/system.conf.d",
+                "/usr/lib/systemd/system.conf.d",
+                "/etc/systemd/user.conf.d",
+            ] {
                 if let Some(p) = scan_dropin_dir(&root.path(dir), "conf", |text| {
                     text.lines().any(line_matches_systemd_nofile)
                 }) {
                     return Some(display_logical(root, &p));
                 }
+            }
+            let system_conf = root.path("/etc/systemd/system.conf");
+            if read_small_text(&system_conf)
+                .is_some_and(|text| text.lines().any(line_matches_systemd_nofile))
+            {
+                return Some(display_logical(root, &system_conf));
             }
             None
         }
@@ -639,16 +794,18 @@ fn detect_external_tweak(root: &SysRoot, home: Option<&Path>, id: TweakId) -> Op
             None
         }
         TweakId::NvmeDirectIo => {
-            if let Some(p) = scan_dropin_dir(&root.path("/etc/udev/rules.d"), "rules", |text| {
-                text.lines().any(|l| {
-                    let t = l.trim();
-                    !t.starts_with('#')
-                        && t.contains("nvme")
-                        && t.contains("queue/scheduler")
-                        && t.contains("none")
-                })
-            }) {
-                return Some(display_logical(root, &p));
+            for dir in ["/etc/udev/rules.d", "/usr/lib/udev/rules.d"] {
+                if let Some(p) = scan_dropin_dir(&root.path(dir), "rules", |text| {
+                    text.lines().any(|l| {
+                        let t = l.trim();
+                        !t.starts_with('#')
+                            && t.contains("nvme")
+                            && t.contains("queue/scheduler")
+                            && t.contains("none")
+                    })
+                }) {
+                    return Some(display_logical(root, &p));
+                }
             }
             let block_dir = root.path("/sys/block");
             if let Ok(entries) = fs::read_dir(&block_dir) {
@@ -688,18 +845,30 @@ fn detect_external_tweak(root: &SysRoot, home: Option<&Path>, id: TweakId) -> Op
             .map(|p| p.display().to_string())
         }
         TweakId::PipewireQuantum => {
-            let h = home?;
-            scan_dropin_dir(
-                &h.join(".config/pipewire/pipewire.conf.d"),
-                "conf",
-                |text| {
-                    text.lines().any(|l| {
-                        let code = l.split('#').next().unwrap_or("").trim();
-                        !code.is_empty() && code.contains("default.clock.quantum")
-                    })
-                },
-            )
-            .map(|p| p.display().to_string())
+            let has_quantum_prop = |text: &str| {
+                text.lines().any(|l| {
+                    let code = l.split('#').next().unwrap_or("").trim();
+                    !code.is_empty() && code.contains("default.clock.quantum")
+                })
+            };
+            if let Some(h) = home
+                && let Some(p) = scan_dropin_dir(
+                    &h.join(".config/pipewire/pipewire.conf.d"),
+                    "conf",
+                    has_quantum_prop,
+                )
+            {
+                return Some(p.display().to_string());
+            }
+            for dir in [
+                "/etc/pipewire/pipewire.conf.d",
+                "/usr/share/pipewire/pipewire.conf.d",
+            ] {
+                if let Some(p) = scan_dropin_dir(&root.path(dir), "conf", has_quantum_prop) {
+                    return Some(display_logical(root, &p));
+                }
+            }
+            None
         }
         TweakId::FastBootShutdown => {
             if let Some(p) =
@@ -1584,5 +1753,170 @@ mod tests {
         let nvme_rule = render_file(TweakId::NvmeDirectIo);
         assert!(nvme_rule.contains("SUBSYSTEM==\"block\""));
         assert!(nvme_rule.contains("ENV{DEVTYPE}==\"disk\""));
+    }
+
+    #[test]
+    fn detects_distro_default_pipewire_limits_and_nvme_external_tweaks() {
+        let dir = TempDir::new("distro-external-tweaks");
+        let root = SysRoot::at(dir.path().join("root"));
+        let home = dir.path().join("home");
+        fs::create_dir_all(root.base()).expect("create root");
+        fs::create_dir_all(&home).expect("create home");
+
+        // Ubuntu Studio / Pop!_OS PipeWire quantum default under /usr/share/pipewire/pipewire.conf.d
+        write_file(
+            &root.base().join("usr/share/pipewire/pipewire.conf.d/10-pop-quantum.conf"),
+            "context.properties = {\n    default.clock.quantum = 256\n}\n",
+        );
+        assert!(pipewire_installed(&root));
+        let pw_share = inspect_one(&root, Some(&home), TweakId::PipewireQuantum);
+        assert!(matches!(
+            pw_share.state,
+            TweakState::ActiveExternally { ref source }
+                if source == "/usr/share/pipewire/pipewire.conf.d/10-pop-quantum.conf"
+        ));
+
+        // /etc/pipewire/pipewire.conf.d takes precedence over /usr/share/pipewire/pipewire.conf.d
+        write_file(
+            &root.base().join("etc/pipewire/pipewire.conf.d/20-studio.conf"),
+            "context.properties = {\n    default.clock.quantum = 512\n}\n",
+        );
+        let pw_etc = inspect_one(&root, Some(&home), TweakId::PipewireQuantum);
+        assert!(matches!(
+            pw_etc.state,
+            TweakState::ActiveExternally { ref source }
+                if source == "/etc/pipewire/pipewire.conf.d/20-studio.conf"
+        ));
+
+        // FileLimits via /etc/systemd/system.conf and /usr/lib/systemd/system.conf.d
+        write_file(
+            &root.base().join("usr/lib/systemd/system.conf.d/10-nofile.conf"),
+            "[Manager]\nDefaultLimitNOFILE=524288:1048576\n",
+        );
+        let limits_usr = inspect_one(&root, Some(&home), TweakId::FileLimits);
+        assert!(matches!(
+            limits_usr.state,
+            TweakState::ActiveExternally { ref source }
+                if source == "/usr/lib/systemd/system.conf.d/10-nofile.conf"
+        ));
+
+        let dir2 = TempDir::new("distro-system-conf");
+        let root2 = SysRoot::at(dir2.path().join("root"));
+        fs::create_dir_all(root2.base()).expect("create root2");
+        write_file(
+            &root2.base().join("etc/systemd/system.conf"),
+            "[Manager]\nDefaultLimitNOFILE=524288\n",
+        );
+        let limits_main = inspect_one(&root2, Some(&home), TweakId::FileLimits);
+        assert!(matches!(
+            limits_main.state,
+            TweakState::ActiveExternally { ref source } if source == "/etc/systemd/system.conf"
+        ));
+
+        // Pop!_OS /usr/lib/udev/rules.d/60-ioschedulers.rules for NvmeDirectIo
+        write_file(
+            &root.base().join("usr/lib/udev/rules.d/60-ioschedulers.rules"),
+            "ACTION==\"add|change\", KERNEL==\"nvme[0-9]*n[0-9]*\", ATTR{queue/scheduler}=\"none\"\n",
+        );
+        let nvme = inspect_one(&root, Some(&home), TweakId::NvmeDirectIo);
+        assert!(matches!(
+            nvme.state,
+            TweakState::ActiveExternally { ref source }
+                if source == "/usr/lib/udev/rules.d/60-ioschedulers.rules"
+        ));
+    }
+
+    #[test]
+    fn ntsync_kernel_availability_checks_modules_and_blocks_missing_kernels() {
+        let dir = TempDir::new("ntsync-avail");
+        let root = SysRoot::at(dir.path().join("root"));
+        let home = dir.path().join("home");
+        fs::create_dir_all(root.base()).expect("create root");
+        fs::create_dir_all(&home).expect("create home");
+
+        // Minimal synthetic root without /lib/modules fails soft.
+        assert!(ntsync_kernel_available(&root));
+
+        // Ubuntu 24.04 GA 6.8 kernel with populated /lib/modules/<uname> lacking ntsync -> false.
+        write_file(
+            &root.base().join("proc/sys/kernel/osrelease"),
+            "6.8.0-45-generic\n",
+        );
+        write_file(
+            &root.base().join("lib/modules/6.8.0-45-generic/modules.builtin"),
+            "kernel/drivers/misc/mei/mei.ko\n",
+        );
+        assert!(!ntsync_kernel_available(&root));
+        let st = inspect_one(&root, Some(&home), TweakId::Ntsync);
+        assert!(!st.is_available());
+        assert!(matches!(st.state, TweakState::Unreadable(ref msg) if msg.contains("ntsync")));
+        assert!(plan_apply(&st, true).is_err());
+
+        // Compressed ntsync.ko.zst present -> true.
+        write_file(
+            &root.base().join("lib/modules/6.8.0-45-generic/kernel/drivers/misc/ntsync.ko.zst"),
+            "stub",
+        );
+        assert!(ntsync_kernel_available(&root));
+        let st_ok = inspect_one(&root, Some(&home), TweakId::Ntsync);
+        assert!(st_ok.is_available());
+        assert_eq!(st_ok.state, TweakState::NotApplied);
+
+        // Builtin ntsync.ko in modules.builtin -> true.
+        let dir_builtin = TempDir::new("ntsync-builtin");
+        let root_builtin = SysRoot::at(dir_builtin.path().join("root"));
+        write_file(
+            &root_builtin.base().join("proc/sys/kernel/osrelease"),
+            "6.14.0-1-amd64\n",
+        );
+        write_file(
+            &root_builtin.base().join("lib/modules/6.14.0-1-amd64/modules.builtin"),
+            "kernel/drivers/misc/ntsync.ko\n",
+        );
+        assert!(ntsync_kernel_available(&root_builtin));
+    }
+
+    #[test]
+    fn inspect_all_for_profile_marks_non_systemd_tweaks_and_adapts_pipewire_hint() {
+        let dir = TempDir::new("profile-sysvinit");
+        let root = SysRoot::at(dir.path().join("root"));
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("create home");
+        write_file(&root.base().join("etc/os-release"), "ID=devuan\n");
+        write_file(&root.base().join("etc/inittab"), "id:2:initdefault:\n");
+        write_file(&root.base().join("usr/bin/pipewire"), "");
+
+        let profile = DistroProfile::detect(&root);
+        assert!(!profile.init.is_systemd());
+
+        let statuses = inspect_all_for_profile(&root, Some(&home), &profile);
+        assert_eq!(statuses.len(), 9);
+
+        for hidden_id in [
+            TweakId::TransparentHugepages,
+            TweakId::ShaderDiskCache,
+            TweakId::FastBootShutdown,
+        ] {
+            let st = statuses
+                .iter()
+                .find(|s| s.spec.id == hidden_id)
+                .expect("hidden tweak present");
+            assert!(
+                matches!(st.state, TweakState::Unreadable(ref r) if r.contains("systemd")),
+                "expected {hidden_id:?} to be marked unavailable on SysVinit, got {:?}",
+                st.state
+            );
+        }
+
+        let pw = statuses
+            .iter()
+            .find(|s| s.spec.id == TweakId::PipewireQuantum)
+            .expect("pipewire present");
+        assert_eq!(pw.state, TweakState::NotApplied);
+        assert!(
+            !pw.spec.post_apply_hint.contains("systemctl"),
+            "non-systemd PipeWire hint must not mention systemctl: {}",
+            pw.spec.post_apply_hint
+        );
     }
 }

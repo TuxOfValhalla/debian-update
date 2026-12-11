@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
+use debian_update_core::distro::DistroKind;
 use debian_update_core::progress::{Event, Phase, PkgAction, Step, StepId};
 use debian_update_gui::App;
 use debian_update_gui::app::{DoctorTab, Page, ThemeChoice, UpdatesTab, UpdatesView};
@@ -592,5 +593,38 @@ fn gallery_renders_navy_and_rose_overviews() {
             assert_eq!(theme::tokens(&h.ctx).look, look);
             capture_scene(&mut h, &format!("overview_{pack}_{mode}_1x.png"));
         }
+    }
+}
+
+#[test]
+fn gallery_renders_kubuntu_and_mint_overviews() {
+    let cases = [
+        (
+            DistroKind::Kubuntu,
+            "Kubuntu 26.10",
+            "Kubuntu 26.10",
+            "6.19.0-cachyos-bore",
+            "overview_kubuntu_dark_1x.png",
+        ),
+        (
+            DistroKind::LinuxMint,
+            "Linux Mint 27",
+            "Linux Mint 27",
+            "6.17.0-generic",
+            "overview_mint_dark_1x.png",
+        ),
+    ];
+
+    for (kind, brand_sub, pretty_name, kernel, filename) in cases {
+        let mut app = base_app(Page::Overview);
+        app.set_distro_kind(kind);
+        app.settings.look = Look::for_distro(kind);
+        app.settings.theme = ThemeChoice::Dark;
+        app.model.facts.brand_release = Some(brand_sub.to_owned());
+        app.model.facts.system = Some(pretty_name.to_owned());
+        app.model.facts.kernel = Some(kernel.to_owned());
+        let mut h = build_harness(app);
+        assert_eq!(theme::tokens(&h.ctx).look, Look::for_distro(kind));
+        capture_scene(&mut h, filename);
     }
 }

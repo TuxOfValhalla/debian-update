@@ -15,6 +15,7 @@ use debian_update_core::flatpak::{self, FlatpakCheck};
 use debian_update_core::plan::{self, SafeFullUpgradeVerdict};
 use debian_update_core::progress::{Part, Plan, PlanRow};
 use debian_update_core::runner::{Cmd, CommandRunner, Output};
+use debian_update_core::snap::{self, SnapCheck};
 use debian_update_core::status::{CheckState, StatusView};
 use debian_update_core::statusfile;
 use debian_update_core::sysroot::SysRoot;
@@ -284,6 +285,8 @@ pub fn free_on_root(text: &str) -> Option<u64> {
 pub struct Model {
     /// The upgrade simulation, or why there is none.
     pub apt: Result<Simulation, String>,
+    /// Cached kept-back package names from `status.json` available before a simulation finishes.
+    pub cached_kept_back: Vec<String>,
     /// Selected APT upgrade mode (`Action::Upgrade` or RustGuard-verified `Action::FullUpgrade`).
     pub upgrade_action: Action,
     /// RustGuard verdict on whether held-back packages can be unlocked safely via `full-upgrade`.
@@ -292,6 +295,7 @@ pub struct Model {
     pub plan: Plan,
     pub audit: Audit,
     pub flatpak: FlatpakCheck,
+    pub snap: SnapCheck,
     pub facts: Facts,
 }
 
@@ -305,8 +309,8 @@ fn kernels(sim: &Simulation) -> Vec<&str> {
         .collect()
 }
 
-/// The plan rows in the order of `docs/terminal-design.md` §2.2: APT, kernel, held, Flatpak.
-pub fn plan_of(sim: Option<&Simulation>, flatpak: &FlatpakCheck) -> Plan {
+/// The plan rows in the order of `docs/terminal-design.md` §2.2: APT, kernel, held, Flatpak, Snap.
+pub fn plan_of(sim: Option<&Simulation>, flatpak: &FlatpakCheck, snap: &SnapCheck) -> Plan {
     let mut rows = Vec::new();
     let mut push = |part, count: usize, detail: Option<String>| {
         if count > 0 {
@@ -325,6 +329,9 @@ pub fn plan_of(sim: Option<&Simulation>, flatpak: &FlatpakCheck) -> Plan {
     }
     if let FlatpakCheck::Ok(refs) = flatpak {
         push(Part::Flatpak, refs.len(), None);
+    }
+    if let SnapCheck::Ok(snaps) | SnapCheck::Unverified(snaps) = snap {
+        push(Part::Snap, snaps.len(), None);
     }
     Plan {
         rows,
@@ -462,14 +469,17 @@ impl Model {
             AptCheck::Failed(e) | AptCheck::Unknown(e) => Err(e),
         };
         let flatpak = flatpak::updates(runner);
-        let plan = plan_of(apt.as_ref().ok(), &flatpak);
+        let snap = snap::updates(runner);
+        let plan = plan_of(apt.as_ref().ok(), &flatpak, &snap);
         Model {
             apt,
+            cached_kept_back: Vec::new(),
             upgrade_action: resolved.action,
             safe_full_upgrade: resolved.verdict,
             plan,
             audit: dpkg::audit(runner),
             flatpak,
+            snap,
             facts,
         }
     }
@@ -514,6 +524,7 @@ impl Model {
             }
         }
 
+        let cached_kept_back = view.kept_back.clone();
         let sim = Simulation {
             changes,
             removals: Vec::new(),
@@ -549,14 +560,19 @@ impl Model {
             }
         };
 
-        let mut plan = plan_of(Some(&sim), &flatpak);
-        if !view.snap_updates.is_empty() {
-            plan.rows.push(PlanRow {
-                part: Part::Snap,
-                count: view.snap_updates.len(),
-                detail: None,
-            });
-        }
+        let snap = if !view.snap_updates.is_empty() {
+            SnapCheck::Ok(view.snap_updates.clone())
+        } else {
+            match view.state("snap") {
+                CheckState::Ok => SnapCheck::Ok(Vec::new()),
+                CheckState::NotInstalled | CheckState::Unknown | CheckState::Skipped => {
+                    SnapCheck::NotInstalled
+                }
+                CheckState::Failed => SnapCheck::Failed("cached snap check failed".to_owned()),
+            }
+        };
+
+        let plan = plan_of(Some(&sim), &flatpak, &snap);
 
         let audit = if view.dpkg_interrupted == Some(true) {
             Audit::Problems("dpkg was interrupted".to_owned())
@@ -566,11 +582,13 @@ impl Model {
 
         Model {
             apt: Ok(sim),
+            cached_kept_back,
             upgrade_action: Action::Upgrade,
             safe_full_upgrade: SafeFullUpgradeVerdict::NotNeeded,
             plan,
             audit,
             flatpak,
+            snap,
             facts,
         }
     }
@@ -581,7 +599,10 @@ impl Model {
     /// background thread.
     pub fn from_cached_status(root: &SysRoot, facts: Facts) -> Model {
         let mut rows = Vec::new();
+        let mut cached_kept_back = Vec::new();
+        let mut snap = SnapCheck::NotInstalled;
         if let Some(view) = read_cached_status(root) {
+            cached_kept_back = view.kept_back.clone();
             let mut push = |part, count: usize| {
                 if count > 0 {
                     rows.push(PlanRow {
@@ -595,9 +616,13 @@ impl Model {
             push(Part::Held, view.kept_back.len());
             push(Part::Flatpak, view.flatpak_updates.len());
             push(Part::Snap, view.snap_updates.len());
+            if !view.snap_updates.is_empty() {
+                snap = SnapCheck::Ok(view.snap_updates);
+            }
         }
         Model {
             apt: Err(String::new()),
+            cached_kept_back,
             upgrade_action: Action::Upgrade,
             safe_full_upgrade: SafeFullUpgradeVerdict::NotNeeded,
             plan: Plan {
@@ -606,6 +631,7 @@ impl Model {
             },
             audit: Audit::Clean,
             flatpak: FlatpakCheck::NotInstalled,
+            snap,
             facts,
         }
     }
@@ -618,6 +644,14 @@ impl Model {
     /// The simulation, or an empty one.
     pub fn sim(&self) -> Option<&Simulation> {
         self.apt.as_ref().ok()
+    }
+
+    /// Kept-back package names from the live simulation, falling back to cached `status.json`
+    /// names while a startup refresh is still running.
+    pub fn kept_back_packages(&self) -> &[String] {
+        self.sim()
+            .map(|s| s.kept_back.as_slice())
+            .unwrap_or(&self.cached_kept_back)
     }
 
     /// How many updates the plan installs (APT changes and Flatpak refs).
@@ -865,5 +899,17 @@ mod tests {
 
         let non_debian = "ID=arch\nPRETTY_NAME=\"Arch Linux\"\n";
         assert_eq!(debian_brand_release(non_debian, ""), None);
+    }
+
+    #[test]
+    fn from_cached_status_preserves_kept_back_packages_while_sim_is_none() {
+        let dir = TempDir::new("gui-cached-kept-back").expect("tempdir");
+        let now = 1_800_000_000u64;
+        write_status_json(dir.path(), &sample_v2_status_json(now - 7200));
+
+        let model = Model::from_cached_status(&SysRoot::at(dir.path()), Facts::default());
+        assert!(model.sim().is_none());
+        assert_eq!(model.held(), 1);
+        assert_eq!(model.kept_back_packages(), ["mesa-vulkan-drivers"]);
     }
 }

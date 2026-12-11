@@ -831,7 +831,12 @@ fn render_locked_partition_card(
                             if !part.fs_type.trim().is_empty() {
                                 widgets::badge(ui, &part.fs_type, Tone::Neutral, None);
                             }
-                            widgets::badge(ui, "Protected OS", Tone::Neutral, None);
+                            widgets::badge(
+                    ui,
+                    crate::tr(ui, debian_update_i18n::Key::GUI_DISKS_PROTECTED_OS),
+                    Tone::Neutral,
+                    None,
+                );
                         });
                     });
                     let mut meta = vec![part.device_path.clone(), bytes(part.size_bytes)];
@@ -925,10 +930,15 @@ fn render_configure_card(
         // -----------------------------------------------------------------
         // 1. Easy Mode (default): just enter a Disk Name -> /mnt/<NAME>
         // -----------------------------------------------------------------
-        widgets::section_cap(ui, "Easy setup", true);
+        widgets::section_cap(
+            ui,
+            crate::tr(ui, debian_update_i18n::Key::GUI_DISKS_EASY_SETUP),
+            true,
+        );
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = space::XS;
-            widgets::label(ui, "Disk name", Txt::Label, t.text);
+            let disk_name_lbl = crate::tr(ui, debian_update_i18n::Key::GUI_DISKS_DISK_NAME);
+            widgets::label(ui, disk_name_lbl, Txt::Label, t.text);
             let name_resp = ui.add(
                 egui::TextEdit::singleline(&mut state.disk_name)
                     .hint_text("Games, Media, SSD2")
@@ -964,7 +974,13 @@ fn render_configure_card(
         // -----------------------------------------------------------------
         // 2. Expandable GNOME Disks-style Advanced Settings
         // -----------------------------------------------------------------
-        if widgets::expander(ui, "Advanced Settings", state.advanced_open).clicked() {
+        if widgets::expander(
+            ui,
+            crate::tr(ui, debian_update_i18n::Key::GUI_DISKS_ADVANCED),
+            state.advanced_open,
+        )
+        .clicked()
+        {
             state.advanced_open = !state.advanced_open;
         }
 
@@ -988,7 +1004,12 @@ fn render_configure_card(
                         .format_fstab_spec(&current_id_val);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = space::XS;
-                        widgets::label(ui, "Identify As", Txt::Label, t.text);
+                        widgets::label(
+                ui,
+                crate::tr(ui, debian_update_i18n::Key::GUI_DISKS_IDENTIFY_AS),
+                Txt::Label,
+                t.text,
+            );
                         widgets::select(
                             ui,
                             "disks-identify-as",
@@ -1081,7 +1102,12 @@ fn render_configure_card(
                     // D. Mount Options (editable, pre-filled with RustGuard's detected options)
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = space::XS;
-                        widgets::label(ui, "Mount Options", Txt::Label, t.text);
+                        widgets::label(
+                ui,
+                crate::tr(ui, debian_update_i18n::Key::GUI_DISKS_MOUNT_OPTS),
+                Txt::Label,
+                t.text,
+            );
                         let opts_resp = ui.add(
                             egui::TextEdit::singleline(&mut state.mount_options)
                                 .hint_text("rw,exec,noatime,nofail,x-systemd.device-timeout=10s")
@@ -1104,7 +1130,12 @@ fn render_configure_card(
                     // E. Dump & fsck pass (0 0 default vs 0 2 for ext4/xfs/f2fs)
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = space::XS;
-                        widgets::label(ui, "Filesystem Check (dump & fsck pass)", Txt::Label, t.text);
+                        widgets::label(
+                ui,
+                crate::tr(ui, debian_update_i18n::Key::GUI_DISKS_FSCK_LABEL),
+                Txt::Label,
+                t.text,
+            );
                         if fs.supports_fsck_pass2() {
                             let pass_shown = if state.passno == 2 {
                                 "0 2 - Check filesystem at boot (pass 2)"
@@ -1277,7 +1308,15 @@ fn render_configure_card(
                     };
                 }
             });
-            if widgets::button(ui, "Cancel", None, Kind::Ghost, Size::Normal).clicked() {
+            if widgets::button(
+                ui,
+                crate::tr(ui, debian_update_i18n::Key::GUI_COMMON_CANCEL),
+                None,
+                Kind::Ghost,
+                Size::Normal,
+            )
+            .clicked()
+            {
                 state.reset();
             }
             if part.is_managed
@@ -1318,17 +1357,28 @@ pub fn show_disks_view(
 
     ui.spacing_mut().item_spacing.y = space::LG;
 
+    let i18n = crate::i18n_of(ui);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::MD;
-        widgets::label_line(ui, "Disks & Mounts", Txt::Title, t.text);
-        let refresh =
-            widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small);
+        widgets::label_line(
+            ui,
+            i18n.get(debian_update_i18n::Key::GUI_DOCTOR_TAB_DISKS),
+            Txt::Title,
+            t.text,
+        );
+        let refresh = widgets::button(
+            ui,
+            i18n.get(debian_update_i18n::Key::GUI_COMMON_REFRESH),
+            Some(Icon::Restart),
+            Kind::Ghost,
+            Size::Small,
+        );
         help_card::attach(
             &refresh,
             &help_spec(
                 "Refresh storage map",
                 "Re-scans attached drives, mount points, and /etc/fstab without modifying any disk.",
-                &["Read-only", "Zero root"],
+                &[i18n.get(debian_update_i18n::Key::GUI_COMMON_READ_ONLY), "Zero root"],
                 Some("Inspects lsblk, /proc/self/mountinfo, and /etc/fstab."),
                 Some("lsblk -f"),
             ),
@@ -1340,7 +1390,7 @@ pub fn show_disks_view(
 
     widgets::label(
         ui,
-        "Enter a disk name to mount secondary drives permanently at /mnt/<NAME> with rw,exec,noatime and boot-safe nofail defaults. System and multiboot partitions are locked read-only; formatting and partitioning are never offered.",
+        i18n.get(debian_update_i18n::Key::GUI_DISKS_INTRO),
         Txt::Body,
         t.text_muted,
     );
@@ -1369,10 +1419,15 @@ pub fn show_disks_view(
                 widgets::tile(ui, Icon::Disk, Tone::Neutral, true, size::TILE);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = space::XS;
-                    widgets::label(ui, "No partitions detected", Txt::Title, t.text);
                     widgets::label(
                         ui,
-                        "Connect a data drive or click Refresh to re-scan storage devices.",
+                        i18n.get(debian_update_i18n::Key::GUI_DISKS_EMPTY_TITLE),
+                        Txt::Title,
+                        t.text,
+                    );
+                    widgets::label(
+                        ui,
+                        i18n.get(debian_update_i18n::Key::GUI_DISKS_EMPTY_SUB),
                         Txt::Body,
                         t.text_muted,
                     );
@@ -1392,7 +1447,11 @@ pub fn show_disks_view(
             .collect();
 
         if !data_parts.is_empty() {
-            widgets::section_cap(ui, "Data drives", true);
+            widgets::section_cap(
+                ui,
+                i18n.get(debian_update_i18n::Key::GUI_DISKS_DATA_DRIVES),
+                true,
+            );
             let avail = ui.available_width();
             let gap = space::MD;
             let cols: usize = if avail >= 640.0 { 2 } else { 1 };

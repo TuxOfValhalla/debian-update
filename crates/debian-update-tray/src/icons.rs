@@ -9,6 +9,9 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 use crate::model::{Frame, Kind};
+use debian_update_core::distro::{DistroKind, DistroProfile};
+use debian_update_core::sysroot::SysRoot;
+use resvg::{tiny_skia, usvg};
 use std::path::{Path, PathBuf};
 
 /// Largest tray canvas edge in pixels; the first pixmap of every picture.
@@ -24,6 +27,241 @@ pub type Sized = Vec<Pixmap>;
 const EMBEDDED_OK: &[u8] = include_bytes!("../../../assets/debian-update-ok.png");
 const EMBEDDED_PENDING: &[u8] = include_bytes!("../../../assets/debian-update-pending.png");
 const EMBEDDED_CHECKING: &[u8] = include_bytes!("../../../assets/debian-update-checking.png");
+
+/// Approved full-color distro & official Ubuntu flavor SVGs (`viewBox="0 0 48 48"`),
+/// rasterized once at startup on non-Debian distros (untouched Debian PNGs stay primary on Debian).
+const SVG_DEBIAN: &[u8] = include_bytes!("../../debian-update-gui/assets/brand/distros/debian.svg");
+const SVG_LINUXMINT: &[u8] =
+    include_bytes!("../../debian-update-gui/assets/brand/distros/linuxmint.svg");
+const SVG_LMDE: &[u8] = include_bytes!("../../debian-update-gui/assets/brand/distros/lmde.svg");
+const SVG_POPOS: &[u8] = include_bytes!("../../debian-update-gui/assets/brand/distros/popos.svg");
+const SVG_UBUNTU: &[u8] = include_bytes!("../../debian-update-gui/assets/brand/distros/ubuntu.svg");
+const SVG_KUBUNTU: &[u8] =
+    include_bytes!("../../debian-update-gui/assets/brand/distros/kubuntu.svg");
+const SVG_XUBUNTU: &[u8] =
+    include_bytes!("../../debian-update-gui/assets/brand/distros/xubuntu.svg");
+const SVG_LUBUNTU: &[u8] =
+    include_bytes!("../../debian-update-gui/assets/brand/distros/lubuntu.svg");
+const SVG_UBUNTU_MATE: &[u8] =
+    include_bytes!("../../debian-update-gui/assets/brand/distros/ubuntu-mate.svg");
+const SVG_UBUNTU_BUDGIE: &[u8] =
+    include_bytes!("../../debian-update-gui/assets/brand/distros/ubuntu-budgie.svg");
+const SVG_UBUNTU_STUDIO: &[u8] =
+    include_bytes!("../../debian-update-gui/assets/brand/distros/ubuntu-studio.svg");
+const SVG_UBUNTU_CINNAMON: &[u8] =
+    include_bytes!("../../debian-update-gui/assets/brand/distros/ubuntu-cinnamon.svg");
+const SVG_UBUNTU_UNITY: &[u8] =
+    include_bytes!("../../debian-update-gui/assets/brand/distros/ubuntu-unity.svg");
+const SVG_UBUNTU_KYLIN: &[u8] =
+    include_bytes!("../../debian-update-gui/assets/brand/distros/ubuntu-kylin.svg");
+const SVG_EDUBUNTU: &[u8] =
+    include_bytes!("../../debian-update-gui/assets/brand/distros/edubuntu.svg");
+const SVG_MXLINUX: &[u8] =
+    include_bytes!("../../debian-update-gui/assets/brand/distros/mxlinux.svg");
+const SVG_DEVUAN: &[u8] = include_bytes!("../../debian-update-gui/assets/brand/distros/devuan.svg");
+const SVG_ANTIX: &[u8] = include_bytes!("../../debian-update-gui/assets/brand/distros/antix.svg");
+const SVG_SPARKY: &[u8] = include_bytes!("../../debian-update-gui/assets/brand/distros/sparky.svg");
+const SVG_KALI: &[u8] = include_bytes!("../../debian-update-gui/assets/brand/distros/kali.svg");
+const SVG_ZORIN: &[u8] = include_bytes!("../../debian-update-gui/assets/brand/distros/zorin.svg");
+const SVG_GENERIC_LINUX: &[u8] =
+    include_bytes!("../../debian-update-gui/assets/brand/distros/generic-linux.svg");
+
+/// Returns the embedded full-color SVG bytes for `kind`.
+#[must_use]
+pub const fn distro_svg_bytes(kind: DistroKind) -> &'static [u8] {
+    match kind {
+        DistroKind::Debian => SVG_DEBIAN,
+        DistroKind::LinuxMint => SVG_LINUXMINT,
+        DistroKind::Lmde => SVG_LMDE,
+        DistroKind::PopOs => SVG_POPOS,
+        DistroKind::Ubuntu => SVG_UBUNTU,
+        DistroKind::Kubuntu => SVG_KUBUNTU,
+        DistroKind::Xubuntu => SVG_XUBUNTU,
+        DistroKind::Lubuntu => SVG_LUBUNTU,
+        DistroKind::UbuntuMate => SVG_UBUNTU_MATE,
+        DistroKind::UbuntuBudgie => SVG_UBUNTU_BUDGIE,
+        DistroKind::UbuntuStudio => SVG_UBUNTU_STUDIO,
+        DistroKind::UbuntuCinnamon => SVG_UBUNTU_CINNAMON,
+        DistroKind::UbuntuUnity => SVG_UBUNTU_UNITY,
+        DistroKind::UbuntuKylin => SVG_UBUNTU_KYLIN,
+        DistroKind::Edubuntu => SVG_EDUBUNTU,
+        DistroKind::MxLinux => SVG_MXLINUX,
+        DistroKind::Devuan => SVG_DEVUAN,
+        DistroKind::AntiX => SVG_ANTIX,
+        DistroKind::Sparky => SVG_SPARKY,
+        DistroKind::Kali => SVG_KALI,
+        DistroKind::Zorin => SVG_ZORIN,
+        DistroKind::UnknownDebianLike => SVG_GENERIC_LINUX,
+    }
+}
+
+/// Rasterizes SVG bytes into a straight RGBA8 `size × size` buffer and immediately drops the
+/// `usvg::Tree` so zero vector DOM memory stays resident.
+pub fn rasterize_svg(bytes: &[u8], size: u32) -> Option<Rgba> {
+    let size = size.max(1);
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
+    let mut pixmap = tiny_skia::Pixmap::new(size, size)?;
+    let s = tree.size();
+    let sx = size as f32 / s.width().max(1.0);
+    let sy = size as f32 / s.height().max(1.0);
+    resvg::render(&tree, tiny_skia::Transform::from_scale(sx, sy), &mut pixmap.as_mut());
+    drop(tree);
+    let premul = pixmap.take();
+    let mut data = vec![0u8; premul.len()];
+    for (src, dst) in premul.chunks_exact(4).zip(data.chunks_exact_mut(4)) {
+        let a = src[3];
+        if a == 0 {
+            continue;
+        }
+        let af = f32::from(a) / 255.0;
+        dst[0] = (f32::from(src[0]) / af).round().clamp(0.0, 255.0) as u8;
+        dst[1] = (f32::from(src[1]) / af).round().clamp(0.0, 255.0) as u8;
+        dst[2] = (f32::from(src[2]) / af).round().clamp(0.0, 255.0) as u8;
+        dst[3] = a;
+    }
+    Some(Rgba {
+        width: size,
+        height: size,
+        data,
+    })
+}
+
+/// Blends a straight RGBA pixel `(r, g, b, alpha_0_1)` over the straight RGBA pixel at `dst`.
+fn blend_over(dst: &mut [u8], r: f32, g: f32, b: f32, src_a: f32) {
+    let sa = src_a.clamp(0.0, 1.0);
+    if sa <= 1e-6 {
+        return;
+    }
+    let da = f32::from(dst[3]) / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 1e-6 {
+        return;
+    }
+    let dr = f32::from(dst[0]);
+    let dg = f32::from(dst[1]);
+    let db = f32::from(dst[2]);
+    dst[0] = ((r * sa + dr * da * (1.0 - sa)) / out_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[1] = ((g * sa + dg * da * (1.0 - sa)) / out_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[2] = ((b * sa + db * da * (1.0 - sa)) / out_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+/// Shortest distance from point `(px, py)` to line segment `(ax, ay)-(bx, by)`.
+fn segment_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 <= 1e-6 {
+        0.0
+    } else {
+        (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+    };
+    let cx = ax + t * dx;
+    let cy = ay + t * dy;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
+/// Composites the Calm Glass lower-right status badge onto `base`:
+/// - `pending == false` (Idle / Up to date): Arch-blue `#1793D1` disc with dark ring and crisp check.
+/// - `pending == true` (Updates ready): calm red `#E5484D` accent dot/disc with dark ring and crisp down-arrow.
+/// Never draws an error badge.
+pub fn composite_status_badge(base: &Rgba, pending: bool) -> Rgba {
+    let mut out = base.clone();
+    let (w, h) = (base.width as f32, base.height as f32);
+    let cx = w * 0.76;
+    let cy = h * 0.76;
+    let outer_r = w * 0.22;
+    let ring_w = (w * 0.042).max(1.25);
+    let inner_r = (outer_r - ring_w).max(1.0);
+    let (fill_r, fill_g, fill_b) = if pending {
+        (229.0, 72.0, 77.0) // #E5484D crisp pending accent
+    } else {
+        (23.0, 147.0, 209.0) // #1793D1 Arch-blue up-to-date badge
+    };
+    let stroke_half = (outer_r * 0.14).max(0.85);
+    for y in 0..base.height {
+        for x in 0..base.width {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+            if d > outer_r + 1.0 {
+                continue;
+            }
+            let idx = ((y * base.width + x) * 4) as usize;
+            let outer_cov = (outer_r + 0.5 - d).clamp(0.0, 1.0);
+            if outer_cov > 0.0 {
+                blend_over(&mut out.data[idx..idx + 4], 10.0, 12.0, 17.0, outer_cov);
+            }
+            let inner_cov = (inner_r + 0.5 - d).clamp(0.0, 1.0);
+            if inner_cov > 0.0 {
+                blend_over(
+                    &mut out.data[idx..idx + 4],
+                    fill_r,
+                    fill_g,
+                    fill_b,
+                    inner_cov,
+                );
+            }
+            // Crisp dark glyph inside the badge (check for Idle, down-arrow for Pending).
+            let glyph_d = if pending {
+                let shaft = segment_dist(
+                    px,
+                    py,
+                    cx,
+                    cy - inner_r * 0.48,
+                    cx,
+                    cy + inner_r * 0.42,
+                );
+                let left_wing = segment_dist(
+                    px,
+                    py,
+                    cx - inner_r * 0.40,
+                    cy + inner_r * 0.06,
+                    cx,
+                    cy + inner_r * 0.46,
+                );
+                let right_wing = segment_dist(
+                    px,
+                    py,
+                    cx + inner_r * 0.40,
+                    cy + inner_r * 0.06,
+                    cx,
+                    cy + inner_r * 0.46,
+                );
+                shaft.min(left_wing).min(right_wing)
+            } else {
+                let leg1 = segment_dist(
+                    px,
+                    py,
+                    cx - inner_r * 0.44,
+                    cy + inner_r * 0.02,
+                    cx - inner_r * 0.10,
+                    cy + inner_r * 0.36,
+                );
+                let leg2 = segment_dist(
+                    px,
+                    py,
+                    cx - inner_r * 0.10,
+                    cy + inner_r * 0.36,
+                    cx + inner_r * 0.48,
+                    cy - inner_r * 0.34,
+                );
+                leg1.min(leg2)
+            };
+            let glyph_cov = (stroke_half + 0.5 - glyph_d).clamp(0.0, 1.0) * inner_cov;
+            if glyph_cov > 0.0 {
+                blend_over(&mut out.data[idx..idx + 4], 10.0, 12.0, 17.0, glyph_cov);
+            }
+        }
+    }
+    out
+}
 
 /// Straight (non-premultiplied) RGBA8 image.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -412,6 +650,50 @@ pub fn synthesize_checking_strobe(base: &Rgba) -> Vec<Sized> {
     frames
 }
 
+/// Synthesizes the approved 32-frame monochrome checking breath transitioning smoothly from
+/// crisp White Glow (`#FFFFFF` + soft white halo) to calm Charcoal (`#343B46`, zero halo) and
+/// back over 3.5 s (`BREATH_FRAMES` = 32, zero error badge).
+pub fn synthesize_mono_checking_strobe(base: &Rgba) -> Vec<Sized> {
+    const CHARCOAL: [f32; 3] = [52.0, 59.0, 70.0]; // #343B46
+    let glow_mask = gaussian_blur_alpha(base);
+    let n = (base.width as usize) * (base.height as usize);
+    let mut frames = Vec::with_capacity(BREATH_FRAMES);
+    for i in 0..BREATH_FRAMES {
+        // 0.0 = peak white glow, 1.0 = peak charcoal (matching CSS 0%/100% white -> 50% charcoal).
+        let charcoal_phase =
+            0.5 - 0.5 * (std::f32::consts::TAU * (i as f32) / (BREATH_FRAMES as f32)).cos();
+        let glow_phase = 1.0 - charcoal_phase;
+        let mut data = vec![0u8; n * 4];
+        for px in 0..n {
+            let s = px * 4;
+            let fg_a = (f32::from(base.data[s + 3]) / 255.0) * (1.0 - 0.08 * charcoal_phase);
+            let bg_a = (glow_mask[px] * 1.55 * glow_phase).clamp(0.0, 0.90);
+            let out_a = fg_a + bg_a * (1.0 - fg_a);
+            if out_a <= 1e-6 {
+                continue;
+            }
+            let fg_r = 255.0 + (CHARCOAL[0] - 255.0) * charcoal_phase;
+            let fg_g = 255.0 + (CHARCOAL[1] - 255.0) * charcoal_phase;
+            let fg_b = 255.0 + (CHARCOAL[2] - 255.0) * charcoal_phase;
+            let bg_weight = bg_a * (1.0 - fg_a);
+            let out_r = (fg_r * fg_a + 255.0 * bg_weight) / out_a;
+            let out_g = (fg_g * fg_a + 255.0 * bg_weight) / out_a;
+            let out_b = (fg_b * fg_a + 255.0 * bg_weight) / out_a;
+            data[s] = out_r.round().clamp(0.0, 255.0) as u8;
+            data[s + 1] = out_g.round().clamp(0.0, 255.0) as u8;
+            data[s + 2] = out_b.round().clamp(0.0, 255.0) as u8;
+            data[s + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        let frame_rgba = Rgba {
+            width: base.width,
+            height: base.height,
+            data,
+        };
+        frames.push(all_sizes(&premultiply(&frame_rgba), 1.0));
+    }
+    frames
+}
+
 impl IconSet {
     /// Decodes the built-in embedded `assets/debian-update-{ok,pending,checking}.png`.
     pub fn embedded() -> Option<IconSet> {
@@ -477,9 +759,45 @@ impl IconSet {
         })
     }
 
-    /// Prefers on-disk `assets` when valid, falling back cleanly to [`IconSet::embedded`].
+    /// Rasterizes a non-Debian distro's full-color SVG once at startup into `Idle`, `Pending`,
+    /// and 32-frame `Checking` strobe pixmaps (dropping the `usvg::Tree` immediately; zero error
+    /// badge).
+    pub fn from_distro_svg(kind: DistroKind) -> Option<IconSet> {
+        let base = rasterize_svg(distro_svg_bytes(kind), TRAY_SIZE)?;
+        let ok_rgba = composite_status_badge(&base, false);
+        let pending_rgba = composite_status_badge(&base, true);
+        let ok = SCALE_FACTORS.map(|f| all_sizes(&premultiply(&ok_rgba), f));
+        let pending = SCALE_FACTORS.map(|f| all_sizes(&premultiply(&pending_rgba), f));
+        let checking = Some(SCALE_FACTORS.map(|f| all_sizes(&premultiply(&base), f)));
+        let strobe = synthesize_checking_strobe(&base);
+        Some(IconSet {
+            ok,
+            pending,
+            reboot: None,
+            error: None,
+            checking,
+            strobe,
+            ok_file: None,
+            pending_file: None,
+        })
+    }
+
+    /// Resolves the icon set for `kind`:
+    /// - On `DistroKind::Debian`, keeps the exact untouched on-disk or embedded Debian PNGs.
+    /// - On non-Debian distros, rasterizes the distro's full-color SVG once at startup.
+    pub fn for_distro(kind: DistroKind, assets: Option<&Path>) -> Option<IconSet> {
+        if kind.is_pure_debian() {
+            assets.and_then(Self::load).or_else(Self::embedded)
+        } else {
+            Self::from_distro_svg(kind)
+        }
+    }
+
+    /// Loads icons for the detected host distribution: untouched Debian PNGs on Debian, or
+    /// startup-rasterized full-color distro SVG on non-Debian distros.
     pub fn load_or_embedded(assets: Option<&Path>) -> Option<IconSet> {
-        assets.and_then(Self::load).or_else(Self::embedded)
+        let kind = DistroProfile::detect_with_sources(&SysRoot::real(), None).kind;
+        Self::for_distro(kind, assets)
     }
 
     /// The picture of a status at a pulse scale (75, 87 or 100).
@@ -730,5 +1048,102 @@ mod tests {
         uniq.dedup();
         assert_eq!(uniq.len(), 5);
         assert!(names.iter().all(|n| n.ends_with("-symbolic")));
+    }
+
+    #[test]
+    fn distro_icon_set_keeps_debian_untouched_and_rasterizes_all_21_non_debian_svgs() {
+        let deb_embedded = IconSet::embedded().expect("embedded debian");
+        let deb_distro = IconSet::for_distro(DistroKind::Debian, None).expect("debian distro");
+        assert_eq!(
+            deb_distro.status(Kind::Ok, 100),
+            deb_embedded.status(Kind::Ok, 100),
+            "Debian must use exact untouched embedded PNGs"
+        );
+        assert_eq!(
+            deb_distro.status(Kind::Pending, 100),
+            deb_embedded.status(Kind::Pending, 100),
+            "Debian must use exact untouched embedded pending PNG"
+        );
+
+        let non_debian = [
+            DistroKind::MxLinux,
+            DistroKind::Lmde,
+            DistroKind::LinuxMint,
+            DistroKind::Devuan,
+            DistroKind::AntiX,
+            DistroKind::Sparky,
+            DistroKind::Kali,
+            DistroKind::Zorin,
+            DistroKind::Ubuntu,
+            DistroKind::Kubuntu,
+            DistroKind::Xubuntu,
+            DistroKind::Lubuntu,
+            DistroKind::UbuntuMate,
+            DistroKind::UbuntuBudgie,
+            DistroKind::UbuntuStudio,
+            DistroKind::UbuntuCinnamon,
+            DistroKind::UbuntuUnity,
+            DistroKind::UbuntuKylin,
+            DistroKind::Edubuntu,
+            DistroKind::PopOs,
+            DistroKind::UnknownDebianLike,
+        ];
+        let want_edges = vec![(64, 64), (44, 44), (32, 32), (22, 22)];
+        for kind in non_debian {
+            let set = IconSet::for_distro(kind, None)
+                .unwrap_or_else(|| panic!("{kind:?} SVG icon set must rasterize"));
+            assert!(set.error.is_none(), "{kind:?} must have zero error badge");
+            assert_eq!(set.strobe.len(), BREATH_FRAMES);
+            for scale in [100, 87, 75] {
+                let ok_edges: Vec<_> = set
+                    .status(Kind::Ok, scale)
+                    .iter()
+                    .map(|p| (p.width, p.height))
+                    .collect();
+                assert_eq!(ok_edges, want_edges, "{kind:?} ok edges");
+                let pend_edges: Vec<_> = set
+                    .status(Kind::Pending, scale)
+                    .iter()
+                    .map(|p| (p.width, p.height))
+                    .collect();
+                assert_eq!(pend_edges, want_edges, "{kind:?} pending edges");
+            }
+            assert_ne!(
+                set.status(Kind::Ok, 100)[0].data,
+                set.status(Kind::Pending, 100)[0].data,
+                "{kind:?} Idle and Pending badges must differ"
+            );
+        }
+    }
+
+    #[test]
+    fn mono_checking_breath_transitions_from_white_glow_to_charcoal() {
+        let mut base = Rgba {
+            width: 32,
+            height: 32,
+            data: vec![0u8; 32 * 32 * 4],
+        };
+        for y in 12..20 {
+            for x in 12..20 {
+                let idx = (y * 32 + x) * 4;
+                base.data[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let frames = synthesize_mono_checking_strobe(&base);
+        assert_eq!(frames.len(), BREATH_FRAMES);
+        let px_at = |frame: usize, x: usize, y: usize| -> [u8; 4] {
+            let pm = &frames[frame][0];
+            let i = (y * pm.width as usize + x) * 4;
+            [pm.data[i], pm.data[i + 1], pm.data[i + 2], pm.data[i + 3]]
+        };
+        // Frame 0: crisp pure white center + visible white glow outside.
+        assert_eq!(px_at(0, 32, 32), [255, 255, 255, 255]);
+        let halo0 = px_at(0, 20, 32);
+        assert!(halo0[0] > 20 && halo0[1] == 255 && halo0[2] == 255 && halo0[3] == 255);
+        // Frame 16 (mid-cycle): calm charcoal (#343B46) center + zero glow outside.
+        let mid = px_at(16, 32, 32);
+        assert!(mid[1] <= 60 && mid[2] <= 68 && mid[3] <= 78, "mid={mid:?}");
+        let halo16 = px_at(16, 20, 32);
+        assert_eq!(halo16[0], 0, "charcoal phase must have zero halo: {halo16:?}");
     }
 }

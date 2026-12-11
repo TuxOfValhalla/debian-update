@@ -32,10 +32,12 @@ use tokio::time::{MissedTickBehavior, interval, sleep};
 /// Paths and session context. Production values come from [`Options::production`].
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// `/var/cache/debian-update/status.json`.
+    /// Primary `status.json` path (per-user cache in production).
     pub status_path: PathBuf,
-    /// Whose status files are trusted.
+    /// Whose primary status files are trusted.
     pub trust: Trust,
+    /// Optional fallback `status.json` path and trust (system cache `/var/cache/debian-update/status.json`).
+    pub fallback_status_path: Option<(PathBuf, Trust)>,
     /// `/proc/sys/kernel/random/boot_id`.
     pub boot_id_file: PathBuf,
     /// Which bus systemd is on.
@@ -55,9 +57,13 @@ pub struct Options {
 impl Options {
     /// Standard production paths (100% unprivileged user cache + `systemd --user`).
     pub fn production() -> Options {
+        let status_path = status::default_path();
+        let fallback_status_path = (status_path != Path::new(status::DEFAULT_PATH))
+            .then(|| (PathBuf::from(status::DEFAULT_PATH), Trust::Root));
         Options {
-            status_path: status::default_path(),
+            status_path,
             trust: Trust::CurrentUser,
+            fallback_status_path,
             boot_id_file: PathBuf::from(status::BOOT_ID_FILE),
             bus: Bus::Session,
             config_path: debian_update_i18n::config::default_path(),
@@ -310,7 +316,7 @@ struct Controller {
     first_ts: Option<f64>,
     opts: Options,
     boot_now: String,
-    fingerprint: Fingerprint,
+    fingerprint: (Fingerprint, Fingerprint),
     last_check_ts: Option<f64>,
     next_at: Option<Instant>,
     pulse_deadline: Option<Instant>,
@@ -331,10 +337,33 @@ impl Controller {
             && self.pulse.step_name() != Some("no-animation")
     }
 
+    fn current_fingerprints(&self) -> (Fingerprint, Fingerprint) {
+        (
+            status::fingerprint(&self.opts.status_path),
+            self.opts
+                .fallback_status_path
+                .as_ref()
+                .and_then(|(p, _)| status::fingerprint(p)),
+        )
+    }
+
+    fn boot_started_ts(&self, now: f64) -> Option<f64> {
+        (self.opts.boot_id_file == Path::new(status::BOOT_ID_FILE))
+            .then(|| status::boot_started_ts(Path::new(status::UPTIME_FILE), now))
+            .flatten()
+    }
+
     fn refresh_status(&mut self) {
         self.boot_now = status::current_boot_id(&self.opts.boot_id_file);
-        self.snap = status::read(&self.opts.status_path, self.opts.trust);
-        self.fingerprint = status::fingerprint(&self.opts.status_path);
+        self.snap = status::read_best(
+            &self.opts.status_path,
+            self.opts.trust,
+            self.opts
+                .fallback_status_path
+                .as_ref()
+                .map(|(p, t)| (p.as_path(), *t)),
+        );
+        self.fingerprint = self.current_fingerprints();
         self.last_check_ts = match &self.snap {
             Snapshot::Data(s) => s.last_check_ts,
             _ => None,
@@ -349,6 +378,7 @@ impl Controller {
             &self.snap,
             &Ctx {
                 boot_now: &self.boot_now,
+                boot_started_ts: self.boot_started_ts(now),
                 passive_when_ok: self.switches.passive_when_ok,
                 now,
                 settling: self.wake.settling(mono),
@@ -607,12 +637,15 @@ fn start_check(
     true
 }
 
-fn spawn_next_check(tx: &UnboundedSender<Cmd>, sys: &Option<zbus::Connection>) {
-    let (Some(conn), tx) = (sys.clone(), tx.clone()) else {
+fn spawn_next_check(tx: &UnboundedSender<Cmd>, sys: &Option<zbus::Connection>, bus: systemd::Bus) {
+    if sys.is_none() && bus != systemd::Bus::Session {
         return;
-    };
+    }
+    let (conn, tx) = (sys.clone(), tx.clone());
     tokio::spawn(async move {
-        let _ = tx.send(Cmd::Next(systemd::next_check_in(&conn).await));
+        let _ = tx.send(Cmd::Next(
+            systemd::next_check_in_with_fallback(conn.as_ref(), bus).await,
+        ));
     });
 }
 
@@ -690,6 +723,7 @@ pub async fn run(opts: Options, guard: &Guard) -> Result<(), String> {
             &Snapshot::Missing,
             &Ctx {
                 boot_now: "",
+                boot_started_ts: None,
                 passive_when_ok: sw.passive_when_ok,
                 now: now_secs(),
                 settling: true,
@@ -705,7 +739,7 @@ pub async fn run(opts: Options, guard: &Guard) -> Result<(), String> {
         switches: sw,
         first_ts,
         boot_now: String::new(),
-        fingerprint: None,
+        fingerprint: (None, None),
         last_check_ts: None,
         next_at: None,
         pulse_deadline: None,
@@ -764,13 +798,18 @@ pub async fn run(opts: Options, guard: &Guard) -> Result<(), String> {
     }
 
     let mut watcher = make_watch(&c.opts.status_path);
-    if watcher.is_none() {
+    let mut fallback_watcher = c
+        .opts
+        .fallback_status_path
+        .as_ref()
+        .and_then(|(p, _)| make_watch(p));
+    if watcher.is_none() || (c.opts.fallback_status_path.is_some() && fallback_watcher.is_none()) {
         f_watch.fail(&std::io::Error::other(
             "inotify not available; polling every 2 s",
         ));
     }
 
-    spawn_next_check(&tx, &sys);
+    spawn_next_check(&tx, &sys, c.opts.bus);
     if let Some(conn) = &sys
         && systemd::check_running(conn).await == Some(true)
     {
@@ -828,30 +867,51 @@ pub async fn run(opts: Options, guard: &Guard) -> Result<(), String> {
                     if watcher.as_ref().is_some_and(|w| w.get_ref().lost_directory(1)) {
                         watcher = make_watch(&c.opts.status_path);
                     }
-                    if status::fingerprint(&c.opts.status_path) != c.fingerprint {
+                    if c.current_fingerprints() != c.fingerprint {
                         on_status_changed(&mut c, &handle, &notify_conn, &f_notify).await;
                     }
                 }
             }
-            _ = poll.tick(), if watcher.is_none() => {
-                if status::fingerprint(&c.opts.status_path) != c.fingerprint {
+            () = watch_ready(fallback_watcher.as_ref()), if fallback_watcher.is_some() => {
+                let hit = fallback_watcher.as_mut().is_some_and(|w| w.get_mut().drain());
+                if hit {
+                    if fallback_watcher.as_ref().is_some_and(|w| w.get_ref().lost_directory(1)) {
+                        fallback_watcher = c
+                            .opts
+                            .fallback_status_path
+                            .as_ref()
+                            .and_then(|(p, _)| make_watch(p));
+                    }
+                    if c.current_fingerprints() != c.fingerprint {
+                        on_status_changed(&mut c, &handle, &notify_conn, &f_notify).await;
+                    }
+                }
+            }
+            _ = poll.tick(), if watcher.is_none() || (c.opts.fallback_status_path.is_some() && fallback_watcher.is_none()) => {
+                if c.current_fingerprints() != c.fingerprint {
                     on_status_changed(&mut c, &handle, &notify_conn, &f_notify).await;
                 }
             }
-            _ = rearm.tick(), if watcher.as_ref().is_some_and(|w| !w.get_ref().is_complete()) => {
-                if watcher.as_mut().is_some_and(|w| w.get_mut().rearm())
-                    && status::fingerprint(&c.opts.status_path) != c.fingerprint
+            _ = rearm.tick(), if watcher.as_ref().is_some_and(|w| !w.get_ref().is_complete()) || fallback_watcher.as_ref().is_some_and(|w| !w.get_ref().is_complete()) => {
+                let primary_rearmed = watcher
+                    .as_mut()
+                    .is_some_and(|w| !w.get_ref().is_complete() && w.get_mut().rearm());
+                let fallback_rearmed = fallback_watcher
+                    .as_mut()
+                    .is_some_and(|w| !w.get_ref().is_complete() && w.get_mut().rearm());
+                if (primary_rearmed || fallback_rearmed)
+                    && c.current_fingerprints() != c.fingerprint
                 {
                     on_status_changed(&mut c, &handle, &notify_conn, &f_notify).await;
                 }
             }
             _ = clock.tick() => {
-                if status::fingerprint(&c.opts.status_path) != c.fingerprint {
+                if c.current_fingerprints() != c.fingerprint {
                     on_status_changed(&mut c, &handle, &notify_conn, &f_notify).await;
                 } else {
                     c.rejudge();
                 }
-                spawn_next_check(&tx, &sys);
+                spawn_next_check(&tx, &sys, c.opts.bus);
                 if !c.core.is_checking
                     && let Some(conn) = &sys
                     && systemd::check_running(conn).await == Some(true)
@@ -866,7 +926,7 @@ pub async fn run(opts: Options, guard: &Guard) -> Result<(), String> {
                     Cmd::Refresh => {
                         c.reload_config_from_disk();
                         c.refresh_status();
-                        spawn_next_check(&tx, &sys);
+                        spawn_next_check(&tx, &sys, c.opts.bus);
                         push(&handle, &c).await;
                     }
                     Cmd::Next(left) => {
@@ -877,7 +937,7 @@ pub async fn run(opts: Options, guard: &Guard) -> Result<(), String> {
                         c.core.finish_check();
                         strobe.reset();
                         c.refresh_status();
-                        spawn_next_check(&tx, &sys);
+                        spawn_next_check(&tx, &sys, c.opts.bus);
                         push(&handle, &c).await;
                         let mut out = Vec::new();
                         if started {
@@ -1096,6 +1156,7 @@ mod tests {
             &Snapshot::Missing,
             &Ctx {
                 boot_now: "b",
+                boot_started_ts: None,
                 passive_when_ok: false,
                 now: 1_795_274_407.0,
                 settling: false,
@@ -1179,6 +1240,7 @@ mod tests {
         let opts = Options {
             status_path: PathBuf::from("/nonexistent/status.json"),
             trust: Trust::Any,
+            fallback_status_path: None,
             boot_id_file: PathBuf::from("/nonexistent/boot_id"),
             bus: Bus::System,
             config_path,
@@ -1194,6 +1256,7 @@ mod tests {
                 &Snapshot::Missing,
                 &Ctx {
                     boot_now: "",
+                    boot_started_ts: None,
                     passive_when_ok: switches.passive_when_ok,
                     now: 1_795_274_407.0,
                     settling: false,
@@ -1207,7 +1270,7 @@ mod tests {
             first_ts: None,
             opts,
             boot_now: String::new(),
-            fingerprint: None,
+            fingerprint: (None, None),
             last_check_ts: None,
             next_at: None,
             pulse_deadline: None,

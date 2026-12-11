@@ -1094,7 +1094,9 @@ impl Run<'_, '_> {
             let follower = s.spawn(|| {
                 let mut held = Vec::new();
                 follow::follow(apt, dpkg, &stop, &mut tracker, &mut |e| match e {
-                    Event::Progress { .. } | Event::PackageAction { .. } => send(&e),
+                    Event::Progress { .. }
+                    | Event::PackageAction { .. }
+                    | Event::DownloadSpeed { .. } => send(&e),
                     other => held.push(other),
                 });
                 held
@@ -1524,7 +1526,9 @@ fn pending_from_assessment(assessment: &engine::PreRunAssessment, sim: Simulatio
         }
     };
     let snap = match &assessment.snap {
-        SnapCheck::Unverified(v) => v.iter().filter(|n| safe_snap(n)).cloned().collect(),
+        SnapCheck::Ok(v) | SnapCheck::Unverified(v) => {
+            v.iter().filter(|n| safe_snap(n)).cloned().collect()
+        }
         SnapCheck::NotInstalled | SnapCheck::Failed(_) => Vec::new(),
     };
     Pending {

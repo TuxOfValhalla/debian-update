@@ -172,10 +172,11 @@ pub fn attach(response: &Response, spec: &HelpCardSpec) {
         return;
     }
 
+    let hover_hint = crate::i18n(&response.ctx).get(debian_update_i18n::Key::GUI_HELP_CARD_HOVER);
     let _ = response
         .clone()
-        .on_hover_text("Middle-click for details")
-        .on_disabled_hover_text("Middle-click for details");
+        .on_hover_text(hover_hint)
+        .on_disabled_hover_text(hover_hint);
 
     let middle_triggered = response.middle_clicked()
         || pointer_button_triggered_on_widget(response, PointerButton::Middle, false);
@@ -252,10 +253,12 @@ pub fn show_active(ctx: &Context, t: &Tokens, reduce_motion: bool) -> bool {
                 ui.spacing_mut().item_spacing.y = space::MD;
 
                 // Header: title + accessible Close button.
+                let close_lbl = crate::tr(ui, debian_update_i18n::Key::GUI_COMMON_CLOSE);
                 ui.horizontal(|ui| {
                     ui.set_width(inner_w);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::button(ui, "Close", None, Kind::Ghost, Size::Small).clicked() {
+                        if widgets::button(ui, close_lbl, None, Kind::Ghost, Size::Small).clicked()
+                        {
                             close_clicked = true;
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -284,12 +287,9 @@ pub fn show_active(ctx: &Context, t: &Tokens, reduce_motion: bool) -> bool {
 
                 // Optional collapsible technical details & command.
                 if active.spec.tech_detail.is_some() || active.spec.related_command.is_some() {
-                    egui::CollapsingHeader::new(widgets::rich(
-                        ui,
-                        "Technical details",
-                        Txt::Label,
-                        t.text,
-                    ))
+                    let tech_lbl =
+                        crate::tr(ui, debian_update_i18n::Key::GUI_HELP_CARD_TECH_DETAILS);
+                    egui::CollapsingHeader::new(widgets::rich(ui, tech_lbl, Txt::Label, t.text))
                     .id_salt(("norse_help_card_tech", active.generation))
                     .default_open(config.show_tech_default)
                     .show(ui, |ui| {

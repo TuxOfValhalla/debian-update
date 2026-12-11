@@ -798,17 +798,27 @@ pub fn floating_install_bar(
     if count == 0 {
         return FloatingInstallAction::None;
     }
+    let i18n = crate::i18n(ctx);
     let mut out = FloatingInstallAction::None;
     let count_text = if count == 1 {
-        "1 app selected".to_owned()
+        i18n.get(debian_update_i18n::Key::GUI_BAR_SELECTED_ONE)
+            .to_owned()
     } else {
-        format!("{count} apps selected")
+        i18n.fmt(
+            debian_update_i18n::Key::GUI_BAR_SELECTED_MANY,
+            &[("count", &count)],
+        )
     };
     let install_text = if count == 1 {
-        "Install 1 app".to_owned()
+        i18n.get(debian_update_i18n::Key::GUI_BAR_INSTALL_ONE)
+            .to_owned()
     } else {
-        format!("Install {count} apps")
+        i18n.fmt(
+            debian_update_i18n::Key::GUI_BAR_INSTALL_MANY,
+            &[("count", &count)],
+        )
     };
+    let clear_lbl = i18n.get(debian_update_i18n::Key::GUI_COMMON_CLEAR);
     egui::Area::new(id)
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -22.0))
@@ -836,7 +846,7 @@ pub fn floating_install_bar(
                             t.accent,
                         );
                         label_line(ui, count_text, Txt::Label, t.text);
-                        if button(ui, "Clear", None, Kind::Ghost, Size::Small).clicked() {
+                        if button(ui, clear_lbl, None, Kind::Ghost, Size::Small).clicked() {
                             out = FloatingInstallAction::Clear;
                         }
                         if button(
@@ -906,7 +916,15 @@ pub fn floating_apply_bar(
                             if can_apply { t.accent } else { t.warning },
                         );
                         label_line(ui, status_text, Txt::Label, t.text);
-                        if button(ui, "Discard", None, Kind::Ghost, Size::Small).clicked() {
+                        if button(
+                            ui,
+                            crate::tr(ui, debian_update_i18n::Key::GUI_COMMON_DISCARD),
+                            None,
+                            Kind::Ghost,
+                            Size::Small,
+                        )
+                        .clicked()
+                        {
                             out = FloatingApplyAction::Discard;
                         }
                         ui.add_enabled_ui(can_apply, |ui| {

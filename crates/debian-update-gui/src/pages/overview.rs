@@ -3,6 +3,7 @@
 
 use debian_update_core::dpkg::Audit;
 use debian_update_core::flatpak::FlatpakCheck;
+use debian_update_core::txlog::{DeltaKind, TransactionRecord, TxStatus};
 use debian_update_i18n::Key;
 use eframe::egui::{self, Id, Margin, Mesh, Rect, Shape, Ui, pos2, vec2};
 
@@ -31,18 +32,18 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             Kind::Ghost,
             Size::Small,
         )
-        .on_hover_text(app.tr(Key::GUI_NEEDS_HELPER));
+        .on_hover_text(app.tr(Key::GUI_CHECK_NOW_TIP));
         help_card::attach(
             &check_btn,
             &HelpCardSpec {
                 title: "Check for updates".to_owned(),
-                plain_summary: "Refreshes APT, Flatpak, and CachyOS update status without installing anything.".to_owned(),
+                plain_summary: "Checks for new system and app updates in the background without changing or installing anything.".to_owned(),
                 badges: vec!["Read-only".to_owned(), "Updates".to_owned()],
                 tech_detail: Some(
-                    "Simulates an APT upgrade and checks Flatpak remotes and optional CachyOS/Noctalia bundles."
+                    "Refreshes your update list and checks whether any packages need to wait for Debian before installing."
                         .to_owned(),
                 ),
-                related_command: Some("apt-get -s full-upgrade".to_owned()),
+                related_command: None,
             },
         );
         if check_btn.clicked() {
@@ -315,13 +316,13 @@ fn readonly_probes_opt_in_strip(ui: &mut Ui, app: &mut App, t: &Tokens) {
                     ui.spacing_mut().item_spacing.y = space::XS;
                     widgets::label(
                         ui,
-                        "Allow read-only diagnostics without password?",
+                        app.tr(Key::GUI_PROBES_BANNER_TITLE),
                         Txt::Title,
                         t.text,
                     );
                     widgets::label(
                         ui,
-                        "Lets RustGuard read ESP space, Limine BLAKE2b hashes, snapshots, firmware logs, and firewall status automatically. Changes and installs always require your password.",
+                        app.tr(Key::GUI_PROBES_BANNER_SUB),
                         Txt::Small,
                         t.text_muted,
                     );
@@ -331,7 +332,7 @@ fn readonly_probes_opt_in_strip(ui: &mut Ui, app: &mut App, t: &Tokens) {
                 ui.spacing_mut().item_spacing.x = space::SM;
                 if widgets::button(
                     ui,
-                    "Choose categories...",
+                    app.tr(Key::GUI_PROBES_CHOOSE_CATEGORIES),
                     Some(Icon::Shield),
                     Kind::Normal,
                     Size::Small,
@@ -340,7 +341,9 @@ fn readonly_probes_opt_in_strip(ui: &mut Ui, app: &mut App, t: &Tokens) {
                 {
                     open_dialog = true;
                 }
-                if widgets::button(ui, "Not now", None, Kind::Ghost, Size::Small).clicked() {
+                if widgets::button(ui, app.tr(Key::GUI_NOT_NOW), None, Kind::Ghost, Size::Small)
+                    .clicked()
+                {
                     dismiss = true;
                 }
             });
@@ -354,7 +357,7 @@ fn readonly_probes_opt_in_strip(ui: &mut Ui, app: &mut App, t: &Tokens) {
                     ui.spacing_mut().item_spacing.x = space::SM;
                     if widgets::button(
                         ui,
-                        "Choose categories...",
+                        app.tr(Key::GUI_PROBES_CHOOSE_CATEGORIES),
                         Some(Icon::Shield),
                         Kind::Normal,
                         Size::Small,
@@ -363,20 +366,28 @@ fn readonly_probes_opt_in_strip(ui: &mut Ui, app: &mut App, t: &Tokens) {
                     {
                         open_dialog = true;
                     }
-                    if widgets::button(ui, "Not now", None, Kind::Ghost, Size::Small).clicked() {
+                    if widgets::button(
+                        ui,
+                        app.tr(Key::GUI_NOT_NOW),
+                        None,
+                        Kind::Ghost,
+                        Size::Small,
+                    )
+                    .clicked()
+                    {
                         dismiss = true;
                     }
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.y = space::XS;
                         widgets::label(
                             ui,
-                            "Allow read-only diagnostics without password?",
+                            app.tr(Key::GUI_PROBES_BANNER_TITLE),
                             Txt::Title,
                             t.text,
                         );
                         widgets::label(
                             ui,
-                            "Lets RustGuard read ESP space, Limine BLAKE2b hashes, snapshots, firmware logs, and firewall status automatically. Changes and installs always require your password.",
+                            app.tr(Key::GUI_PROBES_BANNER_SUB),
                             Txt::Small,
                             t.text_muted,
                         );
@@ -420,7 +431,7 @@ fn glow(card: Rect, t: &Tokens) -> Option<Mesh> {
 }
 
 fn hero(ui: &mut Ui, app: &mut App, t: &Tokens) {
-    let n = app.model.ready();
+    let n = app.model.ready() + app.unified_extras.count();
     let title = if n == 1 {
         app.tr(Key::GUI_READY_ONE).to_owned()
     } else if n == 0 {
@@ -455,8 +466,9 @@ fn hero(ui: &mut Ui, app: &mut App, t: &Tokens) {
                 ui.add_space(space::LG);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = space::MD;
-                    let plan_ready = app.model.sim().is_some();
-                    let has_updates = n > 0 || !app.unified_extras.is_empty();
+                    let plan_ready = app.model.sim().is_some()
+                        || (app.model.ready() == 0 && !app.unified_extras.is_empty());
+                    let has_updates = n > 0;
                     let can_update = plan_ready && has_updates;
                     let btn_label = if !plan_ready && app.live_loading {
                         app.tr(Key::CHECKING_FOR_UPDATES)
@@ -471,18 +483,18 @@ fn hero(ui: &mut Ui, app: &mut App, t: &Tokens) {
                             Kind::Primary,
                             Size::Large,
                         )
-                        .on_hover_text(app.tr(Key::GUI_NEEDS_HELPER));
+                        .on_hover_text(app.tr(Key::GUI_UPDATE_NOW_TIP));
                         help_card::attach(
                             &update_btn,
                             &HelpCardSpec {
                                 title: "Install ready updates".to_owned(),
-                                plain_summary: "Applies the simulated update plan through the RustGuard helper after checking system safety.".to_owned(),
+                                plain_summary: "Downloads and installs all ready system updates and apps in one safe step after checking that nothing important will be removed.".to_owned(),
                                 badges: vec!["Updates".to_owned(), "RustGuard".to_owned()],
                                 tech_detail: Some(
-                                    "Disabled while checking or when zero updates are ready. Runs APT, Flatpak, and staged bundles in one transaction."
+                                    "Disabled while checking or when your system is already up to date. Safe held-back updates can also be verified and included automatically."
                                         .to_owned(),
                                 ),
-                                related_command: Some("debian-update".to_owned()),
+                                related_command: None,
                             },
                         );
                         if update_btn.clicked() {
@@ -566,25 +578,31 @@ fn this_computer(ui: &mut Ui, app: &mut App, t: &Tokens) {
     let session_restart = !reboot_needed && app.reboot_assessment.session_restart_recommended;
     let (restart_tone, restart_title, restart_sub) = if reboot_needed {
         let sub = match app.reboot_assessment.primary_why() {
-            Some(debian_update_core::progress::RestartWhy::Kernel { newest, .. }) => {
-                format!("New kernel {newest} is ready. Click to restart.")
-            }
-            Some(debian_update_core::progress::RestartWhy::Driver { version }) => {
-                format!("Graphics driver {version} was updated. Click to restart.")
-            }
+            Some(debian_update_core::progress::RestartWhy::Kernel { newest, .. }) => app
+                .i18n
+                .fmt(Key::GUI_RESTART_KERNEL_READY, &[("newest", &newest)]),
+            Some(debian_update_core::progress::RestartWhy::Driver { version }) => app
+                .i18n
+                .fmt(Key::GUI_RESTART_DRIVER_READY, &[("version", &version)]),
             Some(debian_update_core::progress::RestartWhy::System { packages })
                 if !packages.is_empty() =>
             {
-                format!("Updated {} - click to restart.", packages.join(", "))
+                let pkgs = packages.join(", ");
+                app.i18n
+                    .fmt(Key::GUI_RESTART_PKGS_READY, &[("packages", &pkgs)])
             }
-            _ => "Core system updates are waiting for a restart.".to_owned(),
+            _ => app.tr(Key::GUI_RESTART_CORE_WAITING).to_owned(),
         };
-        (Tone::Warn, "Restart recommended".to_owned(), sub)
+        (
+            Tone::Warn,
+            app.tr(Key::GUI_RESTART_RECOMMENDED).to_owned(),
+            sub,
+        )
     } else if session_restart {
         (
             Tone::Info,
-            "Log out recommended".to_owned(),
-            "Desktop session packages were updated.".to_owned(),
+            app.tr(Key::GUI_LOGOUT_RECOMMENDED).to_owned(),
+            app.tr(Key::GUI_LOGOUT_SESSION_UPDATED).to_owned(),
         )
     } else {
         (
@@ -801,22 +819,136 @@ fn power_tools(ui: &mut Ui, app: &mut App, t: &Tokens) {
     }
 }
 
+fn format_tx_summary(rec: &TransactionRecord) -> String {
+    let mut upgraded = 0usize;
+    let mut installed = 0usize;
+    let mut removed = 0usize;
+    let mut downgraded = 0usize;
+    let mut reinstalled = 0usize;
+
+    for delta in &rec.deltas {
+        match delta.kind {
+            DeltaKind::Upgrade => upgraded += 1,
+            DeltaKind::Install => installed += 1,
+            DeltaKind::Remove | DeltaKind::Purge => removed += 1,
+            DeltaKind::Downgrade => downgraded += 1,
+            DeltaKind::Reinstall => reinstalled += 1,
+        }
+    }
+
+    let mut parts = Vec::new();
+    if upgraded > 0 {
+        parts.push(format!("{upgraded} upgraded"));
+    }
+    if installed > 0 {
+        parts.push(format!("{installed} installed"));
+    }
+    if removed > 0 {
+        parts.push(format!("{removed} removed"));
+    }
+    if downgraded > 0 {
+        parts.push(format!("{downgraded} downgraded"));
+    }
+    if reinstalled > 0 {
+        parts.push(format!("{reinstalled} reinstalled"));
+    }
+
+    let base = if parts.is_empty() {
+        format!("Update {}", rec.id)
+    } else {
+        parts.join(", ")
+    };
+
+    let labeled = match rec.status {
+        TxStatus::Succeeded => base,
+        TxStatus::Failed => format!("{base} (failed)"),
+        TxStatus::Interrupted => format!("{base} (interrupted)"),
+        TxStatus::Running => format!("{base} (running)"),
+        TxStatus::Planned => format!("{base} (planned)"),
+    };
+
+    let note = rec.snapshot_note.trim();
+    if note.is_empty() {
+        labeled
+    } else {
+        let max_note = 48usize;
+        let truncated = if note.chars().count() > max_note {
+            let head: String = note.chars().take(max_note).collect();
+            format!("{}...", head.trim_end())
+        } else {
+            note.to_owned()
+        };
+        format!("{labeled} — {truncated}")
+    }
+}
+
+fn compact_tx_timestamp(rec: &TransactionRecord) -> String {
+    let raw = rec.finished_utc.as_deref().unwrap_or(&rec.started_utc);
+    if let Some((date, rest)) = raw.split_once('T') {
+        let hhmm: String = rest.chars().take(5).collect();
+        if !hhmm.is_empty() {
+            return format!("{date} {hhmm}");
+        }
+    }
+    raw.to_owned()
+}
+
 fn lately(ui: &mut Ui, app: &mut App, t: &Tokens) {
     widgets::section_cap(ui, app.tr(Key::GUI_CAP_LATELY), false);
+    if app.tx_history.is_empty() {
+        widgets::list(ui, false, |ui| {
+            widgets::row(
+                ui,
+                true,
+                true,
+                |ui| crate::icons::show(ui, Icon::Info, size::ICON_MD, t.info),
+                |ui| {
+                    widgets::label(ui, app.tr(Key::GUI_LATELY_NONE), Txt::Body, t.text);
+                },
+                |ui| {
+                    widgets::label_line(ui, app.tr(Key::GUI_HISTORY), Txt::Small, t.text_muted);
+                },
+            );
+        });
+        return;
+    }
+
+    let history_label = app.tr(Key::GUI_HISTORY);
+    let mut open_history = false;
     widgets::list(ui, false, |ui| {
-        widgets::row(
-            ui,
-            true,
-            true,
-            |ui| crate::icons::show(ui, Icon::Info, size::ICON_MD, t.info),
-            |ui| {
-                widgets::label(ui, app.tr(Key::GUI_LATELY_NONE), Txt::Body, t.text);
-            },
-            |ui| {
-                widgets::label_line(ui, app.tr(Key::GUI_HISTORY), Txt::Small, t.text_muted);
-            },
-        );
+        for (idx, rec) in app.tx_history.iter().take(3).enumerate() {
+            let summary = format_tx_summary(rec);
+            let timestamp = compact_tx_timestamp(rec);
+            let icon = match rec.status {
+                TxStatus::Succeeded => Icon::Check,
+                _ => Icon::Info,
+            };
+            ui.push_id(("overview-lately-tx", idx, &rec.id), |ui| {
+                widgets::row(
+                    ui,
+                    idx == 0,
+                    true,
+                    |ui| crate::icons::show(ui, icon, size::ICON_MD, t.text_muted),
+                    |ui| {
+                        widgets::label_line(ui, &summary, Txt::Body, t.text);
+                    },
+                    |ui| {
+                        if widgets::button(ui, history_label, None, Kind::Ghost, Size::Small)
+                            .clicked()
+                        {
+                            open_history = true;
+                        }
+                        widgets::label_line(ui, &timestamp, Txt::Small, t.text_muted);
+                    },
+                );
+            });
+        }
     });
+    if open_history {
+        app.page = Page::Updates;
+        app.updates_tab = UpdatesTab::History;
+        ui.ctx().request_repaint();
+    }
 }
 
 #[cfg(test)]
@@ -859,6 +991,17 @@ mod tests {
                 !history.contains("D92"),
                 "GUI_HISTORY_LATER in '{lang}' must not leak D92: {history}"
             );
+            for (name, key) in [
+                ("GUI_NEEDS_HELPER", Key::GUI_NEEDS_HELPER),
+                ("GUI_UPDATE_NOW_TIP", Key::GUI_UPDATE_NOW_TIP),
+                ("GUI_CHECK_NOW_TIP", Key::GUI_CHECK_NOW_TIP),
+            ] {
+                let text = i18n.get(key);
+                assert!(
+                    !text.contains("D81") && !text.contains("D92"),
+                    "{name} in '{lang}' must not leak internal IDs: {text}"
+                );
+            }
         }
     }
 
@@ -919,5 +1062,113 @@ mod tests {
             ActionRequest::InstallSelfUpdate(got) => assert_eq!(got, &rel),
             other => panic!("expected InstallSelfUpdate, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn overview_lately_renders_three_newest_transactions_and_navigates_to_history() {
+        use debian_update_core::txlog::{DeltaKind, PackageDelta, TransactionRecord, TxStatus};
+
+        let make_tx = |id: &str, started: &str, pkg: &str| TransactionRecord {
+            id: id.to_owned(),
+            started_utc: started.to_owned(),
+            finished_utc: Some(started.to_owned()),
+            status: TxStatus::Succeeded,
+            snapshot_note: String::new(),
+            deltas: vec![PackageDelta {
+                name: pkg.to_owned(),
+                arch: Some("amd64".to_owned()),
+                old_version: Some("1.0".to_owned()),
+                new_version: Some("1.1".to_owned()),
+                kind: DeltaKind::Upgrade,
+            }],
+        };
+
+        let mut app = App::new(I18n::new("en"), Model::captured());
+        app.tx_history = vec![
+            make_tx("tx-newest-1", "2026-12-06T18:10:00Z", "mesa-vulkan-drivers"),
+            make_tx("tx-newest-2", "2026-12-05T14:00:00Z", "pipewire"),
+            make_tx("tx-newest-3", "2026-12-04T09:30:00Z", "firefox"),
+            make_tx("tx-oldest-4", "2026-12-01T08:00:00Z", "bash"),
+        ];
+
+        let mut h = Harness::builder()
+            .with_size([1040.0, 960.0])
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    show(ui, app);
+                },
+                app,
+            );
+        h.run();
+
+        assert!(h.query_by_label_contains("2026-12-06 18:10").is_some());
+        assert!(h.query_by_label_contains("2026-12-05 14:00").is_some());
+        assert!(h.query_by_label_contains("2026-12-04 09:30").is_some());
+        assert!(
+            h.query_by_label_contains("2026-12-01 08:00").is_none(),
+            "Overview Lately must show at most the 3 newest records"
+        );
+        assert!(
+            h.query_by_label(h.state().tr(Key::GUI_LATELY_NONE))
+                .is_none()
+        );
+
+        let history_btn = h
+            .query_all_by_role_and_label(Role::Button, h.state().tr(Key::GUI_HISTORY))
+            .next()
+            .expect("History button on Lately row");
+        history_btn.click();
+        h.run();
+
+        assert_eq!(h.state().page, Page::Updates);
+        assert_eq!(h.state().updates_tab, UpdatesTab::History);
+    }
+
+    #[test]
+    fn hero_counts_unified_extras_when_apt_updates_are_zero() {
+        use debian_update_core::sysroot::SysRoot;
+        use egui_kittest::kittest::NodeT as _;
+
+        let empty_model =
+            Model::from_cached_status(&SysRoot::at("/nonexistent"), crate::model::Facts::captured());
+        assert_eq!(empty_model.ready(), 0);
+        let mut app = App::new(I18n::new("en"), empty_model);
+        app.unified_extras.cachyos_kernel_update =
+            Some(crate::actions::CachyOsMirrorStatus {
+                track: crate::actions::CachyOsTrack::Bore,
+                winning_repo: "cachyos-v4".to_owned(),
+                version: "7.3.8-1".to_owned(),
+                package_name: "linux-cachyos-bore".to_owned(),
+                mirror_url: "https://cdn77.cachyos.org/repo/x86_64_v4/cachyos-v4/cachyos-v4.db"
+                    .to_owned(),
+                fallback_used: false,
+                selection_reason: "Newest release on cachyos-v4".to_owned(),
+            });
+        app.unified_extras.curated_app_updates.push(
+            crate::actions::CuratedAppUpdateInfo {
+                id: "faugus-launcher".to_owned(),
+                display_name: "Faugus Launcher".to_owned(),
+                installed_version: "2.5.0-1".to_owned(),
+                available_version: "2.6.4".to_owned(),
+            },
+        );
+        app.unified_extras.limine_binary_update = Some("9.2.0".to_owned());
+
+        let mut h = Harness::builder()
+            .with_size([1040.0, 960.0])
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    show(ui, app);
+                },
+                app,
+            );
+        h.run();
+
+        assert!(h.query_by_label("3 updates are ready").is_some());
+        assert!(h.query_by_label("Everything is up to date").is_none());
+        let btn = h
+            .query_by_role_and_label(Role::Button, h.state().tr(Key::GUI_UPDATE_NOW))
+            .expect("Update now button");
+        assert!(!btn.accesskit_node().is_disabled());
     }
 }

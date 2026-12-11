@@ -534,10 +534,87 @@ pub fn mix(front: Color32, share: f32, ground: Color32) -> Color32 {
     )
 }
 
+/// Derives a Frost Dark pack with a distro-specific restrained accent while keeping all neutral
+/// Norse Calm Glass surfaces, borders, text, and status colours identical to `FROST_DARK`.
+const fn frost_dark_accent(accent: u32) -> Pack {
+    Pack {
+        accent,
+        focus_ring: accent,
+        ..FROST_DARK
+    }
+}
+
+/// Derives a Frost Light pack with a distro-specific restrained accent while keeping all neutral
+/// Norse Calm Glass surfaces, borders, text, and status colours identical to `FROST_LIGHT`.
+const fn frost_light_accent(accent: u32) -> Pack {
+    Pack {
+        accent,
+        focus_ring: accent,
+        ..FROST_LIGHT
+    }
+}
+
+const FROST_MINT_DARK: Pack = frost_dark_accent(0x6BBF59);
+const FROST_MINT_LIGHT: Pack = frost_light_accent(0x256E34);
+const FROST_POP_DARK: Pack = frost_dark_accent(0x48B9C7);
+const FROST_POP_LIGHT: Pack = frost_light_accent(0x0D6B78);
+const FROST_UBUNTU_DARK: Pack = frost_dark_accent(0xE97446);
+const FROST_UBUNTU_LIGHT: Pack = frost_light_accent(0xB83B12);
+const FROST_KUBUNTU_DARK: Pack = frost_dark_accent(0x2D9CDB);
+const FROST_KUBUNTU_LIGHT: Pack = frost_light_accent(0x0069A8);
+const FROST_MX_DARK: Pack = frost_dark_accent(0x8FA8C8);
+const FROST_MX_LIGHT: Pack = frost_light_accent(0x3B5578);
+const FROST_XUBUNTU_DARK: Pack = frost_dark_accent(0x5B94E8);
+const FROST_XUBUNTU_LIGHT: Pack = frost_light_accent(0x1C54B2);
+const FROST_LUBUNTU_DARK: Pack = frost_dark_accent(0x4BA3F0);
+const FROST_LUBUNTU_LIGHT: Pack = frost_light_accent(0x005EB8);
+const FROST_MATE_DARK: Pack = frost_dark_accent(0x87B866);
+const FROST_MATE_LIGHT: Pack = frost_light_accent(0x3E7028);
+const FROST_BUDGIE_DARK: Pack = frost_dark_accent(0x6BA4E8);
+const FROST_BUDGIE_LIGHT: Pack = frost_light_accent(0x265E9E);
+const FROST_STUDIO_DARK: Pack = frost_dark_accent(0x38B6FF);
+const FROST_STUDIO_LIGHT: Pack = frost_light_accent(0x0065A6);
+const FROST_CINNAMON_DARK: Pack = frost_dark_accent(0xE6834C);
+const FROST_CINNAMON_LIGHT: Pack = frost_light_accent(0xAD4714);
+const FROST_UNITY_DARK: Pack = frost_dark_accent(0xC77DC2);
+const FROST_UNITY_LIGHT: Pack = frost_light_accent(0x77216F);
+const FROST_KYLIN_DARK: Pack = frost_dark_accent(0x4A9BE0);
+const FROST_KYLIN_LIGHT: Pack = frost_light_accent(0x005E9E);
+const FROST_EDUBUNTU_DARK: Pack = frost_dark_accent(0xE86F6F);
+const FROST_EDUBUNTU_LIGHT: Pack = frost_light_accent(0xB32424);
+
 fn pack(look: Look, mode: Mode) -> &'static Pack {
     match (look, mode) {
         (Look::Frost, Mode::Dark) => &FROST_DARK,
         (Look::Frost, Mode::Light) => &FROST_LIGHT,
+        (Look::FrostMint, Mode::Dark) => &FROST_MINT_DARK,
+        (Look::FrostMint, Mode::Light) => &FROST_MINT_LIGHT,
+        (Look::FrostPop, Mode::Dark) => &FROST_POP_DARK,
+        (Look::FrostPop, Mode::Light) => &FROST_POP_LIGHT,
+        (Look::FrostUbuntu, Mode::Dark) => &FROST_UBUNTU_DARK,
+        (Look::FrostUbuntu, Mode::Light) => &FROST_UBUNTU_LIGHT,
+        (Look::FrostKubuntu, Mode::Dark) => &FROST_KUBUNTU_DARK,
+        (Look::FrostKubuntu, Mode::Light) => &FROST_KUBUNTU_LIGHT,
+        (Look::FrostMx, Mode::Dark) => &FROST_MX_DARK,
+        (Look::FrostMx, Mode::Light) => &FROST_MX_LIGHT,
+        (Look::FrostXubuntu, Mode::Dark) => &FROST_XUBUNTU_DARK,
+        (Look::FrostXubuntu, Mode::Light) => &FROST_XUBUNTU_LIGHT,
+        (Look::FrostLubuntu, Mode::Dark) => &FROST_LUBUNTU_DARK,
+        (Look::FrostLubuntu, Mode::Light) => &FROST_LUBUNTU_LIGHT,
+        (Look::FrostMate, Mode::Dark) => &FROST_MATE_DARK,
+        (Look::FrostMate, Mode::Light) => &FROST_MATE_LIGHT,
+        (Look::FrostBudgie, Mode::Dark) => &FROST_BUDGIE_DARK,
+        (Look::FrostBudgie, Mode::Light) => &FROST_BUDGIE_LIGHT,
+        (Look::FrostStudio, Mode::Dark) => &FROST_STUDIO_DARK,
+        (Look::FrostStudio, Mode::Light) => &FROST_STUDIO_LIGHT,
+        (Look::FrostCinnamon, Mode::Dark) => &FROST_CINNAMON_DARK,
+        (Look::FrostCinnamon, Mode::Light) => &FROST_CINNAMON_LIGHT,
+        (Look::FrostUnity, Mode::Dark) => &FROST_UNITY_DARK,
+        (Look::FrostUnity, Mode::Light) => &FROST_UNITY_LIGHT,
+        (Look::FrostKylin, Mode::Dark) => &FROST_KYLIN_DARK,
+        (Look::FrostKylin, Mode::Light) => &FROST_KYLIN_LIGHT,
+        (Look::FrostEdubuntu, Mode::Dark) => &FROST_EDUBUNTU_DARK,
+        (Look::FrostEdubuntu, Mode::Light) => &FROST_EDUBUNTU_LIGHT,
         (Look::Skifer, Mode::Dark) => &SKIFER_DARK,
         (Look::Skifer, Mode::Light) => &SKIFER_LIGHT,
         (Look::Sno, Mode::Dark) => &SNO_DARK,
@@ -780,7 +857,7 @@ mod tests {
 
     #[test]
     fn sidebar_badge_stays_arch_blue_and_rose_danger_is_distinct_red() {
-        assert_eq!(Look::ALL.len(), 6);
+        assert_eq!(Look::ALL.len(), 20);
         for t in every() {
             assert_eq!(
                 t.badge_fill,

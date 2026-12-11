@@ -915,6 +915,9 @@ pub struct FrankenDebianState {
     pub ld_so_conf_files: Vec<LdSoConfEntry>,
     /// Filesystem paths that a third-party package or bundle attempts to write.
     pub third_party_paths: Vec<String>,
+    /// Optional detected host [`crate::distro::DistroKind`] for two-way origin isolation.
+    /// When `None`, defaults strictly to pure [`crate::distro::DistroKind::Debian`].
+    pub distro: Option<crate::distro::DistroKind>,
 }
 
 /// Optional `dmem` VRAM booster prerequisites supplied to [`detect_dmem_vram_prereq`].
@@ -959,23 +962,79 @@ pub struct SystemGuardContext<'a> {
 }
 
 /// Returns `true` when `origin` references a foreign non-Debian APT origin or PPA
-/// (`ubuntu`, `mint`, `pop`, `kali`, `mx`, `ppa.launchpad`, `kisak`, `oibaf`).
+/// (`ubuntu`, `mint`, `pop`, `kali`, `mx`, `ppa.launchpad`, `kisak`, `oibaf`) on pure Debian.
+///
+/// For distro-aware two-way isolation, see [`is_foreign_apt_origin_for_distro`].
 pub(crate) fn is_foreign_apt_origin(origin: &str) -> bool {
+    is_foreign_apt_origin_for_distro(origin, crate::distro::DistroKind::Debian)
+}
+
+/// Distro-aware two-way isolation check for APT origins and URIs.
+///
+/// * On pure [`DistroKind::Debian`], every non-Debian origin (`mx`, `mxlinux`, `mxrepo`, `mint`,
+///   `linuxmint`, `ubuntu`, `pop`, `kali`, `devuan`, `zorin`, `ppa.launchpad`, `kisak`, `oibaf`)
+///   remains **hard-blocked** (`true`).
+/// * On official derivatives and Ubuntu/Pop!_OS, ONLY that distribution's own native origins are
+///   exempted; foreign cross-distro origins (e.g., Launchpad PPA on MX/LMDE, or `mx.list` on
+///   Ubuntu/Pop!_OS/Debian) remain hard-blocked (`true`).
+#[must_use]
+pub fn is_foreign_apt_origin_for_distro(origin: &str, distro: crate::distro::DistroKind) -> bool {
+    use crate::distro::DistroKind;
+
     let lower = origin.to_ascii_lowercase();
-    for needle in ["ubuntu", "ppa.launchpad", "kisak", "oibaf"] {
-        if lower.contains(needle) {
-            return true;
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_token = |needle: &str| tokens.contains(&needle);
+
+    let is_ppa = lower.contains("ppa.launchpad") || lower.contains("kisak") || lower.contains("oibaf");
+    let is_ubuntu = lower.contains("ubuntu");
+    let is_mx = has_token("mx") || has_token("mxlinux") || has_token("mxrepo");
+    let is_mint = has_token("mint") || has_token("linuxmint");
+    let is_pop = has_token("pop") || lower.contains("pop-os") || lower.contains("popos");
+    let is_kali = has_token("kali");
+    let is_devuan = has_token("devuan");
+    let is_zorin = has_token("zorin") || lower.contains("zorinos");
+
+    match distro {
+        DistroKind::Debian => {
+            is_ppa || is_ubuntu || is_mx || is_mint || is_pop || is_kali || is_devuan || is_zorin
         }
-    }
-    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if matches!(
-            token,
-            "mint" | "linuxmint" | "pop" | "kali" | "mx" | "mxlinux" | "mxrepo"
-        ) {
-            return true;
+        DistroKind::MxLinux => {
+            // Allow official MX Linux origins (`mx`, `mxlinux`, `mxrepo`) + Debian; block all else.
+            is_ppa || is_ubuntu || is_mint || is_pop || is_kali || is_devuan || is_zorin
         }
+        DistroKind::Lmde => {
+            // Allow official LMDE (`mint`, `linuxmint`) + Debian; block Ubuntu/PPAs/MX/Pop/etc.
+            is_ppa || is_ubuntu || is_mx || is_pop || is_kali || is_devuan || is_zorin
+        }
+        DistroKind::LinuxMint => {
+            // Ubuntu-based Mint allows Mint + Ubuntu origins; blocks MX/Pop/Kali/Devuan/Zorin.
+            is_mx || is_pop || is_kali || is_devuan || is_zorin
+        }
+        DistroKind::Devuan => {
+            is_ppa || is_ubuntu || is_mx || is_mint || is_pop || is_kali || is_zorin
+        }
+        DistroKind::AntiX | DistroKind::Sparky => {
+            is_ppa || is_ubuntu || is_mx || is_mint || is_pop || is_kali || is_devuan || is_zorin
+        }
+        DistroKind::Kali => {
+            is_ppa || is_ubuntu || is_mx || is_mint || is_pop || is_devuan || is_zorin
+        }
+        DistroKind::Zorin => {
+            is_mx || is_mint || is_pop || is_kali || is_devuan
+        }
+        DistroKind::PopOs => {
+            // Allow Pop!_OS (`apt.pop-os.org`) + Ubuntu base; block MX/Mint/Kali/Devuan/Zorin.
+            is_mx || is_mint || is_kali || is_devuan || is_zorin
+        }
+        k if k.is_ubuntu_official() => {
+            // Allow official Ubuntu origins (and PPAs handled separately); block MX/Mint/Pop/Kali/Devuan/Zorin.
+            is_mx || is_mint || is_pop || is_kali || is_devuan || is_zorin
+        }
+        _ => is_ppa || is_ubuntu || is_mx || is_mint || is_pop || is_kali || is_devuan || is_zorin,
     }
-    false
 }
 
 /// Returns `true` when `filename` is a standard Debian base `/etc/ld.so.conf.d/` drop-in.
@@ -1095,12 +1154,15 @@ pub fn detect_franken_debian_findings(
 ) -> Vec<PlanFinding> {
     let mut findings = Vec::new();
 
-    // 1. Foreign non-Debian APT origins in simulation changes or extra origins.
+    // 1. Foreign APT origins in simulation changes or extra origins (two-way distro-isolated).
+    let host_distro = state
+        .and_then(|st| st.distro)
+        .unwrap_or(crate::distro::DistroKind::Debian);
     let mut foreign_pkgs = BTreeSet::new();
     let mut foreign_origins = BTreeSet::new();
     for change in &sim.changes {
         for origin in &change.origins {
-            if is_foreign_apt_origin(origin) {
+            if is_foreign_apt_origin_for_distro(origin, host_distro) {
                 foreign_pkgs.insert(change.name.clone());
                 foreign_origins.insert(origin.clone());
             }
@@ -1108,7 +1170,7 @@ pub fn detect_franken_debian_findings(
     }
     if let Some(st) = state {
         for origin in &st.extra_apt_origins {
-            if is_foreign_apt_origin(origin) {
+            if is_foreign_apt_origin_for_distro(origin, host_distro) {
                 foreign_origins.insert(origin.clone());
             }
         }
@@ -2947,6 +3009,7 @@ mod tests {
                 },
             ],
             third_party_paths: vec!["/opt/vendor/lib/libfoo.so".to_owned()],
+            distro: None,
         };
         assert!(detect_franken_debian_findings(&clean_sim, Some(&clean_state)).is_empty());
 
@@ -2961,6 +3024,7 @@ mod tests {
                 "/usr/lib/x86_64-linux-gnu/libGL.so.1".to_owned(),
                 "/etc/profile.d/thirdparty.sh".to_owned(),
             ],
+            distro: None,
         };
         let eval = evaluate_system_guard(
             &base_input(&clean_sim, Mode::Expert),

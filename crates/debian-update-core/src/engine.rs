@@ -413,7 +413,10 @@ fn compute_verdict(
         Decision::Allow | Decision::Warn => {
             let has_apt = !sim.is_empty();
             let has_flatpak = matches!(flatpak_check, FlatpakCheck::Ok(refs) if !refs.is_empty());
-            let has_snap = matches!(snap_check, SnapCheck::Unverified(snaps) if !snaps.is_empty());
+            let has_snap = matches!(
+                snap_check,
+                SnapCheck::Ok(snaps) | SnapCheck::Unverified(snaps) if !snaps.is_empty()
+            );
             if has_apt || has_flatpak || has_snap {
                 PreRunVerdict::Ready
             } else {
@@ -483,7 +486,7 @@ pub fn build_plan(assessment: &PreRunAssessment) -> Plan {
         });
     }
 
-    if let SnapCheck::Unverified(snaps) = &assessment.snap
+    if let SnapCheck::Ok(snaps) | SnapCheck::Unverified(snaps) = &assessment.snap
         && !snaps.is_empty()
     {
         rows.push(PlanRow {

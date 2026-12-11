@@ -11,12 +11,13 @@
 
 use crate::amd;
 use crate::check;
+use crate::distro::{self, DistroKind, DistroProfile};
 use crate::dpkg::{self, Audit};
 use crate::kernel;
 use crate::plan;
 use crate::runner::{Cmd, CommandRunner};
 use crate::secureboot::{self, SecureBoot};
-use crate::sources::{self, FindingKind};
+use crate::sources::{self, FindingKind, FindingSeverity};
 use crate::sysroot::SysRoot;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,7 +35,7 @@ pub const ID_BIN: &str = "/usr/bin/id";
 /// Display manager systemd unit symlink.
 pub const DISPLAY_MANAGER_SERVICE: &str = "/etc/systemd/system/display-manager.service";
 
-/// Common display manager binaries on Debian 13/Sid (`/usr/sbin` and `/usr/bin`).
+/// Common display manager binaries on Debian / Ubuntu / Mint / Pop!_OS (`/usr/sbin` and `/usr/bin`).
 pub const DISPLAY_MANAGER_BINS: &[&str] = &[
     "/usr/bin/sddm",
     "/usr/sbin/gdm3",
@@ -43,6 +44,7 @@ pub const DISPLAY_MANAGER_BINS: &[&str] = &[
     "/usr/bin/lightdm",
     "/usr/sbin/greetd",
     "/usr/bin/greetd",
+    "/usr/bin/cosmic-greeter",
     "/usr/bin/ly",
     "/usr/sbin/ly",
 ];
@@ -248,12 +250,22 @@ pub fn run(root: &SysRoot, runner: &dyn CommandRunner, ctx: &DoctorContext) -> D
         findings.push(f);
     }
 
-    if let Some(f) = check_desktop_sound(runner, ctx) {
+    if let Some(f) = check_desktop_sound(root, runner, ctx) {
         findings.push(f);
     }
 
     if let Some(f) = check_desktop_session(root, ctx) {
         findings.push(f);
+    }
+
+    let profile = distro::has_os_identity(root).then(|| DistroProfile::detect(root));
+    if let Some(ref prof) = profile {
+        if let Some(f) = check_apparmor_userns(root, prof, ctx) {
+            findings.push(f);
+        }
+        if let Some(f) = check_scheduler_conflict(root, prof) {
+            findings.push(f);
+        }
     }
 
     if let Some(f) = check_hardware_nvidia(root) {
@@ -358,6 +370,33 @@ fn check_dpkg(root: &SysRoot, runner: &dyn CommandRunner) -> DoctorFinding {
     if let Ok(holders) = &locks
         && !holders.is_empty()
     {
+        let has_unattended_holder = holders.iter().any(|h| {
+            h.command.as_deref().is_some_and(|cmd| {
+                let lower = cmd.to_ascii_lowercase();
+                lower.contains("unattended-upgr") || lower.contains("apt.systemd.daily")
+            })
+        });
+        if has_unattended_holder {
+            let profile = DistroProfile::detect(root);
+            if profile.kind.is_ubuntu_family() || profile.unattended_upgrades_installed {
+                return DoctorFinding {
+                    id: "packages.dpkg".into(),
+                    category: DoctorCategory::Packages,
+                    status: CheckStatus::Warn,
+                    summary: "Automatic background updates are temporarily using the package manager."
+                        .into(),
+                    detail: format!(
+                        "Active package locks: {}. Ubuntu's automatic background updater (apt-daily-upgrade.service) holds the lock temporarily while installing routine updates.",
+                        format_holders(holders)
+                    ),
+                    suggestion: Some(
+                        "Wait briefly for apt-daily-upgrade.service (unattended-upgrades) to finish before installing updates."
+                            .into(),
+                    ),
+                    needs_root: false,
+                };
+            }
+        }
         return DoctorFinding {
             id: "packages.dpkg".into(),
             category: DoctorCategory::Packages,
@@ -420,8 +459,12 @@ fn check_dpkg(root: &SysRoot, runner: &dyn CommandRunner) -> DoctorFinding {
     }
 }
 
-fn check_desktop_sound(runner: &dyn CommandRunner, ctx: &DoctorContext) -> Option<DoctorFinding> {
-    if !ctx.graphical_session {
+fn check_desktop_sound(
+    root: &SysRoot,
+    runner: &dyn CommandRunner,
+    ctx: &DoctorContext,
+) -> Option<DoctorFinding> {
+    if !ctx.graphical_session || !distro::effective_systemd(root) {
         return None;
     }
 
@@ -974,7 +1017,7 @@ fn check_boot_secureboot(root: &SysRoot) -> DoctorFinding {
 }
 
 fn check_services_printing(root: &SysRoot, runner: &dyn CommandRunner) -> Option<DoctorFinding> {
-    if !root.path(CUPSD).exists() {
+    if !distro::effective_systemd(root) || !root.path(CUPSD).exists() {
         return None;
     }
 
@@ -1098,14 +1141,25 @@ fn check_services_printing(root: &SysRoot, runner: &dyn CommandRunner) -> Option
 fn check_franken_debian_hygiene(root: &SysRoot) -> DoctorFinding {
     let mut issues = Vec::new();
 
-    // 1. Inspect APT sources under SysRoot for foreign PPAs or non-Debian origins.
+    // 1. Inspect APT sources under SysRoot with two-way distro awareness.
     let src_report = sources::inspect(root);
+    let distro = if distro::has_os_identity(root) {
+        DistroProfile::detect_with_sources(root, Some(&src_report)).kind
+    } else {
+        DistroKind::Debian
+    };
+
     let mut foreign_sources = BTreeSet::new();
     for finding in &src_report.findings {
-        if matches!(
-            finding.kind,
-            FindingKind::UbuntuPpa | FindingKind::UbuntuReleaseOnDebian
-        ) {
+        let is_debian_foreign_error = finding.severity == FindingSeverity::Error
+            && matches!(
+                finding.kind,
+                FindingKind::UbuntuPpa | FindingKind::UbuntuReleaseOnDebian
+            );
+        let is_ubuntu_family_cross_distro_error = distro.is_ubuntu_family()
+            && finding.severity == FindingSeverity::Error
+            && finding.kind == FindingKind::MixedSuites;
+        if is_debian_foreign_error || is_ubuntu_family_cross_distro_error {
             let loc = finding
                 .source_path
                 .as_ref()
@@ -1114,15 +1168,22 @@ fn check_franken_debian_hygiene(root: &SysRoot) -> DoctorFinding {
             foreign_sources.insert(format!("{loc}: {}", finding.summary));
         }
     }
+    let is_foreign = |token: &str| {
+        if distro.is_pure_debian() {
+            plan::is_foreign_apt_origin(token)
+        } else {
+            plan::is_foreign_apt_origin_for_distro(token, distro)
+        }
+    };
     for entry in src_report.entries.iter().filter(|e| e.enabled) {
         let mut matched_tokens = BTreeSet::new();
         for uri in &entry.uris {
-            if plan::is_foreign_apt_origin(uri) {
+            if is_foreign(uri) {
                 matched_tokens.insert(uri.as_str());
             }
         }
         for suite in &entry.suites {
-            if plan::is_foreign_apt_origin(suite) {
+            if is_foreign(suite) {
                 matched_tokens.insert(suite.as_str());
             }
         }
@@ -1156,7 +1217,7 @@ fn check_franken_debian_hygiene(root: &SysRoot) -> DoctorFinding {
                 continue;
             };
             if meta.file_type().is_symlink() {
-                // Debian `update-alternatives` (`glx-alternative-nvidia`, etc.) links GL/EGL
+                // Debian/Ubuntu `update-alternatives` (`glx-alternative-nvidia`, etc.) links GL/EGL
                 // drop-ins under `/etc/alternatives/`. Refuse escaping symlinks outside SysRoot.
                 if let Ok(target) = fs::read_link(&path) {
                     if target.starts_with("/etc/alternatives/") {
@@ -1187,7 +1248,10 @@ fn check_franken_debian_hygiene(root: &SysRoot) -> DoctorFinding {
             let has_marker = contents
                 .lines()
                 .any(|line| line.trim() == plan::LD_SO_CONF_MANAGED_MARKER);
-            if !has_marker && !is_debian_package_multiarch_ld_conf(&name, &contents) {
+            let allowed_pkg_dropin = is_debian_package_multiarch_ld_conf(&name, &contents)
+                || (distro.is_ubuntu_family()
+                    && is_ubuntu_package_multiarch_ld_conf(&name, &contents));
+            if !has_marker && !allowed_pkg_dropin {
                 unmanaged_ld.push(format!("{LD_SO_CONF_D}/{name}"));
             }
         }
@@ -1202,18 +1266,24 @@ fn check_franken_debian_hygiene(root: &SysRoot) -> DoctorFinding {
     }
 
     if !issues.is_empty() {
+        let (summary, suggestion) = if distro.is_ubuntu_family() {
+            (
+                "Foreign APT repositories or unmanaged linker overrides were detected.".to_owned(),
+                "Remove foreign cross-distribution APT sources and unmanaged /etc/ld.so.conf.d/*.conf files before upgrading.".to_owned(),
+            )
+        } else {
+            (
+                "Foreign APT repositories or unmanaged linker overrides were detected (FrankenDebian risk).".to_owned(),
+                "Remove foreign non-Debian APT sources and unmanaged /etc/ld.so.conf.d/*.conf files before upgrading.".to_owned(),
+            )
+        };
         return DoctorFinding {
             id: "franken_debian.hygiene".into(),
             category: DoctorCategory::Packages,
             status: CheckStatus::Problem,
-            summary:
-                "Foreign APT repositories or unmanaged linker overrides were detected (FrankenDebian risk)."
-                    .into(),
+            summary,
             detail: issues.join("; "),
-            suggestion: Some(
-                "Remove foreign non-Debian APT sources and unmanaged /etc/ld.so.conf.d/*.conf files before upgrading."
-                    .into(),
-            ),
+            suggestion: Some(suggestion),
             needs_root: true,
         };
     }
@@ -1257,6 +1327,24 @@ fn is_debian_package_multiarch_ld_conf(filename: &str, contents: &str) -> bool {
     if !known_debian_pkg_dropin {
         return false;
     }
+    ld_conf_only_system_lib_dirs(contents)
+}
+
+fn is_ubuntu_package_multiarch_ld_conf(filename: &str, contents: &str) -> bool {
+    let known_ubuntu_pkg_dropin = (filename.ends_with("-linux-gnu.conf")
+        && !filename.starts_with('.'))
+        || (filename.ends_with(".conf") && filename.contains("-linux-gnu_nvidia"))
+        || matches!(
+            filename,
+            "aarch64-linux-gnu.conf" | "000_i386-linux-gnu.conf"
+        );
+    if !known_ubuntu_pkg_dropin {
+        return false;
+    }
+    ld_conf_only_system_lib_dirs(contents)
+}
+
+fn ld_conf_only_system_lib_dirs(contents: &str) -> bool {
     let mut saw_dir = false;
     for raw in contents.lines() {
         let line = raw.trim();
@@ -1527,6 +1615,23 @@ fn check_hardware_amd(root: &SysRoot, ctx: &DoctorContext) -> Vec<DoctorFinding>
         return Vec::new();
     }
 
+    let is_ubuntu_family =
+        distro::has_os_identity(root) && DistroProfile::detect(root).kind.is_ubuntu_family();
+    let linux_firmware_installed = installed.iter().any(|p| {
+        p.is_installed()
+            && (p.name == "linux-firmware" || p.name.starts_with("linux-firmware:"))
+    });
+    let effective_firmware_installed = if is_ubuntu_family {
+        linux_firmware_installed || report.firmware_installed
+    } else {
+        report.firmware_installed
+    };
+    let firmware_pkg_name = if is_ubuntu_family {
+        "linux-firmware"
+    } else {
+        "firmware-amd-graphics"
+    };
+
     let mut findings = Vec::new();
 
     // 1. hardware.amd_driver
@@ -1548,50 +1653,54 @@ fn check_hardware_amd(root: &SysRoot, ctx: &DoctorContext) -> Vec<DoctorFinding>
             })
             .collect();
 
-        if all_amdgpu && report.firmware_installed {
+        if all_amdgpu && effective_firmware_installed {
             findings.push(DoctorFinding {
                 id: "hardware.amd_driver".into(),
                 category: DoctorCategory::Hardware,
                 status: CheckStatus::Ok,
                 summary: "AMD graphics driver is active.".into(),
                 detail: format!(
-                    "Detected AMD GPU(s): {}; firmware-amd-graphics is installed.",
+                    "Detected AMD GPU(s): {}; {firmware_pkg_name} is installed.",
                     gpu_desc.join(", ")
                 ),
                 suggestion: None,
                 needs_root: false,
             });
         } else if !all_amdgpu {
+            let suggestion = if is_ubuntu_family {
+                "Ensure the in-tree amdgpu kernel module is loaded and install linux-firmware."
+            } else {
+                "Ensure the in-tree amdgpu kernel module is loaded, enable non-free-firmware, and install firmware-amd-graphics."
+            };
             findings.push(DoctorFinding {
                 id: "hardware.amd_driver".into(),
                 category: DoctorCategory::Hardware,
                 status: CheckStatus::Problem,
                 summary: "AMD graphics device is not using the amdgpu kernel driver.".into(),
                 detail: format!(
-                    "Detected AMD GPU(s): {}; firmware-amd-graphics installed={}.",
+                    "Detected AMD GPU(s): {}; {firmware_pkg_name} installed={}.",
                     gpu_desc.join(", "),
-                    report.firmware_installed
+                    effective_firmware_installed
                 ),
-                suggestion: Some(
-                    "Ensure the in-tree amdgpu kernel module is loaded, enable non-free-firmware, and install firmware-amd-graphics."
-                        .into(),
-                ),
+                suggestion: Some(suggestion.into()),
                 needs_root: true,
             });
         } else {
+            let suggestion = if is_ubuntu_family {
+                "Install the linux-firmware package from the main repository."
+            } else {
+                "Enable the non-free-firmware component in APT sources and install firmware-amd-graphics."
+            };
             findings.push(DoctorFinding {
                 id: "hardware.amd_driver".into(),
                 category: DoctorCategory::Hardware,
                 status: CheckStatus::Problem,
                 summary: "AMD graphics firmware package is missing.".into(),
                 detail: format!(
-                    "Detected AMD GPU(s): {}; firmware-amd-graphics is not installed.",
+                    "Detected AMD GPU(s): {}; {firmware_pkg_name} is not installed.",
                     gpu_desc.join(", ")
                 ),
-                suggestion: Some(
-                    "Enable the non-free-firmware component in APT sources and install firmware-amd-graphics."
-                        .into(),
-                ),
+                suggestion: Some(suggestion.into()),
                 needs_root: true,
             });
         }
@@ -1603,6 +1712,15 @@ fn check_hardware_amd(root: &SysRoot, ctx: &DoctorContext) -> Vec<DoctorFinding>
             Some(k) => format!("Running kernel is {k}."),
             None => "Running kernel release could not be read.".to_owned(),
         };
+        let dkms_detail = if is_ubuntu_family {
+            format!(
+                "amdgpu-dkms or amdgpu-core is installed. {kernel_note} Out-of-tree AMD DKMS modules risk build failures, Secure Boot MOK friction, and breakage on Ubuntu HWE (6.14+/6.17+) and CachyOS kernels."
+            )
+        } else {
+            format!(
+                "amdgpu-dkms or amdgpu-core is installed. {kernel_note} Out-of-tree AMD DKMS modules risk build failures, Secure Boot MOK friction, and breakage on Debian 6.14+/7.x and CachyOS kernels."
+            )
+        };
         findings.push(DoctorFinding {
             id: "hardware.amd_dkms_conflict".into(),
             category: DoctorCategory::Hardware,
@@ -1610,9 +1728,7 @@ fn check_hardware_amd(root: &SysRoot, ctx: &DoctorContext) -> Vec<DoctorFinding>
             summary:
                 "Out-of-tree amdgpu-dkms is installed and conflicts with the built-in Linux AMD driver."
                     .into(),
-            detail: format!(
-                "amdgpu-dkms or amdgpu-core is installed. {kernel_note} Out-of-tree AMD DKMS modules risk build failures, Secure Boot MOK friction, and breakage on Debian 6.14+/7.x and CachyOS kernels."
-            ),
+            detail: dkms_detail,
             suggestion: Some(
                 "Remove amdgpu-dkms and any repo.radeon.com APT sources to restore the built-in Linux amdgpu driver."
                     .into(),
@@ -1622,22 +1738,45 @@ fn check_hardware_amd(root: &SysRoot, ctx: &DoctorContext) -> Vec<DoctorFinding>
     }
 
     // 3. packages.amd_foreign_repo
-    if !report.foreign_amd_repos.is_empty() {
+    let relevant_foreign_amd_repos: Vec<&String> = if is_ubuntu_family {
+        // On Ubuntu/Mint/Pop!_OS, kisak/oibaf are Ubuntu Mesa PPAs; only out-of-tree
+        // repo.radeon.com conflicts with the in-tree kernel amdgpu stack.
+        report
+            .foreign_amd_repos
+            .iter()
+            .filter(|r| r.to_ascii_lowercase().contains("repo.radeon.com"))
+            .collect()
+    } else {
+        report.foreign_amd_repos.iter().collect()
+    };
+    if !relevant_foreign_amd_repos.is_empty() {
+        let joined = relevant_foreign_amd_repos
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let (summary, suggestion) = if is_ubuntu_family {
+            (
+                "An out-of-tree Radeon graphics repository is configured and risks driver conflicts."
+                    .to_owned(),
+                "Disable repo.radeon.com and keep the in-tree Linux amdgpu driver and distribution Mesa."
+                    .to_owned(),
+            )
+        } else {
+            (
+                "An Ubuntu-targeted graphics repository is configured on Debian and risks system breakage."
+                    .to_owned(),
+                "Disable the foreign repository and keep Debian native Mesa or containerized ROCm."
+                    .to_owned(),
+            )
+        };
         findings.push(DoctorFinding {
             id: "packages.amd_foreign_repo".into(),
             category: DoctorCategory::Packages,
             status: CheckStatus::Problem,
-            summary:
-                "An Ubuntu-targeted graphics repository is configured on Debian and risks system breakage."
-                    .into(),
-            detail: format!(
-                "Foreign AMD/Mesa APT source(s) detected: {}.",
-                report.foreign_amd_repos.join("; ")
-            ),
-            suggestion: Some(
-                "Disable the foreign repository and keep Debian native Mesa or containerized ROCm."
-                    .into(),
-            ),
+            summary,
+            detail: format!("Foreign AMD/Mesa APT source(s) detected: {joined}."),
+            suggestion: Some(suggestion),
             needs_root: true,
         });
     }
@@ -1660,6 +1799,11 @@ fn check_hardware_amd(root: &SysRoot, ctx: &DoctorContext) -> Vec<DoctorFinding>
                 parity.missing_i386.join(", ")
             ));
         }
+        let mesa_suggestion = if is_ubuntu_family {
+            "Install or synchronize matching i386 Mesa packages from Ubuntu's universe and updates/HWE repositories."
+        } else {
+            "Install or synchronize matching i386 Mesa packages from Debian."
+        };
         findings.push(DoctorFinding {
             id: "hardware.mesa_multiarch_parity".into(),
             category: DoctorCategory::Hardware,
@@ -1668,9 +1812,7 @@ fn check_hardware_amd(root: &SysRoot, ctx: &DoctorContext) -> Vec<DoctorFinding>
                 "32-bit Mesa libraries are missing or out of sync with 64-bit Mesa, which breaks Steam and 32-bit games."
                     .into(),
             detail: parts.join("; "),
-            suggestion: Some(
-                "Install or synchronize matching i386 Mesa packages from Debian.".into(),
-            ),
+            suggestion: Some(mesa_suggestion.into()),
             needs_root: true,
         });
     }
@@ -1801,6 +1943,161 @@ fn check_hardware_amd(root: &SysRoot, ctx: &DoctorContext) -> Vec<DoctorFinding>
     }
 
     findings
+}
+
+fn check_scheduler_conflict(root: &SysRoot, profile: &DistroProfile) -> Option<DoctorFinding> {
+    if !profile.kind.is_ubuntu_family() || !profile.system76_scheduler_present {
+        return None;
+    }
+
+    let installed = read_installed_packages_passive(root);
+    let has_pkg = |pred: &dyn Fn(&str) -> bool| {
+        installed
+            .iter()
+            .any(|p| p.is_installed() && pred(p.name.as_str()))
+    };
+
+    let ananicy_present = has_pkg(&|n| n == "ananicy-cpp")
+        || root.path("/usr/bin/ananicy-cpp").is_file()
+        || root
+            .path("/etc/systemd/system/multi-user.target.wants/ananicy-cpp.service")
+            .exists()
+        || root
+            .path("/etc/systemd/system/ananicy-cpp.service")
+            .exists();
+
+    let scx_active_sysfs = fs::read_to_string(root.path("/sys/kernel/sched_ext/state"))
+        .ok()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("enabled"));
+    let scx_present = scx_active_sysfs
+        || has_pkg(&|n| matches!(n, "scx" | "scx-scheds" | "scx-loader") || n.starts_with("scx_"))
+        || root.path("/usr/bin/scx_loader").is_file()
+        || root.path("/usr/bin/scxctl").is_file()
+        || root
+            .path("/etc/systemd/system/multi-user.target.wants/scx.service")
+            .exists()
+        || root
+            .path("/etc/systemd/system/multi-user.target.wants/scx_loader.service")
+            .exists();
+
+    let mut conflicts = Vec::new();
+    if ananicy_present {
+        conflicts.push("ananicy-cpp");
+    }
+    if scx_present {
+        conflicts.push("scx (sched-ext)");
+    }
+    if conflicts.is_empty() {
+        return None;
+    }
+
+    Some(DoctorFinding {
+        id: "services.scheduler_conflict".into(),
+        category: DoctorCategory::Services,
+        status: CheckStatus::Warn,
+        summary: "Conflicting process schedulers are active or installed alongside system76-scheduler."
+            .into(),
+        detail: format!(
+            "{} has system76-scheduler present together with {}; running multiple scheduler policies at the same time causes competing nice/BPF priorities.",
+            profile.kind.display_name(),
+            conflicts.join(" and ")
+        ),
+        suggestion: Some(
+            "Keep system76-scheduler on Pop!_OS and remove or disable competing ananicy-cpp or scx daemons."
+                .into(),
+        ),
+        needs_root: true,
+    })
+}
+
+fn scan_dir_for_sandboxed_apps(dir: &std::path::Path, depth: usize, found: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten().take(128) {
+        if found.len() >= 8 {
+            return;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if meta.file_type().is_file() {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".appimage") || lower == "chrome-sandbox" {
+                found.push(name.to_owned());
+            }
+        } else if meta.file_type().is_dir() && depth > 0 {
+            scan_dir_for_sandboxed_apps(&path, depth - 1, found);
+        }
+    }
+}
+
+fn check_apparmor_userns(
+    root: &SysRoot,
+    profile: &DistroProfile,
+    ctx: &DoctorContext,
+) -> Option<DoctorFinding> {
+    if !profile.kind.is_ubuntu_family() {
+        return None;
+    }
+
+    let restrict = fs::read_to_string(root.path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"))
+        .ok()?;
+    if restrict.trim() != "1" {
+        return None;
+    }
+
+    let mut detected = Vec::new();
+    scan_dir_for_sandboxed_apps(&root.path("/opt"), 1, &mut detected);
+    scan_dir_for_sandboxed_apps(&root.path("/usr/local/bin"), 0, &mut detected);
+
+    if let Some(user) = ctx.username.as_deref()
+        && !user.is_empty()
+        && !user.contains('/')
+        && !user.contains("..")
+        && user != "."
+    {
+        for sub in ["Applications", "AppImages", ".local/bin"] {
+            scan_dir_for_sandboxed_apps(
+                &root.path(format!("/home/{user}/{sub}")),
+                1,
+                &mut detected,
+            );
+        }
+    }
+
+    if detected.is_empty() {
+        return None;
+    }
+
+    detected.sort();
+    detected.dedup();
+
+    Some(DoctorFinding {
+        id: "desktop.apparmor_userns".into(),
+        category: DoctorCategory::Desktop,
+        status: CheckStatus::Info,
+        summary:
+            "Ubuntu AppArmor restricts unprivileged user namespaces for sandboxed AppImages."
+                .into(),
+        detail: format!(
+            "kernel.apparmor_restrict_unprivileged_userns=1 is active on {} while AppImage/Electron sandbox binaries were detected ({}). Apps without a matching /etc/apparmor.d/ profile may fail to start their Chromium/Electron sandbox.",
+            profile.kind.display_name(),
+            detected.join(", ")
+        ),
+        suggestion: Some(
+            "If an Electron AppImage fails to launch, add a targeted local AppArmor profile under /etc/apparmor.d/ rather than disabling AppArmor restrictions system-wide."
+                .into(),
+        ),
+        needs_root: false,
+    })
 }
 
 #[cfg(test)]
@@ -2529,5 +2826,158 @@ mod tests {
             .expect("multilib.i386");
         assert_eq!(multilib.status, CheckStatus::Warn);
         assert!(multilib.detail.contains("mesa-vulkan-drivers"));
+    }
+
+    #[test]
+    fn non_systemd_hosts_skip_systemctl_sound_and_printing_checks() {
+        let (_tmp, root) = healthy_desktop_root();
+        write_file(&root, "/etc/os-release", b"ID=devuan\n");
+        write_file(&root, "/etc/inittab", b"id:2:initdefault:\n");
+        write_file(&root, CUPSD, b"");
+
+        let runner = FakeRunner::new()
+            .on(&["dpkg", "--audit"], fixture("", "", 0))
+            .on(&["id", "-Gn"], fixture("alice sudo video\n", "", 0));
+        let ctx = DoctorContext {
+            username: Some("alice".into()),
+            graphical_session: true,
+        };
+
+        let report = run(&root, &runner, &ctx);
+        assert_eq!(runner.calls_to("systemctl").len(), 0);
+        assert!(report.findings.iter().all(|f| f.id != "desktop.sound"));
+        assert!(report.findings.iter().all(|f| f.id != "services.printing"));
+        assert_ne!(report.overall, CheckStatus::Unknown);
+    }
+
+    #[test]
+    fn check_dpkg_explains_ubuntu_unattended_upgrades_lock_calmly() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let (_tmp, root) = healthy_desktop_root();
+        write_file(
+            &root,
+            "/etc/os-release",
+            b"ID=ubuntu\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble\n",
+        );
+        write_file(&root, "/var/lib/dpkg/lock-frontend", b"");
+        let ino = fs::metadata(root.path("/var/lib/dpkg/lock-frontend"))
+            .expect("lock metadata")
+            .ino();
+        write_file(
+            &root,
+            "/proc/locks",
+            format!("1: POSIX  ADVISORY  WRITE 4242 00:00:{ino} 0 EOF\n").as_bytes(),
+        );
+        write_file(&root, "/proc/4242/comm", b"unattended-upgr\n");
+
+        let runner = healthy_runner();
+        let ctx = DoctorContext {
+            username: Some("alice".into()),
+            graphical_session: true,
+        };
+        let report = run(&root, &runner, &ctx);
+        let pkg = find(&report, "packages.dpkg");
+        assert_eq!(pkg.status, CheckStatus::Warn);
+        assert!(pkg.detail.contains("apt-daily-upgrade.service"));
+        assert!(pkg.detail.contains("unattended-upgr"));
+        assert!(!pkg.needs_root);
+    }
+
+    #[test]
+    fn ubuntu_amd_dkms_and_mesa_parity_avoid_hardcoded_debian_strings() {
+        let (_tmp, root) = healthy_desktop_root();
+        write_file(
+            &root,
+            "/etc/os-release",
+            b"ID=ubuntu\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble\n",
+        );
+        write_file(
+            &root,
+            "/sys/bus/pci/devices/0000:03:00.0/vendor",
+            b"0x1002\n",
+        );
+        write_file(
+            &root,
+            "/sys/bus/pci/devices/0000:03:00.0/class",
+            b"0x030000\n",
+        );
+        write_file(
+            &root,
+            "/sys/bus/pci/devices/0000:03:00.0/device",
+            b"0x744c\n",
+        );
+        write_file(
+            &root,
+            "/sys/bus/pci/devices/0000:03:00.0/uevent",
+            b"DRIVER=amdgpu\n",
+        );
+        write_file(&root, DPKG_ARCH_FILE, b"amd64\ni386\n");
+        write_file(
+            &root,
+            DPKG_STATUS_FILE,
+            b"Package: linux-firmware\nStatus: install ok installed\nArchitecture: all\nVersion: 20240318\n\n\
+              Package: amdgpu-dkms\nStatus: install ok installed\nArchitecture: all\nVersion: 6.10.5\n\n\
+              Package: mesa-vulkan-drivers\nStatus: install ok installed\nArchitecture: amd64\nVersion: 24.2.8-1ubuntu1\n\n\
+              Package: mesa-vulkan-drivers\nStatus: install ok installed\nArchitecture: i386\nVersion: 24.0.9-0ubuntu1\n\n",
+        );
+
+        let report = run(
+            &root,
+            &healthy_runner(),
+            &DoctorContext {
+                username: Some("alice".into()),
+                graphical_session: true,
+            },
+        );
+        let dkms = find(&report, "hardware.amd_dkms_conflict");
+        assert!(dkms.detail.contains("Ubuntu HWE"));
+        assert!(!dkms.detail.contains("Debian"));
+
+        let mesa = find(&report, "hardware.mesa_multiarch_parity");
+        let suggestion = mesa.suggestion.as_deref().expect("mesa suggestion");
+        assert!(suggestion.contains("Ubuntu"));
+        assert!(suggestion.contains("universe"));
+        assert!(!suggestion.contains("Debian"));
+    }
+
+    #[test]
+    fn popos_scheduler_conflict_and_ubuntu_apparmor_userns_checks() {
+        let (_tmp, root) = healthy_desktop_root();
+        write_file(
+            &root,
+            "/etc/os-release",
+            b"ID=pop\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble\n",
+        );
+        write_file(
+            &root,
+            DPKG_STATUS_FILE,
+            b"Package: system76-scheduler\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2.0.1\n\n\
+              Package: ananicy-cpp\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.1.1\n\n",
+        );
+        write_file(
+            &root,
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+            b"1\n",
+        );
+        write_file(&root, "/home/alice/Applications/Cursor.AppImage", b"ELF");
+
+        let report = run(
+            &root,
+            &healthy_runner(),
+            &DoctorContext {
+                username: Some("alice".into()),
+                graphical_session: true,
+            },
+        );
+
+        let sched = find(&report, "services.scheduler_conflict");
+        assert_eq!(sched.status, CheckStatus::Warn);
+        assert!(sched.detail.contains("system76-scheduler"));
+        assert!(sched.detail.contains("ananicy-cpp"));
+
+        let apparmor = find(&report, "desktop.apparmor_userns");
+        assert_eq!(apparmor.status, CheckStatus::Info);
+        assert!(apparmor.detail.contains("Cursor.AppImage"));
     }
 }

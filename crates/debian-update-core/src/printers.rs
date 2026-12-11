@@ -27,6 +27,9 @@ pub const CUPS_SERVICES: [&str; 3] = [
     "cups-browsed.service",
 ];
 
+/// SysVinit service names corresponding to [`CUPS_SERVICES`] on non-systemd hosts.
+pub const CUPS_SYSV_SERVICES: [&str; 3] = ["cups", "avahi-daemon", "cups-browsed"];
+
 /// Allowlisted CUPS device URI schemes accepted across the privileged helper boundary.
 pub const ALLOWED_URI_SCHEMES: [&str; 6] = [
     "ipp://",
@@ -48,6 +51,7 @@ pub const MAX_PRINTER_TEXT_LEN: usize = 128;
 
 /// Absolute binary paths on Debian 13/Sid.
 pub const SYSTEMCTL_BIN: &str = "/usr/bin/systemctl";
+pub const SERVICE_BIN: &str = "/usr/sbin/service";
 pub const LPSTAT_BIN: &str = "/usr/bin/lpstat";
 pub const LPINFO_BIN: &str = "/usr/sbin/lpinfo";
 pub const LPADMIN_BIN: &str = "/usr/sbin/lpadmin";
@@ -275,14 +279,21 @@ pub struct DiscoveredPrinter {
     pub already_configured: bool,
 }
 
-/// Complete read-only printer system snapshot.
+/// Complete read-only printer & scanner system snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PrintersReport {
     pub stack: CupsStackStatus,
+    pub scanner_stack: crate::scanner::ScannerStackStatus,
     pub configured: Vec<ConfiguredPrinter>,
     pub jobs: Vec<PrintJob>,
     pub discovered: Vec<DiscoveredPrinter>,
     pub discovery_notes: Vec<String>,
+    /// Enriched per-printer IPP/SNMP/history telemetry keyed by CUPS queue name.
+    pub telemetry: BTreeMap<String, crate::printer_maint::PrinterTelemetry>,
+    /// Recent local printer maintenance ledger entries (oldest -> newest).
+    pub maintenance_log: Vec<crate::printer_maint::MaintenanceLogEntry>,
+    /// True when Debian's `hplip` maintenance tool (`hp-clean`) is present.
+    pub hplip_available: bool,
 }
 
 /// Privileged queue management action for [`plan_manage_printer`] and helper `printer-manage`.
@@ -527,7 +538,12 @@ pub fn inspect_stack(root: &SysRoot, runner: &dyn CommandRunner) -> CupsStackSta
         .map(|s| parse_dpkg_status_installed(&s))
         .unwrap_or_default();
 
-    let (cups_service, avahi_service, cups_browsed_service) = inspect_services(runner);
+    let (cups_service, avahi_service, cups_browsed_service) =
+        if crate::distro::effective_systemd(root) {
+            inspect_services(runner)
+        } else {
+            inspect_services_sysv(runner)
+        };
 
     CupsStackStatus {
         cups_installed: installed.contains("cups"),
@@ -574,6 +590,25 @@ fn inspect_services(runner: &dyn CommandRunner) -> (ServiceState, ServiceState, 
             .unwrap_or(ServiceState::Unknown)
     };
     (state_at(0), state_at(1), state_at(2))
+}
+
+fn inspect_services_sysv(runner: &dyn CommandRunner) -> (ServiceState, ServiceState, ServiceState) {
+    let probe = |svc: &str| {
+        let cmd = Cmd::new(SERVICE_BIN)
+            .args([svc, "status"])
+            .env("LC_ALL", "C")
+            .timeout(PROBE_TIMEOUT);
+        match runner.run(&cmd) {
+            Ok(out) if !out.timed_out && out.success() => ServiceState::Active,
+            Ok(out) if !out.timed_out => ServiceState::Inactive,
+            _ => ServiceState::Unknown,
+        }
+    };
+    (
+        probe(CUPS_SYSV_SERVICES[0]),
+        probe(CUPS_SYSV_SERVICES[1]),
+        probe(CUPS_SYSV_SERVICES[2]),
+    )
 }
 
 /// Parses combined `lpstat -p -d -v -a` output into [`ConfiguredPrinter`] records.
@@ -1098,12 +1133,19 @@ pub fn inspect_with_discovery(
         discovered = deduplicate_discovered(candidates, &configured);
     }
 
+    let scanner_stack = crate::scanner::inspect_scanner_stack(root);
+    let hplip_available = root.path(crate::printer_maint::HP_CLEAN_BIN).exists();
+
     PrintersReport {
         stack,
+        scanner_stack,
         configured,
         jobs,
         discovered,
         discovery_notes,
+        telemetry: BTreeMap::new(),
+        maintenance_log: Vec::new(),
+        hplip_available,
     }
 }
 
@@ -1116,9 +1158,17 @@ pub fn inspect(root: &SysRoot, runner: &dyn CommandRunner) -> PrintersReport {
 // ------------------------------------------------------------------ pure command planners
 
 /// Plans the privileged commands to install missing CUPS/Avahi packages and enable printing
-/// services on Debian 13/Sid.
+/// services on Debian 13/Sid (systemd).
 #[must_use]
 pub fn plan_setup_cups(stack: &CupsStackStatus) -> Vec<Cmd> {
+    plan_setup_cups_for_init(stack, true)
+}
+
+/// Plans the privileged commands to install missing CUPS/Avahi packages and start printing
+/// services, branching between `systemctl enable --now` (systemd) and `/usr/sbin/service`
+/// (non-systemd SysVinit/OpenRC/runit hosts).
+#[must_use]
+pub fn plan_setup_cups_for_init(stack: &CupsStackStatus, is_systemd: bool) -> Vec<Cmd> {
     let mut cmds = Vec::new();
     let missing = stack.missing_packages();
     if !missing.is_empty() {
@@ -1138,11 +1188,17 @@ pub fn plan_setup_cups(stack: &CupsStackStatus) -> Vec<Cmd> {
                 .env("NEEDRESTART_SUSPEND", "1"),
         );
     }
-    cmds.push(
-        Cmd::new(SYSTEMCTL_BIN)
-            .args(["enable", "--now"])
-            .args(CUPS_SERVICES),
-    );
+    if is_systemd {
+        cmds.push(
+            Cmd::new(SYSTEMCTL_BIN)
+                .args(["enable", "--now"])
+                .args(CUPS_SERVICES),
+        );
+    } else {
+        for svc in CUPS_SYSV_SERVICES {
+            cmds.push(Cmd::new(SERVICE_BIN).args([svc, "start"]));
+        }
+    }
     cmds
 }
 

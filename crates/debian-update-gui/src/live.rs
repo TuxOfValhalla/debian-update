@@ -19,6 +19,7 @@ use debian_update_core::conffiles::{self, ConffileScan, DiffPreview};
 use debian_update_core::curated::{self, GpuProfile};
 use debian_update_core::curated_apps::{self, CuratedAppView, DmemCgroupProbe};
 use debian_update_core::disks::{self, PartitionStatus, ProtectionReason, Transport};
+use debian_update_core::distro::DistroProfile;
 use debian_update_core::doctor::{self, DoctorContext, DoctorReport};
 use debian_update_core::dpkg;
 use debian_update_core::eac;
@@ -27,6 +28,7 @@ use debian_update_core::firmware::{self, LogAccess};
 use debian_update_core::flatpak::{self, FlatpakError};
 use debian_update_core::gates;
 use debian_update_core::grub;
+use debian_update_core::held::{self, JudgeInputs, Judgement};
 use debian_update_core::kernel::{self, KernelRelease};
 use debian_update_core::limine::{self, Enrollment, EspProbe, SignerMode};
 use debian_update_core::mok;
@@ -46,6 +48,7 @@ use debian_update_core::snapshots::{self, SnapshotBackend, SnapshotType};
 use debian_update_core::sources::{self, SourcesReport};
 use debian_update_core::sysadmin::{self, FailedService, FirewallStatus, GroupMembership};
 use debian_update_core::sysroot::SysRoot;
+use debian_update_core::transitions::{self, ExcuseInfo, FeedResult, TransitionInfo};
 use debian_update_core::tweaks::{self, TweakStatus};
 use debian_update_core::txlog::{self, TransactionRecord};
 
@@ -156,6 +159,8 @@ pub struct LiveData {
     pub reboot_assessment: reboot::Assessment,
     /// Opt-in passwordless read-only diagnostic probe allowlist from `/etc/debian-update/readonly-probes.json`.
     pub readonly_probes_policy: debian_update_core::readonly_probes::ProbePolicyConfig,
+    /// Detected distribution identity, base generation, init system, and host glibc ABI profile.
+    pub distro_profile: DistroProfile,
 }
 
 /// Loads all read-only live page models through `root` and `runner`.
@@ -177,6 +182,7 @@ pub fn load_live_data(
     };
     let doctor = doctor::run(root, runner, &doctor_ctx);
     let sources = sources::inspect(root);
+    let distro_profile = DistroProfile::detect_with_sources(root, Some(&sources));
 
     let conffiles = conffiles::scan_with_owners(root, runner);
     let mut conffile_previews = BTreeMap::new();
@@ -185,7 +191,7 @@ pub fn load_live_data(
         conffile_previews.insert(entry.artifact_path.clone(), preview);
     }
 
-    let tweaks = tweaks::inspect_all(root, home);
+    let tweaks = tweaks::inspect_all_for_profile(root, home, &distro_profile);
     let appimages = home
         .map(|h| appimage::discover(root, h))
         .unwrap_or_default();
@@ -210,22 +216,22 @@ pub fn load_live_data(
     let (software, installed_flatpaks) = load_software_model(root, runner, &installed_pkgs);
     let installed_apt_versions = collect_installed_apt_versions(&installed_pkgs);
     let installed_opt_bundles = collect_installed_opt_bundles(root);
-    let curated_desktop = load_curated_desktop(root, home, &installed_pkgs, &nvidia);
+    let curated_desktop = load_curated_desktop(root, home, &installed_pkgs, &nvidia, &distro_profile);
     let gpu_multilib_kind = detect_gpu_multilib_kind(root, &nvidia);
     let multilib = multilib::inspect_multilib(root, &installed_pkgs, gpu_multilib_kind, false);
     let readonly_probes_policy = debian_update_core::readonly_probes::load_from_root(root);
     let amd_graphics = load_amd_graphics_model(root, &installed_pkgs, &kernels, username);
     let mut bootloader = load_bootloader_model(root, runner, &installed_pkgs, &kernels);
     let (curated_gaming_apps, dmem_probe) =
-        load_curated_gaming_apps(root, &installed_pkgs, &nvidia);
+        load_curated_gaming_apps(root, &installed_pkgs, &nvidia, &distro_profile);
 
     let mut firewall = sysadmin::inspect_firewall(root, runner);
-    let failed_services = sysadmin::inspect_failed_services(runner).unwrap_or_default();
+    let failed_services = sysadmin::inspect_failed_services_for_root(root, runner).unwrap_or_default();
     let hardware_groups = sysadmin::inspect_hardware_groups(root, username);
 
     let default_txlog_dir = root.path(DEFAULT_TXLOG_STATE_DIR);
     let tx_dir = txlog_state_dir.unwrap_or(&default_txlog_dir);
-    let tx_history = txlog::load_history(tx_dir, DEFAULT_TX_HISTORY_LIMIT).unwrap_or_default();
+    let tx_history = txlog::load_combined_history(root, tx_dir, DEFAULT_TX_HISTORY_LIMIT);
     let disks = load_disks_model(root, runner);
     let mut snapshots = load_snapshots_model(root, runner, &tx_history);
     let mut firmware = load_firmware_model(
@@ -235,7 +241,11 @@ pub fn load_live_data(
         kernels.running.as_ref().map(|k| k.release.clone()),
     );
     // Keep startup instantaneous: inspect stack + configured queues + jobs without blocking on mDNS browse.
-    let printers = printers::inspect_with_discovery(root, runner, false);
+    let mut printers = printers::inspect_with_discovery(root, runner, false);
+    if let Some(hist_path) = debian_update_core::printer_maint::default_history_path() {
+        let hist = debian_update_core::printer_maint::load_history(&hist_path);
+        printers.maintenance_log = hist.log;
+    }
 
     // Optional passwordless read-only probe hydration (strictly opt-in; never invokes pkexec unless
     // the specific category is enabled in /etc/debian-update/readonly-probes.json).
@@ -311,7 +321,100 @@ pub fn load_live_data(
         printers,
         reboot_assessment,
         readonly_probes_policy,
+        distro_profile,
     }
+}
+
+/// Evaluates kept-back APT packages using live read-only host queries (`dpkg`, `apt-mark showhold`,
+/// `apt-cache policy`, `apt-get -s install`, and Debian transitions/excuses when applicable),
+/// streaming each completed [`Judgement`] to `on_judgement` in package order.
+///
+/// Returns immediately without invoking `on_judgement` when `kept_back` is empty.
+pub fn load_live_held_judgements_streaming<F>(
+    root: &SysRoot,
+    runner: &dyn CommandRunner,
+    home: Option<&Path>,
+    kept_back: &[String],
+    phased: &[String],
+    mut on_judgement: F,
+) where
+    F: FnMut(Judgement),
+{
+    if kept_back.is_empty() {
+        return;
+    }
+
+    let held_by_user = apt::held(runner).map(|pkgs| pkgs.into_iter().collect::<BTreeSet<String>>());
+    let installed_pkgs = dpkg::installed(runner).unwrap_or_default();
+    let binary_to_source = held::source_map(&installed_pkgs);
+    let wanted_sources: BTreeSet<String> = kept_back
+        .iter()
+        .map(|pkg| {
+            let bare = pkg.split(':').next().unwrap_or(pkg.as_str());
+            binary_to_source
+                .get(pkg)
+                .or_else(|| binary_to_source.get(bare))
+                .cloned()
+                .unwrap_or_else(|| bare.to_owned())
+        })
+        .collect();
+
+    let is_ubuntu_family = DistroProfile::detect(root).kind.is_ubuntu_family();
+    let (transitions_feed, excuses_feed): (
+        FeedResult<Vec<TransitionInfo>>,
+        FeedResult<BTreeMap<String, ExcuseInfo>>,
+    ) = if is_ubuntu_family {
+        (FeedResult::Fresh(Vec::new()), FeedResult::Fresh(BTreeMap::new()))
+    } else if let Some(cache_dir) = home.map(|h| h.join(".cache/debian-update/feeds")) {
+        if std::fs::create_dir_all(&cache_dir).is_ok() {
+            (
+                transitions::fetch_transitions(runner, &cache_dir),
+                transitions::fetch_excuses(runner, &cache_dir, &wanted_sources),
+            )
+        } else {
+            (
+                FeedResult::Unavailable("feed cache directory unavailable".to_owned()),
+                FeedResult::Unavailable("feed cache directory unavailable".to_owned()),
+            )
+        }
+    } else {
+        (
+            FeedResult::Unavailable("home directory unavailable for feed cache".to_owned()),
+            FeedResult::Unavailable("home directory unavailable for feed cache".to_owned()),
+        )
+    };
+
+    let phased_packages: BTreeSet<String> = phased.iter().cloned().collect();
+    let inputs = JudgeInputs {
+        held_by_user,
+        binary_to_source,
+        transitions: &transitions_feed,
+        excuses: &excuses_feed,
+        phased_packages,
+        listbugs: None,
+    };
+    for pkg in kept_back {
+        on_judgement(held::judge_one(runner, pkg, &inputs));
+    }
+}
+
+/// Evaluates kept-back APT packages using live read-only host queries (`dpkg`, `apt-mark showhold`,
+/// `apt-cache policy`, `apt-get -s install`, and Debian transitions/excuses when applicable).
+///
+/// Returns an empty `Vec` immediately when `kept_back` is empty, so live mode never displays
+/// sample placeholder packages like `gimp` or `mesa-vulkan-drivers`.
+pub fn load_live_held_judgements(
+    root: &SysRoot,
+    runner: &dyn CommandRunner,
+    home: Option<&Path>,
+    kept_back: &[String],
+    phased: &[String],
+) -> Vec<Judgement> {
+    let mut out = Vec::with_capacity(kept_back.len());
+    load_live_held_judgements_streaming(root, runner, home, kept_back, phased, |j| {
+        out.push(j);
+    });
+    out
 }
 
 fn run_readonly_probe_json(
@@ -733,27 +836,10 @@ fn load_nvidia_model(
 }
 
 fn detect_nvidia_userspace_version(installed_pkgs: &[dpkg::Package]) -> Option<String> {
-    const CANDIDATES: &[&str] = &[
-        "cachyos-nvidia-userspace-norse",
-        "cachyos-nvidia-libs-norse",
-        "nvidia-driver",
-        "nvidia-open",
-        "nvidia-driver-libs",
-        "xserver-xorg-video-nvidia",
-    ];
-
-    for wanted in CANDIDATES {
-        if let Some(pkg) = installed_pkgs
-            .iter()
-            .find(|p| p.is_installed() && p.name == *wanted)
-            && let Some(ver) = upstream_deb_version(&pkg.version)
-        {
-            return Some(ver);
-        }
-    }
-    None
+    nvidia::detect_nvidia_userspace_version(installed_pkgs)
 }
 
+#[cfg(test)]
 fn upstream_deb_version(deb_version: &str) -> Option<String> {
     let trimmed = deb_version.trim();
     if trimmed.is_empty() {
@@ -864,7 +950,7 @@ fn load_software_model(
             id: p.name.clone(),
             name: p.name.clone(),
             version: p.version.clone(),
-            origin: "Debian APT".to_owned(),
+            origin: "APT".to_owned(),
         })
         .collect();
     installed_apt_apps.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1079,6 +1165,7 @@ fn load_curated_gaming_apps(
     root: &SysRoot,
     installed_pkgs: &[dpkg::Package],
     nvidia: &NvidiaPageModel,
+    profile: &DistroProfile,
 ) -> (Vec<CuratedAppView>, DmemCgroupProbe) {
     let xdg_current = std::env::var("XDG_CURRENT_DESKTOP").ok();
     let desktop_session = std::env::var("DESKTOP_SESSION").ok();
@@ -1149,7 +1236,7 @@ fn load_curated_gaming_apps(
 
     let dmem_probe =
         curated_apps::probe_dmem_cgroup_support(root, driver_name, driver_version, nvidia_open);
-    let views = curated_apps::curated_apps_for_environment(&desktops, &dmem_probe);
+    let views = curated_apps::curated_apps_for_distro(profile, &desktops, &dmem_probe);
     (views, dmem_probe)
 }
 
@@ -1158,16 +1245,11 @@ fn load_curated_desktop(
     home: Option<&Path>,
     installed_pkgs: &[dpkg::Package],
     nvidia: &NvidiaPageModel,
+    profile: &DistroProfile,
 ) -> HyprlandDesktopOverview {
     let nvidia_loaded = nvidia.hardware.loaded_version.is_some();
     let readiness = curated::assess_hyprland_session_readiness(installed_pkgs, root, nvidia_loaded);
     let gpu_profile = detect_gpu_profile(root, nvidia);
-    let deploy_plan = home.and_then(|h| {
-        let apps_dir = root.path("/usr/share/applications");
-        let discovered = curated::discover_desktop_entries(&apps_dir);
-        let files = crate::actions::render_hyprland_user_configs(&gpu_profile, &discovered).ok()?;
-        curated::plan_user_config_deploy(&h.join(".config"), &files, "preview", true, false).ok()
-    });
     let hyprland_ver = installed_pkgs
         .iter()
         .find(|p| p.is_installed() && p.name == "hyprland")
@@ -1176,12 +1258,49 @@ fn load_curated_desktop(
         .iter()
         .find(|p| p.is_installed() && p.name == "noctalia")
         .map(|p| p.version.as_str());
-    let pairing = noctalia_sync::assess_hyprland_noctalia_pairing(hyprland_ver, noctalia_ver, None);
+    let hypr_config_style = hyprland_ver
+        .map(noctalia_sync::hypr_config_style_for_version)
+        .unwrap_or_else(|| {
+            let xdg_current = std::env::var("XDG_CURRENT_DESKTOP").ok();
+            let desktop_session = std::env::var("DESKTOP_SESSION").ok();
+            let desktops = curated_apps::detect_desktop_environments(
+                xdg_current.as_deref(),
+                desktop_session.as_deref(),
+                installed_pkgs,
+            );
+            curated::plan_hyprland_noctalia_recipe(profile, &desktops).config_style
+        });
+    let deploy_plan = home.and_then(|h| {
+        let apps_dir = root.path("/usr/share/applications");
+        let discovered = curated::discover_desktop_entries(&apps_dir);
+        let files = crate::actions::render_hyprland_user_configs_for_distro(
+            &gpu_profile,
+            &discovered,
+            profile.kind,
+            hypr_config_style,
+        )
+        .ok()?;
+        curated::plan_user_config_deploy(&h.join(".config"), &files, "20260101-000000", true, false)
+            .ok()
+    });
+    let pairing = noctalia_sync::assess_hyprland_noctalia_pairing_for_distro(
+        profile,
+        hyprland_ver,
+        noctalia_ver,
+        None,
+    );
+    let norse_cursor_installed = root
+        .path("/usr/share/icons/Norse-Cursor-Type-1/manifest.hl")
+        .is_file()
+        || root
+            .path("/usr/share/icons/Norse-Cursor-Type-1/index.theme")
+            .is_file();
     HyprlandDesktopOverview {
         readiness,
         gpu_profile,
         deploy_plan,
         pairing,
+        norse_cursor_installed,
         checking_noctalia_latest: false,
         installing_hyprland_noctalia: false,
         noctalia_check_error: None,
@@ -2630,5 +2749,107 @@ mod tests {
                 .as_deref()
                 .is_some_and(|o| o.contains("x-gvfs-name=DataDrive"))
         );
+    }
+
+    #[test]
+    fn detect_nvidia_userspace_version_handles_ubuntu_versioned_packages() {
+        let make_pkg = |name: &str, version: &str, arch: &str| dpkg::Package {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            arch: arch.to_owned(),
+            status: "ii ".to_owned(),
+            source: "nvidia-graphics-drivers-570".to_owned(),
+        };
+
+        let ubuntu_pkgs = vec![
+            make_pkg("libnvidia-gl-570", "570.133.07-0ubuntu0.24.04.1", "i386"),
+            make_pkg("nvidia-driver-570-open", "570.133.07-0ubuntu0.24.04.1", "amd64"),
+        ];
+        assert_eq!(
+            detect_nvidia_userspace_version(&ubuntu_pkgs).as_deref(),
+            Some("570.133.07")
+        );
+
+        let utils_only = vec![make_pkg("nvidia-utils-550", "550.120-0ubuntu0.24.04.1", "amd64")];
+        assert_eq!(
+            detect_nvidia_userspace_version(&utils_only).as_deref(),
+            Some("550.120")
+        );
+
+        let transitional_ubuntu_pkgs = vec![
+            make_pkg(
+                "nvidia-driver-610-open",
+                "615.78.08-0ubuntu1.26.10.1",
+                "amd64",
+            ),
+            make_pkg(
+                "nvidia-driver-620-open",
+                "620.73.04-0ubuntu0.26.10.1",
+                "amd64",
+            ),
+            make_pkg("nvidia-utils-620", "620.73.04-0ubuntu0.26.10.1", "amd64"),
+        ];
+        assert_eq!(
+            detect_nvidia_userspace_version(&transitional_ubuntu_pkgs).as_deref(),
+            Some("620.73.04")
+        );
+
+        let non_driver = vec![make_pkg("nvidia-driver-assistant", "0.18.0-1", "all")];
+        assert_eq!(detect_nvidia_userspace_version(&non_driver), None);
+    }
+
+    #[test]
+    fn load_live_data_populates_ubuntu_resolute_conf_preview_and_skips_systemctl_on_sysvinit() {
+        use debian_update_core::distro::{DebianBase, DistroKind};
+
+        let dir = TempDir::new("du-gui-live-ubuntu-sysv").expect("temp dir");
+        let root_path = dir.path().join("sysroot");
+        let home_path = dir.path().join("home");
+        fs::create_dir_all(root_path.join("etc")).expect("mkdir etc");
+        fs::create_dir_all(&home_path).expect("mkdir home");
+        fs::write(
+            root_path.join("etc/os-release"),
+            "ID=ubuntu\nVERSION_ID=\"26.04\"\nVERSION_CODENAME=resolute\n",
+        )
+        .expect("write os-release");
+
+        let runner = FakeRunner::new().on(
+            &[dpkg::DPKG_QUERY, "-W", dpkg::QUERY_FORMAT],
+            ok_fixture(
+                "dpkg-query",
+                "hyprland\t0.53.3+ds-4\tamd64\tii \thyprland\n",
+            ),
+        );
+        let data = load_live_data(&SysRoot::at(&root_path), &runner, Some(&home_path), None, "tux");
+        assert_eq!(data.distro_profile.kind, DistroKind::Ubuntu);
+        assert_eq!(data.distro_profile.base, DebianBase::UbuntuResolute2604);
+        let plan = data
+            .curated_desktop
+            .deploy_plan
+            .as_ref()
+            .expect("deploy plan");
+        assert!(
+            plan.files
+                .iter()
+                .any(|f| f.rel_path == "hypr/hyprland.conf"),
+            "Ubuntu 26.04 hyprland 0.53.3 must deploy .conf entrypoint"
+        );
+        assert!(
+            !plan
+                .files
+                .iter()
+                .any(|f| f.rel_path.ends_with(".lua")),
+            "Ubuntu 26.04 hyprland 0.53.3 must not emit .lua modules"
+        );
+
+        // SysVinit fixture: inspect_failed_services_for_root must skip systemctl cleanly.
+        let sysv_dir = TempDir::new("du-gui-live-sysv").expect("temp dir");
+        let sysv_root = sysv_dir.path().join("sysroot");
+        fs::create_dir_all(sysv_root.join("proc/1")).expect("mkdir proc/1");
+        fs::write(sysv_root.join("proc/1/comm"), "init\n").expect("write comm");
+        fs::create_dir_all(sysv_root.join("etc/init.d")).expect("mkdir init.d");
+        let sysv_runner = FakeRunner::new();
+        let sysv_data = load_live_data(&SysRoot::at(&sysv_root), &sysv_runner, None, None, "tux");
+        assert!(sysv_data.failed_services.is_empty());
     }
 }

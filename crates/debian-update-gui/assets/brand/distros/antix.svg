@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="antiX Linux">
+  <title>antiX Linux</title>
+  <circle cx="24" cy="24" r="21" fill="#2A2F38" stroke="#64748B" stroke-width="1.5"/>
+  <g transform="translate(10 10) scale(1.27)" fill="#FFFFFF">
+    <path d="M7 1c-1.25 0-2 0-5 2 4-1 6.798 1.454 10.309 5.236C7.505 13.42 1 21 1 21h5l7.983-10.642C15.894 13.132 17 16 17 21h3c0-4-2.266-8.334-4.774-12.3L17.25 6s1.5-1.25 2.75 0c0-1.25 1-2 1-2h-4c-.334 0-1.428.791-3.178 2.623C11.438 3.352 9 1 7 1z"/>
+  </g>
+</svg>

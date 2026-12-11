@@ -1902,6 +1902,24 @@ pub fn extract_nvidia_suite_descriptors(
     })
 }
 
+/// Returns `true` when an Arch/CachyOS rolling-mirror package version (with optional epoch
+/// prefix such as `1:7.3.8-1`) matches an installed `kernel_release` (such as
+/// `7.3.8-1-cachyos-bore`).
+pub(crate) fn prebuilt_mirror_matches_kernel_release(
+    mirror_pkg_version: &str,
+    kernel_release: &str,
+) -> bool {
+    let ver = mirror_pkg_version
+        .split(':')
+        .next_back()
+        .unwrap_or(mirror_pkg_version)
+        .trim();
+    if ver.is_empty() {
+        return false;
+    }
+    kernel_release == ver || kernel_release.starts_with(&format!("{ver}-"))
+}
+
 /// Resolves every package required by a [`CachyOsNvidiaSuitePlan`] (produced by
 /// [`nvidia::plan_approved_nvidia_suite`]) against parsed CachyOS `.db` indexes.
 ///
@@ -1975,7 +1993,12 @@ pub fn resolve_nvidia_suite_plan(
                     target.kernel_release
                 )
             })?;
-            prebuilt_by_release.insert(target.kernel_release.clone(), found);
+            // Rolling CachyOS mirrors only host the latest kernel revision for each track; older
+            // installed CachyOS kernels no longer on the mirror are skipped cleanly instead of
+            // pairing a mismatched prebuilt module archive.
+            if prebuilt_mirror_matches_kernel_release(&found.version, &target.kernel_release) {
+                prebuilt_by_release.insert(target.kernel_release.clone(), found);
+            }
         }
     }
 
@@ -2463,6 +2486,42 @@ pub fn stage_cachyos_kernel_bundle(
     })
 }
 
+/// Renders `Depends:` and `Recommends:` for `cachyos-nvidia-userspace-norse` parameterized by
+/// [`crate::distro::DebianBase`].
+///
+/// On Debian 13 (`Trixie13` — Debian 13 Stable, MX 25, LMDE 7, Devuan 6) and Ubuntu bases
+/// (`24.04` / `26.04` / `26.10`), `libnvidia-egl-xlib1` and `libnvidia-egl-xcb1` are moved from
+/// `Depends:` to `Recommends:` to keep `cachyos-nvidia-userspace-norse` cleanly installable while
+/// preserving full EGL/Wayland/Vulkan support.
+#[must_use]
+pub fn render_nvidia_userspace_depends_and_recommends(
+    base: crate::distro::DebianBase,
+    dkms_pkg_name: &str,
+    ver: &str,
+    deb_ver: &str,
+) -> (String, String) {
+    if base == crate::distro::DebianBase::Trixie13 || base.is_ubuntu_base() {
+        let depends = format!(
+            "libglvnd0, libegl1, libvulkan1, libvdpau1, ocl-icd-libopencl1, \
+             libnvidia-egl-wayland21 | libnvidia-egl-wayland1, libnvidia-egl-gbm1, \
+             nvidia-modprobe, nvidia-vaapi-driver, {dkms_pkg_name} (= {deb_ver}) | cachyos-nvidia-kmod-{ver}"
+        );
+        let recommends = format!(
+            "cachyos-nvidia-libs-norse:i386 (= {deb_ver}), libnvidia-egl-xlib1, libnvidia-egl-xcb1"
+        );
+        (depends, recommends)
+    } else {
+        let depends = format!(
+            "libglvnd0, libegl1, libvulkan1, libvdpau1, ocl-icd-libopencl1, \
+             libnvidia-egl-wayland21 | libnvidia-egl-wayland1, libnvidia-egl-gbm1, \
+             libnvidia-egl-xlib1, libnvidia-egl-xcb1, \
+             nvidia-modprobe, nvidia-vaapi-driver, {dkms_pkg_name} (= {deb_ver}) | cachyos-nvidia-kmod-{ver}"
+        );
+        let recommends = format!("cachyos-nvidia-libs-norse:i386 (= {deb_ver})");
+        (depends, recommends)
+    }
+}
+
 /// Stages a complete NVIDIA driver `.deb` bundle completely without root privileges, supporting
 /// BOTH standalone Debian-stock hosts (userspace + optional i386 libs + DKMS without any CachyOS
 /// kernel) AND hybrid CachyOS + Debian-stock hosts (userspace + optional i386 libs + prebuilt
@@ -2470,6 +2529,17 @@ pub fn stage_cachyos_kernel_bundle(
 pub fn stage_nvidia_bundle(
     runner: &dyn CommandRunner,
     cfg: &NvidiaStageConfig<'_>,
+) -> Result<StagedBundleResult, String> {
+    let base = crate::distro::DistroProfile::detect(&crate::sysroot::SysRoot::real()).base;
+    stage_nvidia_bundle_for_base(runner, cfg, base)
+}
+
+/// Same as [`stage_nvidia_bundle`] with an explicit target [`crate::distro::DebianBase`]
+/// (parameterizing Trixie vs Forky/Sid `Depends:`/`Recommends:`).
+pub fn stage_nvidia_bundle_for_base(
+    runner: &dyn CommandRunner,
+    cfg: &NvidiaStageConfig<'_>,
+    target_base: crate::distro::DebianBase,
 ) -> Result<StagedBundleResult, String> {
     if cfg.resolved.driver_version != cfg.plan.driver_version {
         return Err(format!(
@@ -2563,13 +2633,35 @@ pub fn stage_nvidia_bundle(
     us_spec.section = "non-free/x11".to_owned();
     us_spec.priority = "optional".to_owned();
     us_spec.multi_arch = Some("allowed".to_owned());
-    us_spec.depends = Some(format!(
-        "libglvnd0, libegl1, libvulkan1, libvdpau1, ocl-icd-libopencl1, \
-         libnvidia-egl-wayland21 | libnvidia-egl-wayland1, libnvidia-egl-gbm1, \
-         libnvidia-egl-xlib1, libnvidia-egl-xcb1, \
-         nvidia-modprobe, nvidia-vaapi-driver, {dkms_pkg_name} (= {deb_ver}) | cachyos-nvidia-kmod-{ver}"
-    ));
-    us_spec.recommends = Some(format!("cachyos-nvidia-libs-norse:i386 (= {deb_ver})"));
+    let (us_depends, us_recommends) =
+        render_nvidia_userspace_depends_and_recommends(target_base, dkms_pkg_name, ver, &deb_ver);
+    us_spec.depends = Some(us_depends);
+    us_spec.recommends = Some(us_recommends);
+    let mut ubuntu_userspace_conflicts = BTreeSet::new();
+    let mut ubuntu_i386_conflicts = BTreeSet::new();
+    let mut ubuntu_dkms_conflicts = BTreeSet::new();
+    for pkg in crate::dpkg::installed(runner).unwrap_or_default() {
+        if !pkg.is_installed() {
+            continue;
+        }
+        let base_name = pkg.name.split_once(':').map_or(pkg.name.as_str(), |(n, _)| n);
+        let Some(role) = nvidia::classify_conflicting_ubuntu_nvidia_pkg(base_name) else {
+            continue;
+        };
+        if pkg.arch == "i386" {
+            ubuntu_i386_conflicts.insert(base_name.to_owned());
+        } else {
+            match role {
+                nvidia::UbuntuNvidiaPkgRole::Userspace => {
+                    ubuntu_userspace_conflicts.insert(base_name.to_owned());
+                }
+                nvidia::UbuntuNvidiaPkgRole::KernelDkms => {
+                    ubuntu_dkms_conflicts.insert(base_name.to_owned());
+                }
+            }
+        }
+    }
+
     let shared_multiarch_pkgs = [
         "nvidia-driver-libs",
         "libglx-nvidia0",
@@ -2584,6 +2676,12 @@ pub fn stage_nvidia_bundle(
         "libnvidia-ml1",
         "libnvidia-ptxjitcompiler1",
         "libcuda1",
+        "libnvidia-gl",
+        "libnvidia-compute",
+        "libnvidia-decode",
+        "libnvidia-encode",
+        "libnvidia-extra",
+        "libnvidia-fbc1",
         "nvidia-egl-icd",
         "nvidia-vulkan-icd",
         "nvidia-opencl-icd",
@@ -2595,13 +2693,15 @@ pub fn stage_nvidia_bundle(
         .collect::<Vec<_>>()
         .join(", ");
     let mut provides_list = format!(
-        "nvidia-driver (= {deb_ver}), nvidia-driver-any, nvidia-driver-libs (= {deb_ver}), \
+        "nvidia-driver (= {deb_ver}), nvidia-driver-any, nvidia-driver-binary, nvidia-driver-libs (= {deb_ver}), \
          nvidia-driver-cuda (= {deb_ver}), nvidia-driver-bin (= {deb_ver}), nvidia-kernel-support (= {deb_ver}), \
          libglx-nvidia0 (= {deb_ver}), libegl-nvidia0 (= {deb_ver}), \
          libgles-nvidia1 (= {deb_ver}), libgles-nvidia2 (= {deb_ver}), \
          libnvidia-glcore (= {deb_ver}), libnvidia-eglcore (= {deb_ver}), \
          libnvidia-glvkspirv (= {deb_ver}), libnvidia-gpucomp (= {deb_ver}), \
          libnvidia-allocator1 (= {deb_ver}), libnvidia-api1 (= {deb_ver}), libnvidia-cfg1 (= {deb_ver}), \
+         libnvidia-common (= {deb_ver}), libnvidia-gl (= {deb_ver}), libnvidia-compute (= {deb_ver}), \
+         libnvidia-decode (= {deb_ver}), libnvidia-encode (= {deb_ver}), libnvidia-extra (= {deb_ver}), \
          libnvidia-encode1 (= {deb_ver}), libnvidia-fbc1 (= {deb_ver}), libnvidia-fmdrv1 (= {deb_ver}), \
          libnvidia-imex1 (= {deb_ver}), libnvidia-ml1 (= {deb_ver}), libnvidia-ngx1 (= {deb_ver}), \
          libnvidia-nvvm4 (= {deb_ver}), libnvidia-nvvm704 (= {deb_ver}), libnvidia-opticalflow1 (= {deb_ver}), \
@@ -2610,6 +2710,7 @@ pub fn stage_nvidia_bundle(
          libnvidia-sandboxutils (= {deb_ver}), libnvidia-tileiras (= {deb_ver}), \
          libnvidia-vksc-core (= {deb_ver}), libcuda1 (= {deb_ver}), libcudadebugger1 (= {deb_ver}), \
          libnvcuvid1 (= {deb_ver}), libnvoptix1 (= {deb_ver}), \
+         nvidia-utils (= {deb_ver}), nvidia-compute-utils (= {deb_ver}), nvidia-kernel-common (= {deb_ver}), \
          nvidia-egl-icd (= {deb_ver}), nvidia-vulkan-icd (= {deb_ver}), nvidia-opencl-icd (= {deb_ver}), \
          nvidia-vdpau-driver (= {deb_ver}), nvidia-persistenced (= {deb_ver}), nvidia-powerd (= {deb_ver}), \
          xserver-xorg-video-nvidia (= {deb_ver}), firmware-nvidia-gsp (= {deb_ver}), \
@@ -2617,10 +2718,11 @@ pub fn stage_nvidia_bundle(
     );
     let mut conflicts_and_replaces = format!(
         "nvidia-driver, nvidia-open, nvidia-alternative, glx-alternative-nvidia, \
-         nvidia-driver-bin, nvidia-driver-cuda, nvidia-kernel-support, \
+         nvidia-driver-bin, nvidia-driver-cuda, nvidia-driver-binary, nvidia-kernel-support, \
+         nvidia-utils, nvidia-compute-utils, nvidia-kernel-common, nvidia-kernel-source, \
          nvidia-legacy-check, xserver-xorg-video-nvidia, \
-         libnvidia-api1, libnvidia-cfg1, libnvidia-encode1, \
-         libnvidia-fbc1, libnvidia-fmdrv1, libnvidia-imex1, libnvidia-ngx1, \
+         libnvidia-api1, libnvidia-cfg1, libnvidia-common, libnvidia-encode1, \
+         libnvidia-fmdrv1, libnvidia-imex1, libnvidia-ngx1, \
          libnvidia-nvvm4, libnvidia-nvvm704, libnvidia-opticalflow1, libnvidia-pkcs11-openssl3, \
          libnvidia-present, libnvidia-rtcore, libnvidia-sandboxutils, \
          libnvidia-tileiras, libnvidia-vksc-core, libcudadebugger1, libnvcuvid1, \
@@ -2628,6 +2730,10 @@ pub fn stage_nvidia_bundle(
          firmware-nvidia-gsp, nvidia-kernel-dkms, nvidia-kernel-open-dkms, \
          {shared_versioned_cr}"
     );
+    for pkg_name in &ubuntu_userspace_conflicts {
+        conflicts_and_replaces.push_str(", ");
+        conflicts_and_replaces.push_str(pkg_name);
+    }
     if has_settings {
         provides_list.push_str(&format!(", nvidia-settings (= {deb_ver})"));
         conflicts_and_replaces.push_str(", nvidia-settings");
@@ -2725,8 +2831,13 @@ pub fn stage_nvidia_bundle(
                 .collect::<Vec<_>>()
                 .join(", "),
         );
-        i386_spec.conflicts = Some(shared_versioned_cr.clone());
-        i386_spec.replaces = Some(shared_versioned_cr.clone());
+        let mut i386_cr = shared_versioned_cr.clone();
+        for pkg_name in &ubuntu_i386_conflicts {
+            i386_cr.push_str(", ");
+            i386_cr.push_str(pkg_name);
+        }
+        i386_spec.conflicts = Some(i386_cr.clone());
+        i386_spec.replaces = Some(i386_cr);
         i386_spec.description_long = vec![
             "Locally verified 32-bit NVIDIA GLVND, Vulkan, CUDA, and VDPAU runtime libraries for i386 applications."
                 .to_owned(),
@@ -2792,9 +2903,16 @@ pub fn stage_nvidia_bundle(
         dkms_spec.section = "non-free/kernel".to_owned();
         dkms_spec.priority = "optional".to_owned();
         dkms_spec.depends = Some("dkms, make, gcc | clang".to_owned());
-        dkms_spec.provides = Some(format!("cachyos-nvidia-kmod-{ver}"));
-        dkms_spec.conflicts = Some("nvidia-kernel-dkms, nvidia-kernel-open-dkms".to_owned());
-        dkms_spec.replaces = Some("nvidia-kernel-dkms, nvidia-kernel-open-dkms".to_owned());
+        dkms_spec.provides = Some(format!("cachyos-nvidia-kmod-{ver}, nvidia-dkms-kernel"));
+        let mut dkms_cr =
+            "nvidia-kernel-dkms, nvidia-kernel-open-dkms, nvidia-dkms-kernel, nvidia-kernel-source"
+                .to_owned();
+        for pkg_name in &ubuntu_dkms_conflicts {
+            dkms_cr.push_str(", ");
+            dkms_cr.push_str(pkg_name);
+        }
+        dkms_spec.conflicts = Some(dkms_cr.clone());
+        dkms_spec.replaces = Some(dkms_cr);
         dkms_spec.description_long = vec![
             "Locally verified CachyOS NVIDIA DKMS source for Debian stock and fallback kernels."
                 .to_owned(),
@@ -4270,6 +4388,7 @@ mod tests {
         gpg_should_fail: bool,
         sbverify_should_fail: bool,
         use_real_dpkg: bool,
+        dpkg_query_stdout: Option<String>,
         calls: Mutex<Vec<Vec<String>>>,
     }
 
@@ -4281,6 +4400,7 @@ mod tests {
                 gpg_should_fail: false,
                 sbverify_should_fail: false,
                 use_real_dpkg,
+                dpkg_query_stdout: None,
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -4379,6 +4499,18 @@ mod tests {
                 return Ok(Output {
                     code: Some(0),
                     stdout: b"Signature verification OK\n".to_vec(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                });
+            }
+
+            if let Some(ref out) = self.dpkg_query_stdout
+                && cmd.program == crate::dpkg::DPKG_QUERY
+                && cmd.args.first().map(String::as_str) == Some("-W")
+            {
+                return Ok(Output {
+                    code: Some(0),
+                    stdout: out.as_bytes().to_vec(),
                     stderr: Vec::new(),
                     timed_out: false,
                 });
@@ -4636,6 +4768,118 @@ mod tests {
         let resolved = resolve_nvidia_suite_plan(&plan, &[idx]).expect("resolve suite plan");
         assert!(resolved.dkms.is_some());
         assert!(resolved.prebuilt_by_release.is_empty());
+    }
+
+    #[test]
+    fn resolve_nvidia_suite_plan_skips_superseded_prebuilt_cachyos_kernel_releases() {
+        assert!(prebuilt_mirror_matches_kernel_release(
+            "7.3.8-1",
+            "7.3.8-1-cachyos-bore"
+        ));
+        assert!(prebuilt_mirror_matches_kernel_release(
+            "1:7.3.8-1",
+            "7.3.8-1-cachyos"
+        ));
+        assert!(!prebuilt_mirror_matches_kernel_release(
+            "7.3.8-1",
+            "7.3.7-2-cachyos-bore"
+        ));
+
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+        let sha_d = "d".repeat(64);
+
+        let desc_bore_mod = make_desc_block(
+            "linux-cachyos-bore-nvidia-open",
+            "7.3.8-1",
+            "linux-cachyos-bore-nvidia-open-7.3.8-1-x86_64_v4.pkg.tar.zst",
+            &sha_a,
+        );
+        let desc_nv_utils = make_desc_block(
+            "nvidia-utils",
+            "620.73.04-1",
+            "nvidia-utils-620.73.04-1-x86_64_v4.pkg.tar.zst",
+            &sha_b,
+        );
+        let desc_nv_ocl = make_desc_block(
+            "opencl-nvidia",
+            "620.73.04-1",
+            "opencl-nvidia-620.73.04-1-x86_64_v4.pkg.tar.zst",
+            &sha_c,
+        );
+        let desc_nv_dkms = make_desc_block(
+            "nvidia-open-dkms",
+            "620.73.04-1",
+            "nvidia-open-dkms-620.73.04-1-x86_64_v4.pkg.tar.zst",
+            &sha_d,
+        );
+
+        let db_tar = build_test_tar(&[
+            (
+                "linux-cachyos-bore-nvidia-open-7.3.8-1/desc",
+                b'0',
+                0o644,
+                desc_bore_mod.as_bytes(),
+                "",
+            ),
+            (
+                "nvidia-utils-620.73.04-1/desc",
+                b'0',
+                0o644,
+                desc_nv_utils.as_bytes(),
+                "",
+            ),
+            (
+                "opencl-nvidia-620.73.04-1/desc",
+                b'0',
+                0o644,
+                desc_nv_ocl.as_bytes(),
+                "",
+            ),
+            (
+                "nvidia-open-dkms-620.73.04-1/desc",
+                b'0',
+                0o644,
+                desc_nv_dkms.as_bytes(),
+                "",
+            ),
+        ]);
+        let parsed = parse_db_entries(&db_tar).expect("parse db tar");
+        let idx = MirrorRepoIndex::new(DEFAULT_CACHYOS_MIRROR, "cachyos-znver4", parsed)
+            .expect("repo index");
+
+        let gpus = vec![PciNvidiaGpu {
+            slot: "0000:01:00.0".to_owned(),
+            device_id: 0x2684,
+            generation: NvidiaGeneration::ModernOpen,
+        }];
+        let kernels = vec![
+            KernelRelease::parse("7.3.7-2-cachyos-bore").expect("older cachyos bore"),
+            KernelRelease::parse("7.3.8-1-cachyos-bore").expect("current cachyos bore"),
+            KernelRelease::parse("7.3.5+deb14-amd64").expect("stock debian kernel"),
+        ];
+        let plan = nvidia::plan_approved_nvidia_suite(
+            &gpus,
+            CpuLevel::Znver4,
+            "620.73.04",
+            &kernels,
+            false,
+            false,
+        )
+        .expect("plan suite");
+
+        let resolved = resolve_nvidia_suite_plan(&plan, &[idx]).expect("resolve suite plan");
+        assert!(resolved.dkms.is_some());
+        assert!(!resolved.prebuilt_by_release.contains_key("7.3.7-2-cachyos-bore"));
+        assert_eq!(
+            resolved
+                .prebuilt_by_release
+                .get("7.3.8-1-cachyos-bore")
+                .map(|m| m.version.as_str()),
+            Some("7.3.8-1")
+        );
+        assert_eq!(resolved.prebuilt_by_release.len(), 1);
     }
 
     #[test]
@@ -5247,6 +5491,141 @@ mod tests {
         let us_txt = us_list.stdout_text();
         assert!(us_txt.contains("./usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.620.73.04"));
         assert!(!us_txt.contains("nvidia-modprobe"));
+
+        // C. Ubuntu base staging: Recommends includes libnvidia-egl-xlib1/xcb1 and virtual Provides/Conflicts.
+        for base in [
+            crate::distro::DebianBase::UbuntuNoble2404,
+            crate::distro::DebianBase::UbuntuResolute2604,
+            crate::distro::DebianBase::UbuntuStonking2610,
+        ] {
+            let (dep, rec) = render_nvidia_userspace_depends_and_recommends(
+                base,
+                "cachyos-nvidia-open-dkms-norse",
+                ver,
+                "620.73.04-1norse1",
+            );
+            assert!(!dep.contains("libnvidia-egl-xlib1"));
+            assert!(rec.contains("libnvidia-egl-xlib1"));
+            assert!(rec.contains("libnvidia-egl-xcb1"));
+        }
+
+        let ubuntu_stage = work.path().join("stage-ubuntu");
+        fs::create_dir(&ubuntu_stage).expect("mkdir stage-ubuntu");
+        let ubuntu_kernels = vec![KernelRelease::parse("6.8.0-51-generic").expect("ubuntu kernel")];
+        let ubuntu_plan = nvidia::plan_approved_nvidia_suite(
+            &gpus,
+            CpuLevel::Znver4,
+            ver,
+            &ubuntu_kernels,
+            true,
+            false,
+        )
+        .expect("ubuntu plan");
+        let ubuntu_res = stage_nvidia_bundle_for_base(
+            &runner,
+            &NvidiaStageConfig {
+                host_level: CpuLevel::Znver4,
+                plan: &ubuntu_plan,
+                resolved: &stock_resolved,
+                keyring_path: &keyring,
+                staging_dir: &ubuntu_stage,
+                deb_compression: TarCompression::Gzip,
+            },
+            crate::distro::DebianBase::UbuntuNoble2404,
+        )
+        .expect("stage ubuntu nvidia bundle");
+        let u_us_ctrl = SystemRunner
+            .run(&Cmd::parsed(footprint::DPKG_DEB).args([
+                "-f",
+                ubuntu_res.built_debs[0].path.to_str().expect("utf8"),
+            ]))
+            .expect("dpkg-deb -f ubuntu userspace")
+            .stdout_text();
+        assert!(u_us_ctrl.contains("nvidia-driver-binary"));
+        assert!(u_us_ctrl.contains("libnvidia-gl (= 620.73.04-1norse1)"));
+        assert!(u_us_ctrl.contains("libnvidia-egl-xlib1"));
+        let u_dkms_ctrl = SystemRunner
+            .run(&Cmd::parsed(footprint::DPKG_DEB).args([
+                "-f",
+                ubuntu_res.built_debs[2].path.to_str().expect("utf8"),
+            ]))
+            .expect("dpkg-deb -f ubuntu dkms")
+            .stdout_text();
+        assert!(u_dkms_ctrl.contains("nvidia-dkms-kernel"));
+        assert!(u_dkms_ctrl.contains("nvidia-kernel-source"));
+
+        // Verify dynamic installed Ubuntu NVIDIA packages are routed to the right Conflicts/Replaces
+        // while protected packages are strictly excluded.
+        let mut ubuntu_runner = runner;
+        ubuntu_runner.dpkg_query_stdout = Some(
+            "\
+nvidia-driver-550\t550.120-0ubuntu0.24.04.1\tamd64\tii \tnvidia-graphics-drivers-550
+libnvidia-gl-550\t550.120-0ubuntu0.24.04.1\tamd64\tii \tnvidia-graphics-drivers-550
+libnvidia-gl-550\t550.120-0ubuntu0.24.04.1\ti386\tii \tnvidia-graphics-drivers-550
+nvidia-dkms-550\t550.120-0ubuntu0.24.04.1\tamd64\tii \tnvidia-graphics-drivers-550
+linux-modules-nvidia-550-generic\t6.8.0-51.52\tamd64\tii \tlinux-restricted-modules
+nvidia-modprobe\t550.120-1\tamd64\tii \tnvidia-modprobe
+nvidia-vaapi-driver\t0.0.12-1\tamd64\tii \tnvidia-vaapi-driver
+libnvidia-egl-wayland1\t1.1.13-1\tamd64\tii \tegl-wayland
+libxnvctrl0\t550.120-1\tamd64\tii \tnvidia-settings
+firmware-nvidia-graphics\t20240909-1\tall\tii \tfirmware-nonfree
+"
+            .to_owned(),
+        );
+        let ubuntu_dyn_stage = work.path().join("stage-ubuntu-dyn");
+        fs::create_dir(&ubuntu_dyn_stage).expect("mkdir stage-ubuntu-dyn");
+        let ubuntu_dyn_res = stage_nvidia_bundle_for_base(
+            &ubuntu_runner,
+            &NvidiaStageConfig {
+                host_level: CpuLevel::Znver4,
+                plan: &ubuntu_plan,
+                resolved: &stock_resolved,
+                keyring_path: &keyring,
+                staging_dir: &ubuntu_dyn_stage,
+                deb_compression: TarCompression::Gzip,
+            },
+            crate::distro::DebianBase::UbuntuNoble2404,
+        )
+        .expect("stage ubuntu dyn bundle");
+        let dyn_us_ctrl = SystemRunner
+            .run(&Cmd::parsed(footprint::DPKG_DEB).args([
+                "-f",
+                ubuntu_dyn_res.built_debs[0].path.to_str().expect("utf8"),
+            ]))
+            .expect("dpkg-deb -f dyn userspace")
+            .stdout_text();
+        assert!(dyn_us_ctrl.contains("nvidia-driver-550"));
+        assert!(dyn_us_ctrl.contains("libnvidia-gl-550"));
+        assert!(!dyn_us_ctrl.contains("nvidia-dkms-550"));
+        for field_line in dyn_us_ctrl
+            .lines()
+            .filter(|l| l.starts_with("Conflicts:") || l.starts_with("Replaces:"))
+        {
+            assert!(!field_line.contains("nvidia-modprobe"));
+            assert!(!field_line.contains("nvidia-vaapi-driver"));
+            assert!(!field_line.contains("libnvidia-egl-wayland1"));
+            assert!(!field_line.contains("libxnvctrl0"));
+            assert!(!field_line.contains("firmware-nvidia-graphics"));
+        }
+
+        let dyn_i386_ctrl = SystemRunner
+            .run(&Cmd::parsed(footprint::DPKG_DEB).args([
+                "-f",
+                ubuntu_dyn_res.built_debs[1].path.to_str().expect("utf8"),
+            ]))
+            .expect("dpkg-deb -f dyn i386")
+            .stdout_text();
+        assert!(dyn_i386_ctrl.contains("libnvidia-gl-550"));
+
+        let dyn_dkms_ctrl = SystemRunner
+            .run(&Cmd::parsed(footprint::DPKG_DEB).args([
+                "-f",
+                ubuntu_dyn_res.built_debs[2].path.to_str().expect("utf8"),
+            ]))
+            .expect("dpkg-deb -f dyn dkms")
+            .stdout_text();
+        assert!(dyn_dkms_ctrl.contains("nvidia-dkms-550"));
+        assert!(dyn_dkms_ctrl.contains("linux-modules-nvidia-550-generic"));
     }
 
     #[test]

@@ -34,13 +34,31 @@ use crate::sysadmin::{self, FirewallBackend};
 use crate::sysroot::SysRoot;
 use crate::tweaks::{self, TweakState};
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Default runtime path for the helper's compact JSON-lines progress stream (D85).
 pub const RUN_JSONL_PATH: &str = "/run/debian-update/run.jsonl";
 
 /// Absolute path to `systemctl` on Debian.
 pub const SYSTEMCTL_BIN: &str = "/usr/bin/systemctl";
+
+/// Absolute path to `loginctl` on `/bin` (non-usrmerge elogind / SysVinit).
+pub const BIN_LOGINCTL_BIN: &str = "/bin/loginctl";
+
+/// Absolute path to `loginctl` on `/usr/bin` (elogind / systemd).
+pub const USR_LOGINCTL_BIN: &str = "/usr/bin/loginctl";
+
+/// Absolute path to SysVinit `shutdown`.
+pub const SHUTDOWN_BIN: &str = "/sbin/shutdown";
+
+/// Absolute path to Debian SysVinit `update-rc.d`.
+pub const UPDATE_RC_D_BIN: &str = "/usr/sbin/update-rc.d";
+
+/// Absolute path to Debian SysVinit `service`.
+pub const SERVICE_BIN: &str = "/usr/sbin/service";
 
 /// Absolute path to `usermod` on Debian.
 pub const USERMOD_BIN: &str = "/usr/sbin/usermod";
@@ -193,6 +211,189 @@ pub fn verify_plan_fingerprint(
     })
 }
 
+/// Evaluates RustGuard Stage 2 two-way distro isolation for `req` against `root`.
+///
+/// Enforced unconditionally on the real host root (`/`) and on any `SysRoot` carrying OS identity
+/// files (`/etc/os-release`, `/etc/mx-version`, `/etc/kernelstub/configuration`, etc.). Read-only
+/// diagnostic verbs (`LimineCheckHash`, `SdbootCheck`, `RefindCheck`, `ModernizeSources --assume-no`)
+/// stay unconditionally open on all distributions.
+pub fn enforce_distro_shield(req: &HelperRequest, root: &SysRoot) -> Result<(), String> {
+    use crate::distro::{self, DistroProfile};
+    use crate::shield::{self, ShieldVerdict};
+
+    if root.base() != Path::new("/") && !distro::has_os_identity(root) {
+        return Ok(());
+    }
+
+    let profile = DistroProfile::detect(root);
+    let check_verdict = |verdict: ShieldVerdict| -> Result<(), String> {
+        match verdict {
+            ShieldVerdict::HardBlock { reason, .. } | ShieldVerdict::Hide { reason } => Err(reason),
+            ShieldVerdict::Allow
+            | ShieldVerdict::AllowWithNote { .. }
+            | ShieldVerdict::WarnGate { .. } => Ok(()),
+        }
+    };
+    let check_apt_verdict = |verdict: ShieldVerdict, allow_mixed: bool| -> Result<(), String> {
+        match verdict {
+            ShieldVerdict::HardBlock { reason, .. } | ShieldVerdict::Hide { reason } => Err(reason),
+            ShieldVerdict::WarnGate {
+                warn_code, reason, ..
+            } if matches!(warn_code, "franken-mixed-sources" | "unknown-distro") => {
+                if allow_mixed {
+                    Ok(())
+                } else {
+                    Err(reason)
+                }
+            }
+            ShieldVerdict::Allow
+            | ShieldVerdict::AllowWithNote { .. }
+            | ShieldVerdict::WarnGate { .. } => Ok(()),
+        }
+    };
+
+    match req {
+        // Read-only checks stay unconditionally open across all distributions.
+        HelperRequest::LimineCheckHash
+        | HelperRequest::SdbootCheck
+        | HelperRequest::RefindCheck
+        | HelperRequest::ModernizeSources { assume_no: true } => Ok(()),
+
+        HelperRequest::ModernizeSources { assume_no: false } => {
+            check_verdict(shield::evaluate_shield::<shield::AptModernizeSourcesWrite>(&profile))
+        }
+        HelperRequest::ApplyPlan {
+            full_upgrade,
+            allow_mixed_archives,
+            ..
+        } => {
+            check_apt_verdict(
+                shield::evaluate_shield::<shield::AptPlanExec>(&profile),
+                *allow_mixed_archives,
+            )?;
+            if *full_upgrade {
+                check_verdict(shield::allows_auto_full_upgrade(&profile))?;
+            }
+            Ok(())
+        }
+        HelperRequest::InstallHeldSafe {
+            allow_mixed_archives,
+            ..
+        } => check_apt_verdict(
+            shield::evaluate_shield::<shield::AptPlanExec>(&profile),
+            *allow_mixed_archives,
+        ),
+        HelperRequest::Install {
+            packages,
+            allow_mixed_archives,
+        } => {
+            check_apt_verdict(
+                shield::evaluate_shield::<shield::AptPackageMutate>(&profile),
+                *allow_mixed_archives,
+            )?;
+            for pkg in packages {
+                let base = pkg.split_once(':').map_or(pkg.as_str(), |(n, _)| n);
+                if profile.kind.is_ubuntu_family()
+                    && matches!(
+                        base,
+                        "nvidia-driver"
+                            | "nvidia-open"
+                            | "firmware-amd-graphics"
+                            | "firmware-iwlwifi"
+                            | "firmware-realtek"
+                            | "firmware-misc-nonfree"
+                            | "desktop-base"
+                    )
+                {
+                    return Err(format!(
+                        "Package '{base}' is Debian-only and blocked on {}.",
+                        profile.kind.display_name()
+                    ));
+                }
+                if profile.system76_scheduler_present && matches!(base, "ananicy-cpp" | "scx") {
+                    check_verdict(shield::allows_curated_app(&profile, base))?;
+                }
+            }
+            Ok(())
+        }
+        HelperRequest::Remove {
+            allow_mixed_archives,
+            ..
+        } => check_apt_verdict(
+            shield::evaluate_shield::<shield::AptPackageMutate>(&profile),
+            *allow_mixed_archives,
+        ),
+        HelperRequest::InstallLocalDeb {
+            deb_path,
+            allow_mixed_archives,
+            ..
+        } => {
+            check_apt_verdict(
+                shield::evaluate_shield::<shield::AptPackageMutate>(&profile),
+                *allow_mixed_archives,
+            )?;
+            validate_local_deb_name_against_profile(deb_path, &profile)
+        }
+        HelperRequest::NvidiaApply { .. } => {
+            check_verdict(shield::evaluate_shield::<shield::DebianNvidiaApply>(&profile))
+        }
+        HelperRequest::ApplyCachyosBundle { .. } => check_verdict(shield::evaluate_shield::<
+            shield::CachyosKernelStageAndApply,
+        >(&profile)),
+        HelperRequest::GrubUpdateCmdline { .. } => {
+            check_verdict(shield::evaluate_shield::<shield::GrubConfigAndHookWrite>(&profile))
+        }
+        HelperRequest::LimineDeploy { .. }
+        | HelperRequest::LimineCommit { .. }
+        | HelperRequest::LimineRollbackGrub { .. }
+        | HelperRequest::LimineSnapperSync { .. }
+        | HelperRequest::LimineSbctlSetup { .. }
+        | HelperRequest::LimineApplyConfig { .. } => {
+            check_verdict(shield::evaluate_shield::<shield::LimineEspAndHookWrite>(&profile))
+        }
+        HelperRequest::SdbootDeploy { .. }
+        | HelperRequest::SdbootApplyConfig { .. }
+        | HelperRequest::SdbootSyncSnapper { .. }
+        | HelperRequest::SdbootRollbackGrub => {
+            check_verdict(shield::evaluate_shield::<shield::SdbootEspAndHookWrite>(&profile))
+        }
+        HelperRequest::RefindDeploy { .. }
+        | HelperRequest::RefindApplyConfig { .. }
+        | HelperRequest::RefindRollbackGrub => {
+            check_verdict(shield::evaluate_shield::<shield::RefindEspAndHookWrite>(&profile))
+        }
+        HelperRequest::EacSetupGrub { .. }
+        | HelperRequest::EacBootNext { .. }
+        | HelperRequest::EacRollback { .. } => {
+            if profile.init.is_systemd() {
+                check_verdict(shield::evaluate_shield::<shield::EacSystemdSetupWrite>(&profile))
+            } else {
+                check_verdict(shield::evaluate_shield::<shield::EacNonSystemdAdapterWrite>(&profile))
+            }
+        }
+        HelperRequest::ApplyTweak { tweak } | HelperRequest::RevertTweak { tweak } => {
+            check_verdict(shield::allows_tweak(&profile, *tweak))
+        }
+        HelperRequest::DiskMountAdd { .. } | HelperRequest::DiskMountRemove { .. } => {
+            check_verdict(shield::evaluate_shield::<shield::FstabMountWrite>(&profile))
+        }
+        HelperRequest::RestartServices { .. } => {
+            if !profile.init.is_systemd() {
+                Err(format!(
+                    "systemd service restart is unavailable on {} init.",
+                    profile.init.slug()
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        _ => check_apt_verdict(
+            shield::evaluate_shield::<shield::AptPlanExec>(&profile),
+            false,
+        ),
+    }
+}
+
 /// Validates domain safety preconditions for `req` and constructs its non-mutating
 /// [`PlannedCommand`] preview sequence.
 pub fn preview_commands(
@@ -204,14 +405,24 @@ pub fn preview_commands(
             reason: err.to_string(),
         });
     }
+    if let Err(reason) = enforce_distro_shield(req, ctx.root) {
+        return Err(DispatchOutcome::SafetyRefused { reason });
+    }
 
     match req {
         HelperRequest::ApplyPlan {
             fingerprint_hex,
             include_flatpak,
+            include_snap,
             full_upgrade,
             ..
-        } => preview_apply_plan(fingerprint_hex, *include_flatpak, *full_upgrade, ctx),
+        } => preview_apply_plan(
+            fingerprint_hex,
+            *include_flatpak,
+            *include_snap,
+            *full_upgrade,
+            ctx,
+        ),
         HelperRequest::Repair => Ok(vec![
             PlannedCommand::new(
                 Cmd::new(dpkg::DPKG).args(["--configure", "-a"]),
@@ -232,7 +443,7 @@ pub fn preview_commands(
                 "Repair broken APT package dependencies",
             ),
         ]),
-        HelperRequest::Install { packages } => Ok(vec![PlannedCommand::new(
+        HelperRequest::Install { packages, .. } => Ok(vec![PlannedCommand::new(
             Cmd::new(apt::APT_GET)
                 .args([
                     "install",
@@ -247,7 +458,7 @@ pub fn preview_commands(
                 .env("DEBIAN_FRONTEND", "noninteractive"),
             "Install selected Debian packages",
         )]),
-        HelperRequest::Remove { packages } => preview_remove_packages(packages),
+        HelperRequest::Remove { packages, .. } => preview_remove_packages(packages),
         HelperRequest::RestartServices { units } => Ok(vec![PlannedCommand::new(
             Cmd::new(SYSTEMCTL_BIN)
                 .args(["restart", "--"])
@@ -442,24 +653,34 @@ pub fn preview_commands(
                 });
             }
             match status.backend {
-                FirewallBackend::Nftables => Ok(vec![
-                    PlannedCommand::new(
-                        Cmd::new(sysadmin::NFT_BIN).args(["-c", "-f", sysadmin::NFTABLES_CONF]),
-                        format!(
-                            "Validate nftables configuration for profile '{profile}' (preserving SSH)"
+                FirewallBackend::Nftables => {
+                    let mut cmds = vec![
+                        PlannedCommand::new(
+                            Cmd::new(sysadmin::NFT_BIN).args(["-c", "-f", sysadmin::NFTABLES_CONF]),
+                            format!(
+                                "Validate nftables configuration for profile '{profile}' (preserving SSH)"
+                            ),
                         ),
-                    ),
-                    PlannedCommand::new(
-                        Cmd::new(sysadmin::NFT_BIN).args(["-f", sysadmin::NFTABLES_CONF]),
-                        format!(
-                            "Load nftables firewall ruleset for profile '{profile}' (preserving SSH)"
+                        PlannedCommand::new(
+                            Cmd::new(sysadmin::NFT_BIN).args(["-f", sysadmin::NFTABLES_CONF]),
+                            format!(
+                                "Load nftables firewall ruleset for profile '{profile}' (preserving SSH)"
+                            ),
                         ),
-                    ),
-                    PlannedCommand::new(
-                        Cmd::new(SYSTEMCTL_BIN).args(["enable", "--now", "nftables.service"]),
-                        "Enable and start nftables.service",
-                    ),
-                ]),
+                    ];
+                    if crate::distro::effective_systemd(ctx.root) {
+                        cmds.push(PlannedCommand::new(
+                            Cmd::new(SYSTEMCTL_BIN).args(["enable", "--now", "nftables.service"]),
+                            "Enable and start nftables.service",
+                        ));
+                    } else {
+                        cmds.push(PlannedCommand::new(
+                            Cmd::new(printers::SERVICE_BIN).args(["nftables", "start"]),
+                            "Start nftables service via SysVinit",
+                        ));
+                    }
+                    Ok(cmds)
+                }
                 FirewallBackend::Ufw | FirewallBackend::NoneDetected => {
                     let mut cmds = vec![
                         PlannedCommand::new(
@@ -510,6 +731,10 @@ pub fn preview_commands(
                     Cmd::new(USERMOD_BIN).args(["-aG", group.as_str(), "--", user.as_str()]),
                     format!("Add user {user} to allowlisted group {group}"),
                 )])
+            } else if group == sysadmin::HardwareGroup::Sudo.group_name() {
+                Err(DispatchOutcome::SafetyRefused {
+                    reason: "removing a user from the 'sudo' group is blocked to prevent administrator lockout; use gpasswd -d or deluser from a verified root shell instead".to_owned(),
+                })
             } else {
                 Ok(vec![PlannedCommand::new(
                     Cmd::new(GPASSWD_BIN).args(["-d", user.as_str(), group.as_str()]),
@@ -532,7 +757,12 @@ pub fn preview_commands(
                 )])
             }
         }
-        HelperRequest::InstallLocalDeb { deb_path, sha256 } => {
+        HelperRequest::InstallLocalDeb {
+            deb_path, sha256, ..
+        } => {
+            if let Err(reason) = validate_local_deb_for_distro(deb_path, ctx.root, ctx.runner) {
+                return Err(DispatchOutcome::SafetyRefused { reason });
+            }
             let deb_str = deb_path.to_string_lossy().into_owned();
             Ok(vec![PlannedCommand::new(
                 Cmd::new(apt::APT_GET)
@@ -649,7 +879,8 @@ pub fn preview_commands(
         HelperRequest::RefindRollbackGrub => preview_refind_rollback_grub(ctx),
         HelperRequest::PrinterSetup => {
             let stack = printers::inspect_stack(ctx.root, ctx.runner);
-            let cmds = printers::plan_setup_cups(&stack)
+            let is_systemd = crate::distro::effective_systemd(ctx.root);
+            let cmds = printers::plan_setup_cups_for_init(&stack, is_systemd)
                 .into_iter()
                 .map(|cmd| {
                     let desc = if cmd.program == apt::APT_GET {
@@ -703,12 +934,146 @@ pub fn preview_commands(
                 .collect();
             Ok(cmds)
         }
+        HelperRequest::InstallHeldSafe {
+            order_digest,
+            with_upgrade,
+            packages,
+            include_flatpak,
+            include_snap,
+            ..
+        } => preview_install_held_safe(
+            order_digest,
+            *with_upgrade,
+            packages,
+            *include_flatpak,
+            *include_snap,
+            ctx,
+        ),
     }
+}
+
+fn preview_install_held_safe(
+    order_digest: &str,
+    with_upgrade: bool,
+    packages: &[String],
+    include_flatpak: bool,
+    include_snap: bool,
+    ctx: &HelperContext<'_>,
+) -> Result<Vec<PlannedCommand>, DispatchOutcome> {
+    use crate::distro::{self, DistroKind, DistroProfile};
+    use crate::update_order::{
+        OrderDigest, OrderExecutionMode, simulate_install_held_safe, simulate_joint_upgrade,
+        validate_zero_removal_simulation,
+    };
+
+    if dpkg::interrupted(ctx.root).unwrap_or(false) {
+        return Err(DispatchOutcome::SafetyRefused {
+            reason: "An interrupted dpkg run was detected; repair packages before installing held-back packages."
+                .to_owned(),
+        });
+    }
+
+    let distro_kind = if ctx.root.base() == Path::new("/") || distro::has_os_identity(ctx.root) {
+        DistroProfile::detect(ctx.root).kind
+    } else {
+        DistroKind::Debian
+    };
+
+    let held_pkgs = apt::held(ctx.runner).unwrap_or_default();
+    let sim = match if with_upgrade {
+        simulate_joint_upgrade(ctx.runner, packages)
+    } else {
+        simulate_install_held_safe(ctx.runner, packages)
+    } {
+        AptCheck::Ok(s) => s,
+        AptCheck::Failed(msg) | AptCheck::Unknown(msg) => {
+            return Err(DispatchOutcome::SafetyRefused {
+                reason: format!("APT simulation failed during safe held-back verification: {msg}"),
+            });
+        }
+    };
+
+    if let Err(abort) =
+        validate_zero_removal_simulation(&sim, None, packages, &held_pkgs, distro_kind)
+    {
+        return Err(DispatchOutcome::SafetyRefused {
+            reason: abort.to_string(),
+        });
+    }
+
+    let mode = if with_upgrade {
+        OrderExecutionMode::UpgradeWithSafeHeld
+    } else {
+        OrderExecutionMode::InstallHeldSafeOnly
+    };
+    let sim_fp = PlanFingerprint::from_simulation(&sim);
+    let actual_digest = OrderDigest::compute(distro_kind, mode, &sim_fp, packages);
+    if actual_digest.as_str() != order_digest {
+        return Err(DispatchOutcome::PlanDrifted {
+            detail: format!(
+                "The plan changed since you looked. Look again. (expected {order_digest}, got {})",
+                actual_digest.as_str()
+            ),
+        });
+    }
+
+    let mut cmd = Cmd::new(apt::APT_GET).args([
+        "-o",
+        "Dpkg::Options::=--force-confdef",
+        "-o",
+        "Dpkg::Options::=--force-confold",
+        "-o",
+        "APT::Get::Remove=false",
+        "-o",
+        "APT::Get::Allow-Downgrades=false",
+        "-o",
+        "APT::Get::Allow-Change-Held-Packages=false",
+    ]);
+    cmd = if with_upgrade {
+        cmd.args(["upgrade", "--with-new-pkgs", "--no-remove", "-y", "--"])
+    } else {
+        cmd.args(["install", "--no-remove", "-y", "--"])
+    };
+    cmd = cmd
+        .args(packages.iter().cloned())
+        .env("DEBIAN_FRONTEND", "noninteractive");
+
+    let desc = if with_upgrade {
+        format!(
+            "Upgrade system with {} RustGuard-verified zero-removal held-back package(s)",
+            packages.len()
+        )
+    } else {
+        format!(
+            "Install {} RustGuard-verified zero-removal held-back package(s)",
+            packages.len()
+        )
+    };
+    let mut cmds = vec![PlannedCommand::new(cmd, desc)];
+    if include_flatpak && ctx.root.path(crate::flatpak::FLATPAK).is_file() {
+        cmds.push(PlannedCommand::new(
+            Cmd::new(crate::flatpak::FLATPAK)
+                .args(["update", "--system", "--noninteractive", "-y"])
+                .timeout(crate::flatpak::MUTATE_TIMEOUT),
+            "Update system Flatpak applications and runtimes",
+        ));
+    }
+    if include_snap
+        && !crate::snap::is_nosnap_pinned(ctx.root)
+        && ctx.root.path(crate::snap::SNAP).is_file()
+    {
+        cmds.push(PlannedCommand::new(
+            Cmd::new(crate::snap::SNAP).arg("refresh"),
+            "Refresh installed Snap packages",
+        ));
+    }
+    Ok(cmds)
 }
 
 fn preview_apply_plan(
     fingerprint_hex: &str,
     include_flatpak: bool,
+    include_snap: bool,
     full_upgrade: bool,
     ctx: &HelperContext<'_>,
 ) -> Result<Vec<PlannedCommand>, DispatchOutcome> {
@@ -839,30 +1204,48 @@ fn preview_apply_plan(
         return Err(DispatchOutcome::SafetyRefused { reason });
     }
 
-    let mut apt_args = vec![
-        "-y",
-        "-o",
-        "Dpkg::Options::=--force-confdef",
-        "-o",
-        "Dpkg::Options::=--force-confold",
-    ];
-    apt_args.extend(apt_subcmd_args);
+    let mut commands = Vec::new();
+    if !(sim.changes.is_empty() && sim.removals.is_empty() && (include_flatpak || include_snap)) {
+        let mut apt_args = vec![
+            "-y",
+            "-o",
+            "Dpkg::Options::=--force-confdef",
+            "-o",
+            "Dpkg::Options::=--force-confold",
+        ];
+        apt_args.extend(apt_subcmd_args);
 
-    let commands = vec![PlannedCommand::new(
-        Cmd::new(apt::APT_GET)
-            .args(apt_args)
-            .env("DEBIAN_FRONTEND", "noninteractive")
-            .env("NEEDRESTART_SUSPEND", "1"),
-        if full_upgrade {
-            "Apply RustGuard-verified safe APT full-upgrade plan"
-        } else {
-            "Apply approved APT package upgrade plan"
-        },
-    )];
+        commands.push(PlannedCommand::new(
+            Cmd::new(apt::APT_GET)
+                .args(apt_args)
+                .env("DEBIAN_FRONTEND", "noninteractive")
+                .env("NEEDRESTART_SUSPEND", "1"),
+            if full_upgrade {
+                "Apply RustGuard-verified safe APT full-upgrade plan"
+            } else {
+                "Apply approved APT package upgrade plan"
+            },
+        ));
+    }
 
-    // `--include-flatpak` remains accepted for CLI/argv backwards compatibility, while Flatpak
-    // updates run unprivileged outside the root helper (GUI/CLI/tray).
-    let _ = include_flatpak;
+    if include_flatpak && ctx.root.path(crate::flatpak::FLATPAK).is_file() {
+        commands.push(PlannedCommand::new(
+            Cmd::new(crate::flatpak::FLATPAK)
+                .args(["update", "--system", "--noninteractive", "-y"])
+                .timeout(crate::flatpak::MUTATE_TIMEOUT),
+            "Update system Flatpak applications and runtimes",
+        ));
+    }
+
+    if include_snap
+        && !crate::snap::is_nosnap_pinned(ctx.root)
+        && ctx.root.path(crate::snap::SNAP).is_file()
+    {
+        commands.push(PlannedCommand::new(
+            Cmd::new(crate::snap::SNAP).arg("refresh"),
+            "Refresh installed Snap packages",
+        ));
+    }
 
     Ok(commands)
 }
@@ -1511,6 +1894,18 @@ fn preview_eac_setup_grub(
     ack_recovery_keys: bool,
     ctx: &HelperContext<'_>,
 ) -> Result<Vec<PlannedCommand>, DispatchOutcome> {
+    let profile = crate::distro::DistroProfile::detect(ctx.root);
+    if allow_grub_shimless
+        && (profile.boot_governance == crate::distro::BootGovernance::UbuntuCanonicalShim
+            || profile.kind.is_ubuntu_family())
+    {
+        return Err(DispatchOutcome::SafetyRefused {
+            reason: format!(
+                "Refusing shimless GRUB mode (--bootloader-id=debian) on {} to protect EFI/ubuntu/shimx64.efi.",
+                profile.kind.display_name()
+            ),
+        });
+    }
     let hw = nvidia::probe_hardware(ctx.root);
     if hw.run_installer_detected {
         return Err(DispatchOutcome::SafetyRefused {
@@ -1523,6 +1918,7 @@ fn preview_eac_setup_grub(
         });
     }
 
+    let uefi_label = eac::eac_uefi_label_for_distro(profile.kind);
     let manifest_str = manifest_path.to_string_lossy().into_owned();
     let mut cmds = vec![
         PlannedCommand::new(
@@ -1542,11 +1938,13 @@ fn preview_eac_setup_grub(
                 "--part",
                 "<esp-part>",
                 "--label",
-                eac::EAC_UEFI_LABEL,
+                uefi_label,
                 "--loader",
                 r"\EFI\cachyos-eac\systemd-bootx64.efi",
             ]),
-            "Register isolated Debian CachyOS EAC systemd-boot UEFI entry on /boot/efi without changing default GRUB BootOrder",
+            format!(
+                "Register isolated {uefi_label} systemd-boot UEFI entry on /boot/efi without changing default GRUB BootOrder"
+            ),
         ),
     ];
 
@@ -1567,6 +1965,24 @@ fn preview_eac_setup_grub(
     Ok(cmds)
 }
 
+/// Resolves the reboot command for the host init system:
+/// - On `systemd` (`/run/systemd/system` is a directory): `/usr/bin/systemctl reboot`
+/// - On non-systemd: prefer `/bin/loginctl reboot` or `/usr/bin/loginctl reboot` (`elogind`),
+///   falling back to `/sbin/shutdown -r now`.
+#[must_use]
+pub fn resolve_eac_reboot_cmd(root: &SysRoot) -> Cmd {
+    if root.path("/run/systemd/system").is_dir() {
+        return Cmd::new(SYSTEMCTL_BIN).arg("reboot");
+    }
+    if root.path(BIN_LOGINCTL_BIN).is_file() {
+        return Cmd::new(BIN_LOGINCTL_BIN).arg("reboot");
+    }
+    if root.path(USR_LOGINCTL_BIN).is_file() {
+        return Cmd::new(USR_LOGINCTL_BIN).arg("reboot");
+    }
+    Cmd::new(SHUTDOWN_BIN).args(["-r", "now"])
+}
+
 fn preview_eac_boot_next(
     reboot: bool,
     ctx: &HelperContext<'_>,
@@ -1582,7 +1998,7 @@ fn preview_eac_boot_next(
     )];
     if reboot {
         cmds.push(PlannedCommand::new(
-            Cmd::new(SYSTEMCTL_BIN).arg("reboot"),
+            resolve_eac_reboot_cmd(ctx.root),
             "Reboot once into CachyOS EAC Linux v2 mode",
         ));
     }
@@ -1591,8 +2007,28 @@ fn preview_eac_boot_next(
 
 fn preview_eac_rollback(
     restore_grub_shim: bool,
-    _ctx: &HelperContext<'_>,
+    ctx: &HelperContext<'_>,
 ) -> Result<Vec<PlannedCommand>, DispatchOutcome> {
+    if let Some(running) = kernel::running(ctx.root)
+        && eac::is_eac_kernel_release(&running.release)
+    {
+        return Err(DispatchOutcome::SafetyRefused {
+            reason: "Cannot remove EAC setup while booted into the CachyOS EAC kernel. Reboot into a regular kernel first.".to_owned(),
+        });
+    }
+    if restore_grub_shim {
+        let profile = crate::distro::DistroProfile::detect(ctx.root);
+        if profile.boot_governance == crate::distro::BootGovernance::UbuntuCanonicalShim
+            || profile.kind.is_ubuntu_family()
+        {
+            return Err(DispatchOutcome::SafetyRefused {
+                reason: format!(
+                    "Refusing Debian grub-install --bootloader-id=debian on {} to protect EFI/ubuntu/shimx64.efi.",
+                    profile.kind.display_name()
+                ),
+            });
+        }
+    }
     let mut cmds = vec![
         PlannedCommand::new(
             Cmd::new(RM_BIN).args([
@@ -1609,6 +2045,41 @@ fn preview_eac_rollback(
             "Delete the CachyOS EAC UEFI NVRAM entry",
         ),
     ];
+    let installed_pkgs = dpkg::installed(ctx.runner).unwrap_or_default();
+    let mut eac_pkgs: Vec<String> = installed_pkgs
+        .into_iter()
+        .filter(|p| {
+            p.is_installed()
+                && (p.name == crate::cachyos_mirror::NORSE_EAC_RUNTIME_DEB_NAME
+                    || eac::is_eac_kernel_release(&p.name))
+        })
+        .map(|p| p.name)
+        .collect();
+    eac_pkgs.sort();
+    eac_pkgs.dedup();
+    if !eac_pkgs.is_empty() {
+        cmds.push(PlannedCommand::new(
+            Cmd::new(apt::APT_GET)
+                .args([
+                    "purge",
+                    "-y",
+                    "-o",
+                    "Dpkg::Options::=--force-confdef",
+                    "-o",
+                    "Dpkg::Options::=--force-confold",
+                    "--",
+                ])
+                .args(eac_pkgs)
+                .env("DEBIAN_FRONTEND", "noninteractive"),
+            "Purge installed CachyOS EAC kernel and runtime packages",
+        ));
+        if ctx.root.path(UPDATE_GRUB_BIN).is_file() {
+            cmds.push(PlannedCommand::new(
+                Cmd::new(UPDATE_GRUB_BIN),
+                "Regenerate GRUB configuration after CachyOS EAC removal",
+            ));
+        }
+    }
     if restore_grub_shim {
         cmds.push(PlannedCommand::new(
             Cmd::new("/usr/sbin/grub-install").args([
@@ -1622,6 +2093,261 @@ fn preview_eac_rollback(
         ));
     }
     Ok(cmds)
+}
+
+static LOCAL_DEB_INSPECT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct LocalDebInspectDir(PathBuf);
+
+impl Drop for LocalDebInspectDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn is_exempt_cachyos_deb_pkg(pkg: &str) -> bool {
+    pkg.starts_with("linux-image-")
+        || pkg.starts_with("linux-headers-")
+        || pkg.starts_with("cachyos-nvidia-")
+        || matches!(
+            pkg,
+            "norse-cachyos-eac-runtime" | "cachyos-ananicy-rules-norse" | "scx-scheds-norse"
+        )
+}
+
+fn is_cachyos_app_repack(pkg: &str, ver: &str, desc: &str) -> bool {
+    if is_exempt_cachyos_deb_pkg(pkg) {
+        return false;
+    }
+    let desc_lower = desc.to_ascii_lowercase();
+    pkg.contains("cachyos")
+        || ver.contains("cachyos")
+        || desc_lower.contains("repackaged locally from verified cachyos")
+        || desc_lower.contains("repackaged from cachyos")
+        || desc_lower.contains("from verified cachyos archive")
+        || desc_lower.contains("(cachyos)")
+}
+
+fn validate_local_deb_name_against_profile(
+    deb_path: &Path,
+    profile: &crate::distro::DistroProfile,
+) -> Result<(), String> {
+    let file_name = deb_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let pkg_guess = file_name
+        .split('_')
+        .next()
+        .unwrap_or(&file_name)
+        .strip_suffix(".deb")
+        .unwrap_or_else(|| file_name.split('_').next().unwrap_or(&file_name));
+
+    if profile.system76_scheduler_present
+        && matches!(
+            pkg_guess,
+            "scx-scheds-norse" | "cachyos-ananicy-rules-norse"
+        )
+    {
+        return Err(format!(
+            "{} runs system76-scheduler; installing '{}' causes competing process scheduler policies.",
+            profile.kind.display_name(),
+            pkg_guess
+        ));
+    }
+
+    let is_sid = profile.kind == crate::distro::DistroKind::Debian
+        && profile.base == crate::distro::DebianBase::Sid;
+    if !is_sid
+        && !is_exempt_cachyos_deb_pkg(pkg_guess)
+        && (pkg_guess.contains("cachyos")
+            || file_name.contains("+cachyos")
+            || file_name.contains(".cachyos")
+            || file_name.contains("-cachyos"))
+    {
+        return Err(format!(
+            "Arch/CachyOS repack '{}' is blocked outside Debian Sid (host is {} {}).",
+            file_name,
+            profile.kind.display_name(),
+            profile.base.slug()
+        ));
+    }
+    Ok(())
+}
+
+fn has_ar_deb_magic(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && &magic == b"!<arch>\n"
+}
+
+fn scan_extracted_deb_elf_glibc(
+    extract_root: &Path,
+    host_glibc: crate::distro::GlibcVersion,
+) -> Result<(), String> {
+    const MAX_FILES: usize = 4096;
+    const MAX_ELF_BYTES: u64 = 64 * 1024 * 1024;
+    let mut visited = 0usize;
+    let mut stack = vec![extract_root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_FILES {
+                return Ok(());
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !meta.is_file() || meta.len() < 64 || meta.len() > MAX_ELF_BYTES {
+                continue;
+            }
+            let Ok(mut f) = fs::File::open(&path) else {
+                continue;
+            };
+            let mut hdr = [0u8; 5];
+            if f.read_exact(&mut hdr).is_err() || &hdr[0..4] != b"\x7fELF" || hdr[4] != 2 {
+                continue;
+            }
+            drop(f);
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let rel = path
+                .strip_prefix(extract_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            if let Ok(audit) = crate::shield::ElfBinaryAudit::from_elf64_bytes(rel, &bytes, true)
+                && let Some(req_glibc) = audit.max_required_glibc
+                && req_glibc > host_glibc
+            {
+                return Err(format!(
+                    "Local .deb binary '{}' requires GLIBC_{}, exceeding host libc.so.6 maximum GLIBC_{}.",
+                    audit.name, req_glibc, host_glibc
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a staged local `.deb` against the host `DistroProfile` (system76-scheduler conflicts,
+/// Arch/CachyOS app repacks outside Debian Sid, and ELF64 `GLIBC_*` ABI compatibility).
+pub fn validate_local_deb_for_distro(
+    deb_path: &Path,
+    root: &SysRoot,
+    runner: &dyn CommandRunner,
+) -> Result<(), String> {
+    use crate::distro::{self, DistroProfile};
+
+    let has_identity = root.base() == Path::new("/") || distro::has_os_identity(root);
+    let profile = DistroProfile::detect(root);
+    if has_identity {
+        validate_local_deb_name_against_profile(deb_path, &profile)?;
+    }
+
+    if !deb_path.is_file() || !has_ar_deb_magic(deb_path) {
+        return Ok(());
+    }
+
+    let deb_str = deb_path.to_string_lossy().into_owned();
+    if has_identity {
+        let info_cmd = Cmd::new(crate::footprint::DPKG_DEB).args([
+            "-f",
+            "--",
+            deb_str.as_str(),
+            "Package",
+            "Version",
+            "Description",
+        ]);
+        if let Ok(out) = runner.run(&info_cmd)
+            && out.success()
+        {
+            let text = out.stdout_text();
+            let mut pkg = "";
+            let mut ver = "";
+            let mut desc = String::new();
+            for line in text.lines() {
+                if let Some(v) = line.strip_prefix("Package:") {
+                    pkg = v.trim();
+                } else if let Some(v) = line.strip_prefix("Version:") {
+                    ver = v.trim();
+                } else if let Some(v) = line.strip_prefix("Description:") {
+                    desc.push_str(v.trim());
+                } else if line.starts_with(' ') {
+                    desc.push(' ');
+                    desc.push_str(line.trim());
+                }
+            }
+            if !pkg.is_empty() {
+                if profile.system76_scheduler_present
+                    && matches!(pkg, "scx-scheds-norse" | "cachyos-ananicy-rules-norse")
+                {
+                    return Err(format!(
+                        "{} runs system76-scheduler; installing '{}' causes competing process scheduler policies.",
+                        profile.kind.display_name(),
+                        pkg
+                    ));
+                }
+                let is_sid = profile.kind == distro::DistroKind::Debian
+                    && profile.base == distro::DebianBase::Sid;
+                if !is_sid && is_cachyos_app_repack(pkg, ver, &desc) {
+                    return Err(format!(
+                        "Arch/CachyOS repack '{}' ({}) is blocked outside Debian Sid (host is {} {}).",
+                        pkg,
+                        ver,
+                        profile.kind.display_name(),
+                        profile.base.slug()
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(host_glibc) = profile.abi.max_glibc_amd64 {
+        let seq = LOCAL_DEB_INSPECT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let inspect_dir = std::env::temp_dir().join(format!(
+            "debian-update-deb-abi-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&inspect_dir);
+        if fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&inspect_dir)
+            .is_ok()
+        {
+            let _guard = LocalDebInspectDir(inspect_dir.clone());
+            let dir_str = inspect_dir.to_string_lossy().into_owned();
+            let extract_cmd = Cmd::new(crate::footprint::DPKG_DEB).args([
+                "-x",
+                "--",
+                deb_str.as_str(),
+                dir_str.as_str(),
+            ]);
+            if let Ok(out) = runner.run(&extract_cmd)
+                && out.success()
+            {
+                scan_extracted_deb_elf_glibc(&inspect_dir, host_glibc)?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn check_fstab_path_safety(root: &SysRoot) -> Result<(), DispatchOutcome> {
@@ -1701,22 +2427,23 @@ fn preview_disk_mount_add(
         .unwrap_or(crate::disks::DeviceIdKind::Uuid)
         .format_fstab_spec(uuid);
     let mp_str = mount_point.to_string_lossy().into_owned();
-    Ok(vec![
-        PlannedCommand::new(
-            Cmd::new(FINDMNT_BIN).args(["--verify", "--tab-file", "/etc/fstab.norse-tmp", mp_str.as_str()]),
-            format!(
-                "Stage managed {fs_type} mount {spec} at {mp_str} (preset={preset}, timeout={timeout_secs}s) and verify with findmnt"
-            ),
+    let mut cmds = vec![PlannedCommand::new(
+        Cmd::new(FINDMNT_BIN).args(["--verify", "--tab-file", "/etc/fstab.norse-tmp", mp_str.as_str()]),
+        format!(
+            "Stage managed {fs_type} mount {spec} at {mp_str} (preset={preset}, timeout={timeout_secs}s) and verify with findmnt"
         ),
-        PlannedCommand::new(
+    )];
+    if crate::distro::effective_systemd(ctx.root) {
+        cmds.push(PlannedCommand::new(
             Cmd::new(SYSTEMCTL_BIN).arg("daemon-reload"),
             "Reload systemd units generated from /etc/fstab",
-        ),
-        PlannedCommand::new(
-            Cmd::new(MOUNT_BIN).arg(mp_str.as_str()),
-            format!("Mount {mp_str} and roll back /etc/fstab from backup on any failure"),
-        ),
-    ])
+        ));
+    }
+    cmds.push(PlannedCommand::new(
+        Cmd::new(MOUNT_BIN).arg(mp_str.as_str()),
+        format!("Mount {mp_str} and roll back /etc/fstab from backup on any failure"),
+    ));
+    Ok(cmds)
 }
 
 fn preview_disk_mount_remove(
@@ -1730,7 +2457,7 @@ fn preview_disk_mount_remove(
         .unwrap_or(crate::disks::DeviceIdKind::Uuid)
         .format_fstab_spec(uuid);
     let mp_str = mount_point.to_string_lossy().into_owned();
-    Ok(vec![
+    let mut cmds = vec![
         PlannedCommand::new(
             Cmd::new(UMOUNT_BIN).args(["--", mp_str.as_str()]),
             format!("Unmount {mp_str} if currently mounted"),
@@ -1741,11 +2468,14 @@ fn preview_disk_mount_remove(
                 "Remove managed /etc/fstab entry for {spec} at {mp_str} and verify with findmnt"
             ),
         ),
-        PlannedCommand::new(
+    ];
+    if crate::distro::effective_systemd(ctx.root) {
+        cmds.push(PlannedCommand::new(
             Cmd::new(SYSTEMCTL_BIN).arg("daemon-reload"),
             "Reload systemd units after updating /etc/fstab",
-        ),
-    ])
+        ));
+    }
+    Ok(cmds)
 }
 
 fn preview_disk_mount_unmount(mount_point: &Path) -> Result<Vec<PlannedCommand>, DispatchOutcome> {
@@ -1957,8 +2687,8 @@ fn preview_refind_rollback_grub(
 fn step_for_request(req: &HelperRequest) -> Step {
     match req {
         HelperRequest::RestartServices { units } => Step::RestartServices { count: units.len() },
-        HelperRequest::Install { packages }
-        | HelperRequest::Remove { packages }
+        HelperRequest::Install { packages, .. }
+        | HelperRequest::Remove { packages, .. }
         | HelperRequest::SetupMultilib { packages, .. } => Step::Apt {
             packages: packages.len(),
         },
@@ -2412,7 +3142,11 @@ Remv task-kde-desktop [3.80]
             allow_drill_override: true,
         };
 
-        // 1. ApplyPlan with --include-flatpak (accepted for backwards compatibility, but omits root flatpak)
+        // 1. ApplyPlan with --include-flatpak + --include-snap runs unified APT + Flatpak + Snap when binaries exist.
+        fs::create_dir_all(root.path("/usr/bin")).expect("mkdir usr/bin");
+        fs::write(root.path(crate::flatpak::FLATPAK), b"elf").expect("write flatpak");
+        fs::write(root.path(crate::snap::SNAP), b"elf").expect("write snap");
+
         let mut sink = RecordingSink::new();
         let plan_out = dispatch_request(
             &argv_of(&[
@@ -2420,6 +3154,7 @@ Remv task-kde-desktop [3.80]
                 "--fingerprint",
                 fp.as_str(),
                 "--include-flatpak",
+                "--include-snap",
             ]),
             &ctx,
             &mut sink,
@@ -2432,7 +3167,7 @@ Remv task-kde-desktop [3.80]
             } => {
                 assert_eq!(verb, HelperVerb::ApplyPlan);
                 assert_eq!(sanitized_env, SANITIZED_ENV.to_vec());
-                assert_eq!(commands.len(), 1);
+                assert_eq!(commands.len(), 3);
                 assert_eq!(commands[0].cmd.program, apt::APT_GET);
                 assert_eq!(
                     commands[0].cmd.args,
@@ -2451,10 +3186,13 @@ Remv task-kde-desktop [3.80]
                     Some("noninteractive")
                 );
                 assert_eq!(commands[0].cmd.env_value("NEEDRESTART_SUSPEND"), Some("1"));
-                assert!(
-                    !commands.iter().any(|c| c.cmd.program.ends_with("flatpak")),
-                    "root helper ApplyPlan must not invoke flatpak"
+                assert_eq!(commands[1].cmd.program, crate::flatpak::FLATPAK);
+                assert_eq!(
+                    commands[1].cmd.args,
+                    vec!["update", "--system", "--noninteractive", "-y"]
                 );
+                assert_eq!(commands[2].cmd.program, crate::snap::SNAP);
+                assert_eq!(commands[2].cmd.args, vec!["refresh"]);
             }
             other => panic!("expected PreviewReady for ApplyPlan, got {other:?}"),
         }
@@ -2465,6 +3203,74 @@ Remv task-kde-desktop [3.80]
                 ..
             }
         )));
+
+        // 1b. Linux Mint nosnap.pref suppresses Snap even when --include-snap and /usr/bin/snap exist.
+        fs::create_dir_all(root.path("/etc/apt/preferences.d")).expect("mkdir preferences.d");
+        fs::write(
+            root.path(crate::snap::NOSNAP_PREF_PATH),
+            "Package: snapd\nPin: release a=*\nPin-Priority: -10\n",
+        )
+        .expect("write nosnap.pref");
+        let mut sink_nosnap = RecordingSink::new();
+        match dispatch_request(
+            &argv_of(&[
+                "apply-plan",
+                "--fingerprint",
+                fp.as_str(),
+                "--include-flatpak",
+                "--include-snap",
+            ]),
+            &ctx,
+            &mut sink_nosnap,
+        ) {
+            DispatchOutcome::PreviewReady { commands, .. } => {
+                assert_eq!(commands.len(), 2);
+                assert_eq!(commands[0].cmd.program, apt::APT_GET);
+                assert_eq!(commands[1].cmd.program, crate::flatpak::FLATPAK);
+            }
+            other => panic!("expected PreviewReady with nosnap.pref, got {other:?}"),
+        }
+        fs::remove_file(root.path(crate::snap::NOSNAP_PREF_PATH)).expect("rm nosnap.pref");
+
+        // 1c. Empty APT simulation with --include-flatpak + --include-snap skips apt-get.
+        let empty_sim_text = "Reading package lists...\nBuilding dependency tree...\n0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n";
+        let empty_sim = apt::parse_simulation(empty_sim_text).expect("parse empty sim");
+        let empty_fp = PlanFingerprint::from_simulation(&empty_sim).as_str().to_owned();
+        let empty_fake = FakeRunner::new()
+            .on(
+                &[apt::APT_GET, "-s", "-o", "Debug::NoLocking=1", "upgrade", "--with-new-pkgs"],
+                fixture_ok(empty_sim_text),
+            )
+            .on(
+                &[dpkg::DPKG_QUERY, "-W", dpkg::QUERY_FORMAT],
+                fixture_ok("curl\t8.10.0-1\tamd64\tii \tcurl\n"),
+            );
+        let empty_ctx = HelperContext {
+            root: &root,
+            runner: &empty_fake,
+            user_home: None,
+            allow_drill_override: true,
+        };
+        let mut sink_empty = RecordingSink::new();
+        match dispatch_request(
+            &argv_of(&[
+                "apply-plan",
+                "--fingerprint",
+                empty_fp.as_str(),
+                "--include-flatpak",
+                "--include-snap",
+            ]),
+            &empty_ctx,
+            &mut sink_empty,
+        ) {
+            DispatchOutcome::PreviewReady { commands, .. } => {
+                assert_eq!(commands.len(), 2);
+                assert!(!commands.iter().any(|c| c.cmd.program == apt::APT_GET));
+                assert_eq!(commands[0].cmd.program, crate::flatpak::FLATPAK);
+                assert_eq!(commands[1].cmd.program, crate::snap::SNAP);
+            }
+            other => panic!("expected PreviewReady for non-APT ApplyPlan, got {other:?}"),
+        }
 
         // 2. RestartServices
         let mut sink = RecordingSink::new();
@@ -2937,6 +3743,16 @@ Remv task-kde-desktop [3.80]
                     "set-default",
                 ]),
             ),
+            (
+                HelperVerb::InstallHeldSafe,
+                argv_of(&[
+                    "install-held-safe",
+                    "--order-digest",
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "--",
+                    "mesa-vulkan-drivers",
+                ]),
+            ),
         ];
 
         assert_eq!(cases.len(), HelperVerb::ALL.len());
@@ -3055,6 +3871,77 @@ Remv task-kde-desktop [3.80]
                 );
             }
             other => panic!("expected PreviewReady for ManageGroup add, got {other:?}"),
+        }
+
+        let mut sink = RecordingSink::new();
+        match dispatch_preview(
+            &argv_of(&[
+                "manage-group",
+                "--user",
+                "alice",
+                "--group",
+                "dialout",
+                "--action",
+                "remove",
+            ]),
+            &ctx,
+            &mut sink,
+        ) {
+            DispatchOutcome::PreviewReady { verb, commands, .. } => {
+                assert_eq!(verb, HelperVerb::ManageGroup);
+                assert_eq!(
+                    commands[0].cmd.argv(),
+                    vec![GPASSWD_BIN, "-d", "alice", "dialout"]
+                );
+            }
+            other => panic!("expected PreviewReady for ManageGroup dialout remove, got {other:?}"),
+        }
+
+        let mut sink = RecordingSink::new();
+        match dispatch_preview(
+            &argv_of(&[
+                "manage-group",
+                "--user",
+                "alice",
+                "--group",
+                "sudo",
+                "--action",
+                "add",
+            ]),
+            &ctx,
+            &mut sink,
+        ) {
+            DispatchOutcome::PreviewReady { verb, commands, .. } => {
+                assert_eq!(verb, HelperVerb::ManageGroup);
+                assert_eq!(
+                    commands[0].cmd.argv(),
+                    vec![USERMOD_BIN, "-aG", "sudo", "--", "alice"]
+                );
+            }
+            other => panic!("expected PreviewReady for ManageGroup sudo add, got {other:?}"),
+        }
+
+        let mut sink = RecordingSink::new();
+        match dispatch_preview(
+            &argv_of(&[
+                "manage-group",
+                "--user",
+                "alice",
+                "--group",
+                "sudo",
+                "--action",
+                "remove",
+            ]),
+            &ctx,
+            &mut sink,
+        ) {
+            DispatchOutcome::InvalidRequest { reason } => {
+                assert!(
+                    reason.contains("sudo") && reason.contains("lockout"),
+                    "unexpected rejection reason: {reason}"
+                );
+            }
+            other => panic!("expected InvalidRequest for ManageGroup sudo remove, got {other:?}"),
         }
 
         // ModernizeSources --assume-no
@@ -3533,6 +4420,8 @@ Remv task-kde-desktop [3.80]
             other => panic!("expected PreviewReady for EacSetupGrub, got {other:?}"),
         }
 
+        // Systemd host: preview_eac_boot_next emits systemctl reboot.
+        fs::create_dir_all(root.path("/run/systemd/system")).expect("mkdir systemd");
         let mut sink = RecordingSink::new();
         match dispatch_preview(
             &argv_of(&["eac-boot-next", "--reboot"]),
@@ -3547,6 +4436,37 @@ Remv task-kde-desktop [3.80]
             other => panic!("expected PreviewReady for EacBootNext, got {other:?}"),
         }
 
+        // Non-systemd host: prefers loginctl reboot when present, else /sbin/shutdown -r now.
+        fs::remove_dir_all(root.path("/run/systemd/system")).expect("rm systemd");
+        let mut sink = RecordingSink::new();
+        match dispatch_preview(
+            &argv_of(&["eac-boot-next", "--reboot"]),
+            &open_ctx,
+            &mut sink,
+        ) {
+            DispatchOutcome::PreviewReady { verb, commands, .. } => {
+                assert_eq!(verb, HelperVerb::EacBootNext);
+                assert_eq!(commands.len(), 2);
+                assert_eq!(commands[1].cmd.argv(), vec![SHUTDOWN_BIN, "-r", "now"]);
+            }
+            other => panic!("expected PreviewReady for non-systemd EacBootNext, got {other:?}"),
+        }
+        fs::create_dir_all(root.path("/usr/bin")).expect("mkdir usr/bin");
+        fs::write(root.path(USR_LOGINCTL_BIN), b"elf").expect("write loginctl");
+        let mut sink = RecordingSink::new();
+        match dispatch_preview(
+            &argv_of(&["eac-boot-next", "--reboot"]),
+            &open_ctx,
+            &mut sink,
+        ) {
+            DispatchOutcome::PreviewReady { verb, commands, .. } => {
+                assert_eq!(verb, HelperVerb::EacBootNext);
+                assert_eq!(commands.len(), 2);
+                assert_eq!(commands[1].cmd.argv(), vec![USR_LOGINCTL_BIN, "reboot"]);
+            }
+            other => panic!("expected PreviewReady for elogind EacBootNext, got {other:?}"),
+        }
+
         let mut sink = RecordingSink::new();
         match dispatch_preview(
             &argv_of(&["eac-rollback", "--restore-grub-shim"]),
@@ -3559,6 +4479,212 @@ Remv task-kde-desktop [3.80]
             }
             other => panic!("expected PreviewReady for EacRollback, got {other:?}"),
         }
+
+        // EacRollback previews apt-get purge + update-grub when EAC packages are installed.
+        fs::create_dir_all(root.path("/usr/sbin")).expect("mkdir usr/sbin");
+        fs::write(root.path(UPDATE_GRUB_BIN), b"#!/bin/sh\n").expect("write update-grub");
+        let eac_pkgs_fake = FakeRunner::new().on(
+            &[dpkg::DPKG_QUERY, "-W", dpkg::QUERY_FORMAT],
+            fixture_ok(
+                "linux-image-6.18.0-2-cachyos-eac\t6.18.0-2\tamd64\tii \tkernel\n\
+                 norse-cachyos-eac-runtime\t1.0-1\tamd64\tii \tutils\n",
+            ),
+        );
+        let eac_pkgs_ctx = HelperContext {
+            root: &root,
+            runner: &eac_pkgs_fake,
+            user_home: None,
+            allow_drill_override: true,
+        };
+        let mut sink = RecordingSink::new();
+        match dispatch_preview(&argv_of(&["eac-rollback"]), &eac_pkgs_ctx, &mut sink) {
+            DispatchOutcome::PreviewReady { verb, commands, .. } => {
+                assert_eq!(verb, HelperVerb::EacRollback);
+                assert_eq!(commands.len(), 4);
+                assert_eq!(commands[2].cmd.program, apt::APT_GET);
+                assert!(commands[2].cmd.args.contains(&"purge".to_owned()));
+                assert!(commands[2].cmd.args.contains(&"linux-image-6.18.0-2-cachyos-eac".to_owned()));
+                assert!(commands[2].cmd.args.contains(&"norse-cachyos-eac-runtime".to_owned()));
+                assert_eq!(commands[3].cmd.program, UPDATE_GRUB_BIN);
+            }
+            other => panic!("expected PreviewReady for EacRollback with packages, got {other:?}"),
+        }
+
+        // EacRollback refuses while booted into a CachyOS EAC kernel.
+        fs::create_dir_all(root.path("/proc/sys/kernel")).expect("mkdir proc");
+        fs::write(
+            root.path("/proc/sys/kernel/osrelease"),
+            "6.18.0-2-cachyos-eac\n",
+        )
+        .expect("write eac osrelease");
+        let mut sink = RecordingSink::new();
+        assert!(matches!(
+            dispatch_preview(&argv_of(&["eac-rollback"]), &eac_pkgs_ctx, &mut sink),
+            DispatchOutcome::SafetyRefused { .. }
+        ));
+    }
+
+    #[test]
+    fn ubuntu_and_system76_distro_guards_enforce_install_local_deb_revert_tweak_and_eac() {
+        let tmp = TempDir::new("dispatch-ubuntu-guards").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+        fs::create_dir_all(root.path("/etc/apt")).expect("mkdir etc/apt");
+        fs::write(
+            root.path("/etc/os-release"),
+            "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n",
+        )
+        .expect("os-release");
+        fs::write(
+            root.path("/etc/apt/sources.list"),
+            "deb http://archive.ubuntu.com/ubuntu noble main universe\n",
+        )
+        .expect("sources.list");
+        fs::create_dir_all(root.path("/run/systemd/system")).expect("mkdir systemd");
+        fs::create_dir_all(root.path("/sys/firmware/efi")).expect("mkdir efi");
+
+        let fake = FakeRunner::new();
+        let ctx = HelperContext {
+            root: &root,
+            runner: &fake,
+            user_home: None,
+            allow_drill_override: true,
+        };
+
+        // 1. Debian-only driver/firmware/branding packages blocked on Ubuntu-family.
+        for deb_pkg in [
+            "nvidia-driver",
+            "nvidia-open",
+            "firmware-amd-graphics",
+            "firmware-iwlwifi",
+            "firmware-realtek",
+            "firmware-misc-nonfree",
+            "desktop-base",
+        ] {
+            let mut sink = RecordingSink::new();
+            let outcome = dispatch_preview(
+                &argv_of(&["install", "--", deb_pkg]),
+                &ctx,
+                &mut sink,
+            );
+            assert!(
+                matches!(outcome, DispatchOutcome::SafetyRefused { .. }),
+                "{deb_pkg} must be refused on Ubuntu, got {outcome:?}"
+            );
+        }
+
+        // 2. Arch/CachyOS repacks blocked outside Debian Sid.
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut sink = RecordingSink::new();
+        let repack_outcome = dispatch_preview(
+            &argv_of(&[
+                "install-local-deb",
+                "--deb",
+                "/var/cache/debian-update/lutris_0.5.18+cachyos1_amd64.deb",
+                "--sha256",
+                sha,
+            ]),
+            &ctx,
+            &mut sink,
+        );
+        assert!(matches!(
+            repack_outcome,
+            DispatchOutcome::SafetyRefused { .. }
+        ));
+
+        // 3. Ubuntu EAC preview uses "Ubuntu CachyOS EAC" and refuses --allow-grub-shimless.
+        let mut sink = RecordingSink::new();
+        let shimless_outcome = dispatch_preview(
+            &argv_of(&[
+                "eac-setup-grub",
+                "--manifest",
+                "/var/cache/debian-update/eac.json",
+                "--sha256",
+                sha,
+                "--allow-grub-shimless",
+            ]),
+            &ctx,
+            &mut sink,
+        );
+        assert!(matches!(
+            shimless_outcome,
+            DispatchOutcome::SafetyRefused { .. }
+        ));
+
+        let mut sink = RecordingSink::new();
+        match dispatch_preview(
+            &argv_of(&[
+                "eac-setup-grub",
+                "--manifest",
+                "/var/cache/debian-update/eac.json",
+                "--sha256",
+                sha,
+            ]),
+            &ctx,
+            &mut sink,
+        ) {
+            DispatchOutcome::PreviewReady { commands, .. } => {
+                assert!(
+                    commands[1]
+                        .cmd
+                        .args
+                        .iter()
+                        .any(|a| a == "Ubuntu CachyOS EAC")
+                );
+            }
+            other => panic!("expected PreviewReady for Ubuntu EAC, got {other:?}"),
+        }
+
+        // 4. system76-scheduler blocks ananicy-cpp/scx in Install and scx-scheds-norse /
+        //    cachyos-ananicy-rules-norse in InstallLocalDeb.
+        fs::create_dir_all(root.path("/var/lib/dpkg")).expect("mkdir dpkg");
+        fs::write(
+            root.path("/var/lib/dpkg/status"),
+            "Package: system76-scheduler\nStatus: install ok installed\nVersion: 2.0.0\n\n",
+        )
+        .expect("dpkg status");
+        for pkg in ["ananicy-cpp", "scx"] {
+            let mut sink = RecordingSink::new();
+            assert!(matches!(
+                dispatch_preview(&argv_of(&["install", "--", pkg]), &ctx, &mut sink),
+                DispatchOutcome::SafetyRefused { .. }
+            ));
+        }
+        for deb in [
+            "/var/cache/debian-update/scx-scheds-norse_1.0.9-1_amd64.deb",
+            "/var/cache/debian-update/cachyos-ananicy-rules-norse_1.0-1_all.deb",
+        ] {
+            let mut sink = RecordingSink::new();
+            assert!(matches!(
+                dispatch_preview(
+                    &argv_of(&["install-local-deb", "--deb", deb, "--sha256", sha]),
+                    &ctx,
+                    &mut sink
+                ),
+                DispatchOutcome::SafetyRefused { .. }
+            ));
+        }
+
+        // 5. RevertTweak guarded by shield::allows_tweak (non-systemd hides TransparentHugepages).
+        fs::remove_dir_all(root.path("/run/systemd/system")).expect("rm systemd");
+        fs::write(
+            root.path("/etc/os-release"),
+            "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\n",
+        )
+        .expect("debian os-release");
+        fs::write(
+            root.path("/etc/apt/sources.list"),
+            "deb http://deb.debian.org/debian trixie main\n",
+        )
+        .expect("debian sources.list");
+        let mut sink = RecordingSink::new();
+        assert!(matches!(
+            dispatch_preview(
+                &argv_of(&["revert-tweak", "--tweak", "transparent-hugepages"]),
+                &ctx,
+                &mut sink,
+            ),
+            DispatchOutcome::SafetyRefused { .. }
+        ));
     }
 
     #[test]

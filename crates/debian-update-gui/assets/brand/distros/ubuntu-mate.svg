@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Ubuntu MATE">
+  <title>Ubuntu MATE</title>
+  <circle cx="24" cy="24" r="21" fill="#87A556"/>
+  <g fill="none" stroke="#FFFFFF" stroke-linecap="round">
+    <path stroke-width="2.6" d="M14.8 14.2A13.4 13.4 0 1 1 14.8 33.8"/>
+    <path stroke-width="2.4" d="M18.6 17.8A8.6 8.6 0 1 1 18.6 30.2"/>
+  </g>
+  <path fill="#FFFFFF" d="M11.5 17.2L23.5 24l-12 6.8z"/>
+</svg>

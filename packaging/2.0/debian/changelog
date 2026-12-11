@@ -1,3 +1,185 @@
+debian-update (26.12.2-14) unstable; urgency=medium
+
+  * Fix false local .deb disk throughput readout (e.g. 191 MB/s) by filtering
+    APT Get:/Fetched speed parsing strictly to network URIs (http/https/ftp).
+  * Add real staging download speed watcher (.pkg.tar.zst, .deb, .tar.gz)
+    for CachyOS, NVIDIA, Noctalia, and curated GitHub downloads plus monotonic
+    soft-ceiling progress creeping across long build/DKMS/initramfs steps.
+  * Add pkg.noctalia.dev/deb SHA-256 verified binary .deb fastpath for Sid,
+    Trixie, Resolute, and Stonking (~2-3s install) with line-streaming ninja
+    progress on mmdebstrap source build fallback.
+
+ -- Tux of Valhalla <tuxofvalhalla@proton.me>  Fri, 11 Dec 2026 12:14:00 +0100
+
+debian-update (26.12.2-13) unstable; urgency=medium
+
+  * Always run probe_unified_update_extras on startup even when cached APT
+    status.json is within TTL, and include unified_extras.count() in Overview
+    and Updates ready totals so CachyOS/Noctalia/curated-only updates are
+    always surfaced and runnable.
+
+ -- Tux of Valhalla <tuxofvalhalla@proton.me>  Fri, 11 Dec 2026 11:47:00 +0100
+
+debian-update (26.12.2-12) unstable; urgency=medium
+
+  * Fix CachyOS rolling-mirror prebuilt NVIDIA lookup so superseded local
+    CachyOS kernels (e.g. 7.3.7-2 when staging 7.3.8-1) are skipped instead
+    of paired with the newer mirror prebuilt archive, while keeping consolidated
+    single-pass DKMS intact for Debian/Ubuntu stock kernels.
+  * Unify multi-stage progress (0-100%) across APT/Flatpak/Snap, CachyOS
+    kernel/NVIDIA bundles, Noctalia v5 builds, curated GitHub apps, and
+    bootloader hooks so progress never jumps to 100% before background builds
+    finish, and list Snap + curated GitHub updates in "What will happen".
+  * Emit and display dynamic download speed (kB/s / MB/s / GB/s) and locked-in
+    final average speed in the bottom-right corner of Installing updates.
+
+ -- Tux of Valhalla <tuxofvalhalla@proton.me>  Fri, 11 Dec 2026 11:41:00 +0100
+
+debian-update (26.12.2-11) unstable; urgency=medium
+
+  * Add printer maintenance helpers (CUPS queue actions, ink/toner levels,
+    maintenance tasks) and full document scanning / export pipeline
+    (scanner-export PNG, pure-Rust JPEG via jpeg-encoder, and multi-page PDF).
+  * Complete GUI i18n coverage across all workspace pages and dialogs with
+    en, nb, and nn catalog parity.
+
+ -- Tux of Valhalla <tuxofvalhalla@proton.me>  Fri, 11 Dec 2026 11:16:00 +0100
+
+debian-update (26.12.2-10) unstable; urgency=medium
+
+  * Live Kubuntu 26.10 QA fixes across core, helper, tray, and GUI:
+  * Snap & Unified Update: promote verified `snap refresh --list` parsing to
+    CheckState::Ok, run APT + Flatpak + Snap inside a single privileged helper
+    call (eliminating double Polkit prompts and stale Snap updates), report
+    joint APT package counts in progress UI, and avoid APT lock collisions via
+    a 15s delayed postinst trigger plus Bus::System timer & strobe count in
+    debian-update-tray --self-test.
+  * NVIDIA & Boot Integrity: centralize highest-branch NVIDIA userspace
+    detection via debver::compare (preventing Ubuntu transitional stub
+    mismatch), treat 0600 EACCES /boot/vmlinuz-* cleanly without false
+    Incomplete triad, stage pristine single-signature EAC vmlinuz from
+    /usr/lib/modules/<rel>/vmlinuz with strict sbverify --list == 1 gating,
+    and purge all EAC .deb packages + regenerate GRUB during EacRollback.
+  * Curated Apps, Distro Detection & UX: distinguish distro MangoHud +dfsg
+    with atomic upstream takeover, auto-install mmdebstrap/uidmap/curl for
+    Noctalia builds, harden Kubuntu detection & Fastfetch/Noctalia templates,
+    replace Kubuntu 6-tooth gear SVG & window/page branding, wire Overview
+    Lately to tx_history, clean up Hyprland card copy, and show offending
+    .sources paths with Open Software Sources in Mixed release archives modal.
+
+ -- Tux of Valhalla <tuxofvalhalla@proton.me>  Sun, 06 Dec 2026 20:01:00 +0100
+
+debian-update (26.12.2-9) unstable; urgency=medium
+
+  * Unlock CachyOS kernels, enforced CachyOS NVIDIA Master takeover, and
+    isolated EAC Linux v2 + GRUB BootNext across Ubuntu/Kubuntu/Linux Mint
+    >= 24.04 (excluding Pop!_OS kernelstub; alternative bootloaders locked).
+  * Split Ubuntu 26.10 (stonking) from 25.x, fix Ubuntu 26.04 Hyprland
+    0.53.x .conf syntax, add isolated /opt Noble Hyprland+Noctalia builder,
+    PPA-free MangoHud GitHub auto-updates, and Ubuntu Firmware/Tools parity.
+  * Generate 40 Manrope-600 distro wordmarks (MintUpdate, KubuntuUpdate,
+    Pop!_Update, CinnamonUpdate, etc.) and wire RustGuard GUI gates cleanly.
+
+ -- Tux of Valhalla <tuxofvalhalla@proton.me>  Sun, 06 Dec 2026 17:48:00 +0100
+
+debian-update (26.12.2-8) unstable; urgency=medium
+
+  * Emit running boot_id from debian-update-core check::run into status.json
+    and ignore pre-boot reboot_required flags in debian-update-tray using
+    boot_id + /proc/uptime boot time.
+  * Make debian-update-tray compare per-user and /var/cache status.json
+    snapshots (with inotify on both) and always show the freshest check.
+
+ -- Tux of Valhalla <tuxofvalhalla@proton.me>  Sun, 06 Dec 2026 15:43:00 +0100
+
+debian-update (26.12.2-7) unstable; urgency=medium
+
+  * Clear all sample/demo placeholder data at live GUI startup before
+    Stage 1 probes finish so Curated Apps never triggers partial installs
+    against stale demo state.
+  * Guard Noctalia v5 installation in install_hyprland_and_noctalia_sync
+    with a live dpkg query fallback and clarify card text.
+  * Bundle Norse-Cursor-Type-1 cursor theme into /usr/share/icons/ inside
+    the .deb and enforce it in validate-packaging.sh.
+
+ -- Tux of Valhalla <tuxofvalhalla@proton.me>  Sun, 06 Dec 2026 14:26:00 +0100
+
+debian-update (26.12.2-6) unstable; urgency=medium
+
+  * Bundle /usr/share/debian-update/scripts/build-noctalia-deb.sh (0755,
+    root-owned) inside the .deb package so Curated Apps Hyprland + Noctalia
+    installations work out of the box from packaged builds.
+  * Guard build-noctalia-deb.sh presence, syntax, and build-deb.sh staging in
+    validate-packaging.sh.
+
+ -- Tux of Valhalla <tuxofvalhalla@proton.me>  Sun, 06 Dec 2026 14:11:00 +0100
+
+debian-update (26.12.2-5) unstable; urgency=medium
+
+  * Clear live_loading immediately when ModelReady lands so Overview and
+    Updates become ready alongside the tray while held-package RustGuard
+    checks continue in the background.
+  * Add Ubuntu 22.04 (Jammy, glibc 2.35) Podman container builder
+    (packaging/2.0/Containerfile.jammy and build-deb-podman.sh) for portable
+    cross-distro .deb releases.
+  * Show actual planned APT package count (or "Installing system updates")
+    instead of "Installing 0 Debian package(s)" during helper upgrade runs.
+
+ -- Tux of Valhalla <tuxofvalhalla@proton.me>  Sun, 06 Dec 2026 13:48:00 +0100
+
+debian-update (26.12.2-4) unstable; urgency=medium
+
+  * Show real kept-back packages in Updates -> Held back immediately on
+    startup and stream per-package RustGuard verdicts in-place as checks
+    complete, rather than starting with an empty list.
+
+ -- Tux of Valhalla <tuxofvalhalla@proton.me>  Sun, 06 Dec 2026 13:10:00 +0100
+
+debian-update (26.12.2-3) unstable; urgency=medium
+
+  * Replace HardBlock on mixed release suites (including Ubuntu 26.04/Mint/Pop!_OS
+    pinning Ubuntu 26.10 stonking kernels/drivers) with an overridable WarnGate
+    offering "Allow once" and "Allow permanently" (while keeping full-upgrade
+    strictly forbidden).
+  * Record real dpkg deltas to shared /var/lib/debian-update/transactions.jsonl
+    from debian-update-helper, parse /var/log/apt/history.log in GUI live mode,
+    and make Updates -> History searchable by package/version/summary.
+  * Clear demo held_judgements in GUI live mode and evaluate real kept-back
+    packages via held::judge_all during startup and live refreshes.
+
+ -- Tux of Valhalla <tuxofvalhalla@proton.me>  Sun, 06 Dec 2026 12:55:00 +0100
+
+debian-update (26.12.2-2) unstable; urgency=medium
+
+  * Fix false DebianTrack::FrankenMixed block in distro detection when
+    third-party vendor repositories (such as Google Chrome or Syncthing)
+    use an upstream app channel named `stable`.
+  * Remove internal `(D81)` roadmap ID from hover tooltips and simplify
+    standard tooltips and HelpCard descriptions across Overview, Updates,
+    AppImages, Curated Apps, and Kernels.
+
+ -- Tux of Valhalla <tuxofvalhalla@proton.me>  Sun, 06 Dec 2026 12:30:00 +0100
+
+debian-update (26.12.2-1) unstable; urgency=medium
+
+  * Wave 1: Add non-systemd EAC Linux v2 socket activator (norse-eac-activate,
+    scoped systemctl/systemd-run adapters, /etc/init.d/norse-eac-service),
+    MX dual-init cmdline preservation, BootNext clear-on-error, and machine-id
+    fallback behind RustGuard fail-closed adapter gate.
+  * Wave 2: Add DistroProfile (22 Debian/derivative/Ubuntu-flavor variants and
+    SHT_GNU_VERDEF glibc probing), sealed RustGuardPermit<K> write gates with
+    two-way distro isolation, and CachyOS Trixie dependency parameterization.
+  * Wave 3: Add Held Back "Install safely" control, 48th Polkit verb
+    (install-held-safe), and deterministic UpdateOrder verification window.
+  * Wave 4: Add distro-aware Hyprland + Noctalia v5 recipes, native MangoHud
+    policy, Cosmic desktop support, and non-systemd lact/ananicy-cpp/scx units.
+  * Wave 5: Add first-class Linux Mint 27, Ubuntu 26.04/26.10 (+ flavors), and
+    Pop!_OS 24.04/26.04 support; add 22 full-color distro/flavor SVGs with
+    update-alternatives dock symlink registration, resvg tray support, and
+    15 Norse Calm Glass Frost distro accent themes.
+
+ -- Tux of Valhalla <tuxofvalhalla@proton.me>  Sun, 06 Dec 2026 12:15:00 +0100
+
 debian-update (26.12.1-1) unstable; urgency=medium
 
   * Initial 2.0 native Rust release replacing the 1.0 Python/bash suite.

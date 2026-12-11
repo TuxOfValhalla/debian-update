@@ -8,10 +8,13 @@
 use debian_update_core::apt;
 use debian_update_core::bootverify::{self, KernelSigStatus, KernelSignOutcome, SignaturePolicy, TriadVerdict};
 use debian_update_core::cachyos;
+use debian_update_core::cachyos_mirror;
 use debian_update_core::disks;
+use debian_update_core::distro;
 use debian_update_core::dpkg;
 use debian_update_core::eac;
 use debian_update_core::extrepo;
+use debian_update_core::flatpak;
 use debian_update_core::gates::{self, Context, Group};
 use debian_update_core::grub;
 use debian_update_core::helper::{self, HelperRequest, HelperVerb, SANITIZED_ENV};
@@ -30,7 +33,9 @@ use debian_update_core::refind::{self, RefindConfig};
 use debian_update_core::runner::{Cmd, CommandRunner};
 use debian_update_core::sdboot::{self, SdBootConfig, SdBootProfile};
 use debian_update_core::secureboot::{self, MokState, SecureBoot};
+use debian_update_core::snap;
 use debian_update_core::sysroot::SysRoot;
+use debian_update_core::txlog;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
@@ -40,7 +45,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static LIVE_STDOUT_STREAMING: AtomicBool = AtomicBool::new(false);
 static LIVE_EMITTED_ANY: AtomicBool = AtomicBool::new(false);
@@ -477,16 +482,33 @@ fn sanitize_cmd(mut cmd: Cmd) -> Cmd {
 }
 
 fn step_for_cmd(req: &HelperRequest, cmd: &Cmd) -> Step {
+    if cmd.program == flatpak::FLATPAK || cmd.program.ends_with("flatpak") {
+        return Step::Flatpak {
+            refname: "system".to_owned(),
+        };
+    }
+    if cmd.program == snap::SNAP || cmd.program.ends_with("/snap") {
+        return Step::Snap {
+            name: "all".to_owned(),
+        };
+    }
     match req {
         HelperRequest::RestartServices { units } => Step::RestartServices { count: units.len() },
-        HelperRequest::Install { packages }
-        | HelperRequest::Remove { packages }
+        HelperRequest::Install { packages, .. }
+        | HelperRequest::Remove { packages, .. }
         | HelperRequest::SetupMultilib { packages, .. } => Step::Apt {
             packages: packages.len(),
         },
-        HelperRequest::ApplyPlan { .. } if cmd.program.ends_with("flatpak") => Step::Flatpak {
-            refname: "system".to_owned(),
+        HelperRequest::InstallHeldSafe {
+            with_upgrade: false,
+            packages,
+            ..
+        } => Step::Apt {
+            packages: packages.len(),
         },
+        HelperRequest::InstallHeldSafe {
+            with_upgrade: true, ..
+        } => Step::Apt { packages: 0 },
         _ => Step::Apt { packages: 0 },
     }
 }
@@ -565,6 +587,65 @@ pub(crate) fn parse_apt_get_package(rest: &str) -> String {
         return tok3.to_owned();
     }
     "package".to_owned()
+}
+
+fn apt_size_unit_multiplier(unit: &str) -> Option<f64> {
+    match unit {
+        "B" => Some(1.0),
+        "kB" | "KB" => Some(1_000.0),
+        "KiB" => Some(1_024.0),
+        "MB" => Some(1_000_000.0),
+        "MiB" => Some(1_048_576.0),
+        "GB" => Some(1_000_000_000.0),
+        "GiB" => Some(1_073_741_824.0),
+        _ => None,
+    }
+}
+
+fn parse_apt_quantity_with_unit(text: &str) -> Option<u64> {
+    let mut parts = text.split_whitespace();
+    let num_str = parts.next()?;
+    let unit_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let num: f64 = num_str.parse().ok()?;
+    if !num.is_finite() || num < 0.0 {
+        return None;
+    }
+    let mult = apt_size_unit_multiplier(unit_str)?;
+    let bytes = (num * mult).round();
+    if !bytes.is_finite() || bytes < 0.0 || bytes > (u64::MAX as f64) {
+        return None;
+    }
+    Some(bytes as u64)
+}
+
+/// Parses the trailing `[<num> <unit>]` size on an APT `Get:` line into bytes,
+/// returning `None` for non-network (`file:`, local `.deb` path, etc.) lines.
+pub(crate) fn parse_apt_get_size_bytes(line: &str) -> Option<u64> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("Get:")?;
+    let uri = rest.split_whitespace().nth(1)?;
+    if !(uri.starts_with("http://") || uri.starts_with("https://") || uri.starts_with("ftp://")) {
+        return None;
+    }
+    let (_, bracketed) = trimmed.rsplit_once('[')?;
+    let inner = bracketed.strip_suffix(']')?.trim();
+    parse_apt_quantity_with_unit(inner)
+}
+
+/// Parses the final transfer rate from an APT `Fetched <size> in <time> (<num> <unit>/s)` line
+/// into bytes per second.
+pub(crate) fn parse_apt_fetched_speed_bps(line: &str) -> Option<u64> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("Fetched ") {
+        return None;
+    }
+    let (_, paren) = trimmed.rsplit_once('(')?;
+    let inner = paren.strip_suffix(')')?.trim();
+    let rate_part = inner.strip_suffix("/s")?.trim();
+    parse_apt_quantity_with_unit(rate_part)
 }
 
 fn parse_apt_stream_line(
@@ -661,6 +742,7 @@ fn run_sanitized_step_live_streaming(
     sink: &mut dyn Sink,
 ) -> Result<(), String> {
     let is_flatpak = clean.program.ends_with("flatpak");
+    let is_snap = clean.program == snap::SNAP || clean.program.ends_with("/snap");
     let is_apt = clean.program == apt::APT_GET;
     let mut command = Command::new(&clean.program);
     command.env_clear();
@@ -733,6 +815,15 @@ fn run_sanitized_step_live_streaming(
             sink.event(&ev);
             emit_live_jsonl(&ev);
         }
+    } else if is_snap {
+        if try_advance_percent(&last_pct, 98) {
+            let ev = Event::Progress {
+                phase: Phase::Snap,
+                percent: 98,
+            };
+            sink.event(&ev);
+            emit_live_jsonl(&ev);
+        }
     } else if try_advance_percent(&last_pct, 2) {
         let ev = Event::Progress {
             phase: Phase::Download,
@@ -745,6 +836,10 @@ fn run_sanitized_step_live_streaming(
     let mut dl_seen = 0u32;
     let mut unpack_seen = 0u32;
     let mut setup_seen = 0u32;
+    let mut dl_started: Option<Instant> = None;
+    let mut dl_bytes: u64 = 0;
+    let mut last_speed_emit: Option<Instant> = None;
+    let mut saw_network_get = false;
     let mut stdout_tail: Vec<String> = Vec::new();
 
     if let Some(stdout) = child.stdout.take() {
@@ -757,7 +852,7 @@ fn run_sanitized_step_live_streaming(
                     stdout_tail.remove(0);
                 }
             }
-            if !is_flatpak {
+            if !is_flatpak && !is_snap {
                 if let Some(total_from_summary) = parse_apt_summary_package_count(&line) {
                     expected_pkgs = total_from_summary;
                 }
@@ -777,6 +872,52 @@ fn run_sanitized_step_live_streaming(
                     }
                     sink.event(&ev);
                     emit_live_jsonl(&ev);
+                }
+                if trimmed.starts_with("Get:") {
+                    if let Some(sz) = parse_apt_get_size_bytes(trimmed) {
+                        saw_network_get = true;
+                        let start = *dl_started.get_or_insert_with(Instant::now);
+                        dl_bytes = dl_bytes.saturating_add(sz);
+                        let now = Instant::now();
+                        let elapsed = now.duration_since(start);
+                        if elapsed >= Duration::from_millis(200)
+                            && last_speed_emit
+                                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250))
+                        {
+                            let bps = ((dl_bytes as f64) / elapsed.as_secs_f64()).round();
+                            if bps.is_finite() && bps >= 1.0 && bps <= (u64::MAX as f64) {
+                                let ev = Event::DownloadSpeed {
+                                    bytes_per_sec: bps as u64,
+                                    final_rate: false,
+                                };
+                                sink.event(&ev);
+                                emit_live_jsonl(&ev);
+                                last_speed_emit = Some(now);
+                            }
+                        }
+                    }
+                } else if trimmed.starts_with("Fetched ") && saw_network_get {
+                    let bps = parse_apt_fetched_speed_bps(trimmed)
+                        .filter(|&v| v > 0)
+                        .or_else(|| {
+                            let start = dl_started?;
+                            let elapsed = Instant::now().duration_since(start);
+                            if elapsed >= Duration::from_millis(1) && dl_bytes > 0 {
+                                let rate = ((dl_bytes as f64) / elapsed.as_secs_f64()).round();
+                                (rate.is_finite() && rate >= 1.0 && rate <= (u64::MAX as f64))
+                                    .then_some(rate as u64)
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(bytes_per_sec) = bps {
+                        let ev = Event::DownloadSpeed {
+                            bytes_per_sec,
+                            final_rate: true,
+                        };
+                        sink.event(&ev);
+                        emit_live_jsonl(&ev);
+                    }
                 }
             }
         }
@@ -844,7 +985,10 @@ fn run_sanitized_step(
     let clean = sanitize_cmd(cmd);
 
     if live_streaming_enabled()
-        && (clean.program == apt::APT_GET || clean.program.ends_with("flatpak"))
+        && (clean.program == apt::APT_GET
+            || clean.program.ends_with("flatpak")
+            || clean.program == snap::SNAP
+            || clean.program.ends_with("/snap"))
     {
         return run_sanitized_step_live_streaming(&clean, id, &step, sink);
     }
@@ -1008,6 +1152,15 @@ fn write_cachyos_hostonly_initramfs_conf(sysroot: &SysRoot) {
 /// Returns `true` when `/etc/default/grub.d/95-norse-kernel-priority.cfg` was created, modified,
 /// or removed.
 fn sync_grub_kernel_priority(sysroot: &SysRoot) -> bool {
+    use debian_update_core::{distro, shield};
+
+    if sysroot.base() == Path::new("/") || distro::has_os_identity(sysroot) {
+        let profile = distro::DistroProfile::detect(sysroot);
+        if shield::evaluate_shield::<shield::GrubConfigAndHookWrite>(&profile).is_blocked() {
+            return false;
+        }
+    }
+
     let hook_bytes = cachyos::render_grub_priority_kernel_hook().as_bytes();
     for hook_rel in [
         cachyos::GRUB_PRIORITY_POSTINST_HOOK_PATH,
@@ -1079,6 +1232,108 @@ fn ensure_mok_pem_from_der(
     false
 }
 
+fn resolve_eac_esp_root_rel(sysroot: &SysRoot) -> &'static str {
+    if sysroot.path("/boot/efi/EFI").is_dir() || sysroot.path("/boot/efi").is_dir() {
+        "/boot/efi"
+    } else if sysroot.path("/efi/EFI").is_dir() || sysroot.path("/efi").is_dir() {
+        "/efi"
+    } else {
+        "/boot/efi"
+    }
+}
+
+fn write_nvidia_master_pin_and_depmod(sysroot: &SysRoot, write_depmod: bool) -> Result<(), String> {
+    let pin_path = sysroot.path(nvidia::NVIDIA_MASTER_APT_PIN_PATH);
+    if let Some(pin_dir) = pin_path.parent() {
+        fs::create_dir_all(pin_dir).map_err(|e| {
+            format!(
+                "failed to create APT preferences dir {}: {e}",
+                pin_dir.display()
+            )
+        })?;
+        write_atomic_file_0644(
+            pin_dir,
+            &pin_path,
+            nvidia::render_cachyos_nvidia_master_apt_pin().as_bytes(),
+        )?;
+    }
+    if write_depmod {
+        let depmod_path = sysroot.path(nvidia::DEPMOD_PRIORITY_PATH);
+        if let Some(depmod_dir) = depmod_path.parent() {
+            fs::create_dir_all(depmod_dir).map_err(|e| {
+                format!(
+                    "failed to create depmod.d dir {}: {e}",
+                    depmod_dir.display()
+                )
+            })?;
+            write_atomic_file_0644(
+                depmod_dir,
+                &depmod_path,
+                nvidia::render_depmod_priority_conf().as_bytes(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn ubuntu_nvidia_bundle_extra_apt_args(sysroot: &SysRoot, runner: &dyn CommandRunner) -> Vec<String> {
+    let profile = distro::DistroProfile::detect(sysroot);
+    if !profile.kind.is_ubuntu_family() {
+        return Vec::new();
+    }
+
+    let installed_pkgs = dpkg::installed(runner).unwrap_or_default();
+    let mut installed_header_pkgs: BTreeSet<String> = BTreeSet::new();
+    let mut removal_args: BTreeSet<String> = BTreeSet::new();
+    for pkg in &installed_pkgs {
+        if !pkg.is_installed() {
+            continue;
+        }
+        if pkg.name.starts_with("linux-headers-") {
+            installed_header_pkgs.insert(pkg.name.clone());
+        }
+        let base_name = pkg.name.split_once(':').map_or(pkg.name.as_str(), |(n, _)| n);
+        if nvidia::classify_conflicting_ubuntu_nvidia_pkg(base_name).is_some() {
+            if pkg.arch == "i386" {
+                removal_args.insert(format!("{base_name}:i386-"));
+            } else {
+                removal_args.insert(format!("{base_name}-"));
+            }
+        }
+    }
+
+    let kernels = kernel::installed(sysroot).unwrap_or_default();
+    let running_rel = kernel::running(sysroot).map(|k| k.release);
+    let mut stock_kernels: Vec<kernel::KernelRelease> = kernels
+        .into_iter()
+        .filter(|k| matches!(cachyos::classify_kernel(k), cachyos::KernelKind::DebianStock))
+        .collect();
+    stock_kernels.sort_by(|a, b| b.compare(a).then_with(|| b.release.cmp(&a.release)));
+
+    let mut header_args: BTreeSet<String> = BTreeSet::new();
+    for (idx, k) in stock_kernels.iter().enumerate() {
+        let is_running = running_rel.as_deref() == Some(k.release.as_str());
+        // Ensure headers for the running stock kernel and newest retained stock fallback kernel.
+        if !is_running && idx >= 1 {
+            continue;
+        }
+        let hdr_pkg = format!("linux-headers-{}", k.release);
+        let has_build_dir = sysroot
+            .path(format!("/usr/lib/modules/{}/build", k.release))
+            .exists()
+            || sysroot
+                .path(format!("/lib/modules/{}/build", k.release))
+                .exists();
+        if !installed_header_pkgs.contains(&hdr_pkg) && !has_build_dir {
+            header_args.insert(hdr_pkg);
+        }
+    }
+
+    let mut out: Vec<String> = header_args.into_iter().collect();
+    out.extend(removal_args);
+    out
+}
+
 fn execute_cachyos_bundle(
     manifest_path: &Path,
     manifest_sha256: &str,
@@ -1119,8 +1374,9 @@ fn execute_cachyos_bundle(
     write_cachyos_hostonly_initramfs_conf(sysroot);
     sync_grub_kernel_priority(sysroot);
 
-    // 2. Atomic APT local `.deb` transaction (handles Conflicts/Replaces against split Debian/CUDA
-    // NVIDIA packages in one dependency resolution pass, unlike bare `dpkg -i`).
+    // 2. Write APT pin & depmod priority BEFORE apt-get install when installing CachyOS as
+    //    Master of NVIDIA, and pass inline Ubuntu conflicting-package removals + retained stock
+    //    linux-headers-<kver> in the single atomic APT transaction.
     step_num += 1;
     let deb_paths: Vec<String> = bundle
         .artifacts
@@ -1133,9 +1389,17 @@ fn execute_cachyos_bundle(
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.contains("cachyos-nvidia-userspace-norse"))
     });
+    let mut extra_apt_args = Vec::new();
+    if has_nvidia_userspace_deb {
+        if let Err(err) = write_nvidia_master_pin_and_depmod(sysroot, true) {
+            return finish_error(sink, done, err);
+        }
+        extra_apt_args = ubuntu_nvidia_bundle_extra_apt_args(sysroot, runner);
+    }
     let apt_install_cmd = Cmd::new(apt::APT_GET)
         .args(["install", "-y", "-f", "--allow-downgrades", "--"])
         .args(deb_paths)
+        .args(extra_apt_args)
         .env("DEBIAN_FRONTEND", "noninteractive");
     if let Err(err) = run_sanitized_step(
         runner,
@@ -1149,53 +1413,6 @@ fn execute_cachyos_bundle(
         return finish_error(sink, done, err);
     }
     done += 1;
-
-    // 2b. When installing CachyOS as Master of NVIDIA, install the managed APT preferences pin so
-    // future `apt upgrade` runs from CUDA / Debian non-free cannot clobber CachyOS NVIDIA, plus
-    // depmod.d search priority so DKMS rebuilds on older retained CachyOS kernels take precedence
-    // over stale prebuilt extramodules/.
-    if has_nvidia_userspace_deb {
-        let pin_path = sysroot.path(nvidia::NVIDIA_MASTER_APT_PIN_PATH);
-        if let Some(pin_dir) = pin_path.parent() {
-            if let Err(e) = fs::create_dir_all(pin_dir) {
-                return finish_error(
-                    sink,
-                    done,
-                    format!(
-                        "failed to create APT preferences dir {}: {e}",
-                        pin_dir.display()
-                    ),
-                );
-            }
-            if let Err(e) = write_atomic_file_0644(
-                pin_dir,
-                &pin_path,
-                nvidia::render_cachyos_nvidia_master_apt_pin().as_bytes(),
-            ) {
-                return finish_error(sink, done, e);
-            }
-        }
-        let depmod_path = sysroot.path(nvidia::DEPMOD_PRIORITY_PATH);
-        if let Some(depmod_dir) = depmod_path.parent() {
-            if let Err(e) = fs::create_dir_all(depmod_dir) {
-                return finish_error(
-                    sink,
-                    done,
-                    format!(
-                        "failed to create depmod.d dir {}: {e}",
-                        depmod_dir.display()
-                    ),
-                );
-            }
-            if let Err(e) = write_atomic_file_0644(
-                depmod_dir,
-                &depmod_path,
-                nvidia::render_depmod_priority_conf().as_bytes(),
-            ) {
-                return finish_error(sink, done, e);
-            }
-        }
-    }
 
     // 3. Ensure any pending dependency state is cleanly configured.
     step_num += 1;
@@ -1974,6 +2191,21 @@ fn execute_eac_setup_grub(
     config: &ExecConfig,
     sink: &mut RecordingSink,
 ) -> RunResult {
+    let profile = distro::DistroProfile::detect(sysroot);
+    if allow_grub_shimless
+        && (profile.boot_governance == distro::BootGovernance::UbuntuCanonicalShim
+            || profile.kind.is_ubuntu_family())
+    {
+        return finish_error(
+            sink,
+            0,
+            format!(
+                "Refusing shimless GRUB mode (--bootloader-id=debian) on {} to protect EFI/ubuntu/shimx64.efi.",
+                profile.kind.display_name()
+            ),
+        );
+    }
+
     let hw = nvidia::probe_hardware(sysroot);
     if hw.run_installer_detected {
         return finish_error(
@@ -2020,7 +2252,8 @@ fn execute_eac_setup_grub(
     backup_uefi_secureboot_efivars(sysroot);
     write_cachyos_hostonly_initramfs_conf(sysroot);
 
-    // 1. Atomic apt-get install of the verified EAC kernel + NVIDIA + cert .debs.
+    // 1. Write APT pin making CachyOS the master of NVIDIA BEFORE apt-get install, and execute
+    //    atomic apt-get install of the verified EAC kernel + NVIDIA + cert .debs (+ Ubuntu removals).
     let mut step_idx = 1u32;
     let mut done = 0usize;
     let deb_args: Vec<String> = verified
@@ -2034,10 +2267,22 @@ fn execute_eac_setup_grub(
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.contains("cachyos-nvidia-userspace"))
     });
+    let mut extra_apt_args = Vec::new();
+    if has_cachyos_nvidia_userspace {
+        if let Err(err) = write_nvidia_master_pin_and_depmod(sysroot, false) {
+            return finish_error(
+                sink,
+                done,
+                format!("failed to write CachyOS NVIDIA master APT pin: {err}"),
+            );
+        }
+        extra_apt_args = ubuntu_nvidia_bundle_extra_apt_args(sysroot, runner);
+    }
 
     let apt_cmd = Cmd::new(apt::APT_GET)
         .args(["install", "-y", "-f", "--allow-downgrades", "--"])
         .args(deb_args.iter().cloned())
+        .args(extra_apt_args)
         .env("DEBIAN_FRONTEND", "noninteractive");
     if let Err(err) = run_sanitized_step(
         runner,
@@ -2052,22 +2297,6 @@ fn execute_eac_setup_grub(
     }
     step_idx += 1;
     done += 1;
-
-    // 2. Write APT pin making CachyOS the master of NVIDIA when userspace is installed.
-    if has_cachyos_nvidia_userspace {
-        let pin_host = sysroot.path(nvidia::NVIDIA_MASTER_APT_PIN_PATH);
-        if let Some(parent) = pin_host.parent() {
-            let _ = fs::create_dir_all(parent);
-            let pin_content = nvidia::render_cachyos_nvidia_master_apt_pin();
-            if let Err(err) = write_atomic_file_0644(parent, &pin_host, pin_content.as_bytes()) {
-                return finish_error(
-                    sink,
-                    done,
-                    format!("failed to write CachyOS NVIDIA master APT pin: {err}"),
-                );
-            }
-        }
-    }
 
     // 3. Locate installed EAC kernel and verify ZERO local DKMS modules under its updates/.
     let Some(eac_release) = find_eac_kernel_release(sysroot) else {
@@ -2093,21 +2322,16 @@ fn execute_eac_setup_grub(
     //    drop-in on ESP BEFORE the UEFI db check. That way multi-boot hosts with a foreign PK
     //    already have all ESP payloads & `cachyos-eac-ca.der` ready for Arch/BIOS db append + rEFInd!
     //    NEVER re-sign EAC binaries with MOK or sbctl!
-    let machine_id = fs::read_to_string(sysroot.path("/etc/machine-id"))
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default();
-    if machine_id.is_empty()
-        || machine_id.len() > 64
-        || !machine_id.chars().all(|c| c.is_ascii_hexdigit())
-    {
+    let Some(machine_id) = eac::read_machine_id(sysroot) else {
         return finish_error(
             sink,
             done,
-            "Invalid or missing /etc/machine-id required to stage EAC kernel on ESP.".to_owned(),
+            "Invalid or missing /etc/machine-id (and /var/lib/dbus/machine-id) required to stage EAC kernel on ESP.".to_owned(),
         );
-    }
+    };
 
-    let esp_root = sysroot.path("/boot/efi");
+    let esp_rel = resolve_eac_esp_root_rel(sysroot);
+    let esp_root = sysroot.path(esp_rel);
     let eac_efi_dir = esp_root.join("EFI/cachyos-eac");
     let eac_kernel_dir = esp_root.join(&machine_id).join("linux-cachyos-eac");
     let loader_entries_dir = esp_root.join("loader/entries");
@@ -2148,7 +2372,7 @@ fn execute_eac_setup_grub(
         );
     }
 
-    let vmlinuz_src = sysroot.path(format!("/boot/vmlinuz-{eac_release}"));
+    let vmlinuz_src = eac::pristine_eac_vmlinuz_source(sysroot, &eac_release);
     let initrd_src = sysroot.path(format!("/boot/initrd.img-{eac_release}"));
     if !initrd_src.is_file() {
         return finish_error(
@@ -2157,12 +2381,21 @@ fn execute_eac_setup_grub(
             format!("Missing /boot/initrd.img-{eac_release}; initramfs must exist before staging EAC boot entry."),
         );
     }
-    if let Err(err) = fs::copy(&vmlinuz_src, eac_kernel_dir.join("vmlinuz")) {
+    let dest_vmlinuz = eac_kernel_dir.join("vmlinuz");
+    if let Err(err) = fs::copy(&vmlinuz_src, &dest_vmlinuz) {
         return finish_error(
             sink,
             done,
             format!("failed to copy EAC vmlinuz to ESP: {err}"),
         );
+    }
+    let ca_cert = sysroot.path(eac::EAC_CA_CERT_PATH);
+    if sysroot.path(SBVERIFY_BIN).is_file()
+        && ca_cert.is_file()
+        && let Err(msg) = eac::verify_pristine_eac_vmlinuz(runner, &dest_vmlinuz, &ca_cert)
+    {
+        let _ = fs::remove_file(&dest_vmlinuz);
+        return finish_error(sink, done, msg);
     }
     if let Err(err) = fs::copy(&initrd_src, eac_kernel_dir.join("initramfs")) {
         return finish_error(
@@ -2177,7 +2410,12 @@ fn execute_eac_setup_grub(
         .map(|s| s.contains("GenuineIntel"))
         .unwrap_or(false);
     let eac_cmdline = eac::derive_eac_cmdline(&current_cmdline, is_intel_cpu, hw.pci_gpu_present);
-    let entry_text = match eac::render_eac_loader_entry(&eac_release, &machine_id, &eac_cmdline) {
+    let entry_text = match eac::render_eac_loader_entry_for_distro(
+        profile.kind,
+        &eac_release,
+        &machine_id,
+        &eac_cmdline,
+    ) {
         Ok(text) => text,
         Err(err) => return finish_error(sink, done, err),
     };
@@ -2322,7 +2560,7 @@ fn execute_eac_setup_grub(
                 "Could not resolve /boot/efi disk and partition number via findmnt/lsblk for efibootmgr --create-only.".to_owned(),
             );
         };
-        let create_cmd = build_eac_efibootmgr_create_cmd(esp);
+        let create_cmd = build_eac_efibootmgr_create_cmd(esp, profile.kind);
         if let Err(err) = run_sanitized_step(
             runner,
             create_cmd,
@@ -2410,7 +2648,18 @@ fn execute_eac_setup_grub(
         ) {
             return finish_error(sink, done, err);
         }
+        step_idx += 1;
         done += 1;
+    }
+
+    // 9. Non-systemd EAC socket-activation adapter (MX Linux 25 / Devuan SysVinit).
+    //    Gated strictly on !/run/systemd/system AND RustGuard green-light gate.
+    if !sysroot.path("/run/systemd/system").is_dir() {
+        let adapter_snap = eac::probe_eac_readiness(sysroot, runner);
+        match stage_nonsystemd_eac_adapter(sysroot, runner, &adapter_snap, sink, &mut step_idx) {
+            Ok(extra_done) => done += extra_done,
+            Err(err) => return finish_error(sink, done, err),
+        }
     }
 
     sink.event(&Event::RunFinished(Summary {
@@ -2424,6 +2673,118 @@ fn execute_eac_setup_grub(
         stdout: helper_dispatch::format_jsonl_stream(&sink.events),
         stderr: String::new(),
     }
+}
+
+/// Atomically stages the non-systemd EAC Linux v2 socket-activation adapter under
+/// `/usr/libexec/norse-eac/` and `/etc/init.d/norse-eac-service`, gated strictly on
+/// `!/run/systemd/system` and [`eac::can_stage_nonsystemd_eac_adapter`].
+fn stage_nonsystemd_eac_adapter(
+    sysroot: &SysRoot,
+    runner: &dyn CommandRunner,
+    snap: &eac::EacProbeSnapshot,
+    sink: &mut RecordingSink,
+    step_idx: &mut u32,
+) -> Result<usize, String> {
+    if sysroot.path("/run/systemd/system").is_dir() {
+        return Err(
+            "Refusing to stage non-systemd EAC adapter: /run/systemd/system is present.".to_owned(),
+        );
+    }
+    eac::can_stage_nonsystemd_eac_adapter(snap)?;
+
+    for dir in [
+        eac::NORSE_EAC_LIBEXEC_DIR,
+        eac::NORSE_EAC_BIN_DIR,
+        "/etc/init.d",
+    ] {
+        let host_dir = sysroot.path(dir);
+        fs::create_dir_all(&host_dir)
+            .map_err(|e| format!("failed to create directory {}: {e}", host_dir.display()))?;
+        let _ = fs::set_permissions(&host_dir, fs::Permissions::from_mode(0o755));
+    }
+
+    let staged_files: [(&str, String); 4] = [
+        (eac::NORSE_EAC_ACTIVATE_PATH, eac::render_norse_eac_activate_py()),
+        (eac::NORSE_EAC_SYSTEMCTL_PATH, eac::render_norse_eac_systemctl_sh()),
+        (
+            eac::NORSE_EAC_SYSTEMD_RUN_PATH,
+            eac::render_norse_eac_systemd_run_stub_sh(),
+        ),
+        (eac::NORSE_EAC_SYSVINIT_PATH, eac::render_norse_eac_sysvinit_script()),
+    ];
+    for (rel_path, content) in staged_files {
+        let host_path = sysroot.path(rel_path);
+        let parent = host_path
+            .parent()
+            .ok_or_else(|| format!("invalid target path {rel_path}"))?;
+        write_atomic_file_0644(parent, &host_path, content.as_bytes())
+            .map_err(|e| format!("failed to stage {rel_path}: {e}"))?;
+        fs::set_permissions(&host_path, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("failed to chmod 0755 {rel_path}: {e}"))?;
+    }
+
+    // Create private libsystemd.so.0 -> libelogind.so.0 symlink ONLY when system
+    // libsystemd.so.0 is absent while libelogind.so.0 is present.
+    let has_system_libsystemd = [
+        "/usr/lib/x86_64-linux-gnu/libsystemd.so.0",
+        "/lib/x86_64-linux-gnu/libsystemd.so.0",
+    ]
+    .iter()
+    .any(|p| sysroot.path(p).exists());
+    let elogind_target = [
+        "/usr/lib/x86_64-linux-gnu/libelogind.so.0",
+        "/lib/x86_64-linux-gnu/libelogind.so.0",
+        "/lib64/libelogind.so.0",
+        "/usr/lib64/libelogind.so.0",
+    ]
+    .iter()
+    .copied()
+    .find(|p| sysroot.path(p).exists());
+
+    let lib_symlink = sysroot.path(eac::NORSE_EAC_LIBSYSTEMD_SYMLINK_PATH);
+    if !has_system_libsystemd && let Some(target_abs) = elogind_target {
+        let lib_dir = sysroot.path(eac::NORSE_EAC_LIB_DIR);
+        fs::create_dir_all(&lib_dir)
+            .map_err(|e| format!("failed to create {}: {e}", lib_dir.display()))?;
+        let _ = fs::set_permissions(&lib_dir, fs::Permissions::from_mode(0o755));
+        if fs::symlink_metadata(&lib_symlink).is_ok() {
+            let _ = fs::remove_file(&lib_symlink);
+        }
+        std::os::unix::fs::symlink(target_abs, &lib_symlink).map_err(|e| {
+            format!(
+                "failed to create private libsystemd.so.0 symlink -> {target_abs}: {e}"
+            )
+        })?;
+    } else if fs::symlink_metadata(&lib_symlink).is_ok() {
+        let _ = fs::remove_file(&lib_symlink);
+    }
+
+    let mut done = 0usize;
+    let update_rc_cmd =
+        Cmd::new(helper_dispatch::UPDATE_RC_D_BIN).args(["norse-eac-service", "defaults"]);
+    run_sanitized_step(
+        runner,
+        update_rc_cmd,
+        StepId(*step_idx),
+        Step::Apt { packages: 0 },
+        sink,
+    )?;
+    *step_idx += 1;
+    done += 1;
+
+    let start_svc_cmd =
+        Cmd::new(helper_dispatch::SERVICE_BIN).args(["norse-eac-service", "start"]);
+    run_sanitized_step(
+        runner,
+        start_svc_cmd,
+        StepId(*step_idx),
+        Step::Apt { packages: 0 },
+        sink,
+    )?;
+    *step_idx += 1;
+    done += 1;
+
+    Ok(done)
 }
 
 /// Synchronizes GRUB's EAC `BootNext` entry to match the installed GRUB version (ONLY when EAC is
@@ -2473,7 +2834,9 @@ fn sync_eac_grub_bootnext_for_version(
                 | eac::EacGrubBootnextAudit::NeedsUpgradeToNativeGrub216 { .. }
         );
 
-    let trampoline_host = sysroot.path(eac::EAC_TRAMPOLINE_HOST_PATH);
+    let profile = distro::DistroProfile::detect(sysroot);
+    let esp_rel = resolve_eac_esp_root_rel(sysroot);
+    let trampoline_host = sysroot.path(esp_rel).join(eac::EAC_TRAMPOLINE_ESP_REL);
     let mut changed = false;
 
     if has_native_216 {
@@ -2512,9 +2875,12 @@ fn sync_eac_grub_bootnext_for_version(
                         *step_idx += 1;
                         done += 1;
                     }
-                } else {
-                    let mok_key = sysroot.path("/var/lib/dkms/mok.key");
-                    let mok_pem = sysroot.path("/var/lib/dkms/mok.pem");
+                } else if let Some(keypair) = secureboot::discover_keypair(sysroot)
+                    && let Ok(pem_keys) = secureboot::resolve_pem_cert(sysroot, &keypair)
+                    && ensure_mok_pem_from_der(sysroot, runner, &pem_keys)
+                {
+                    let mok_key = sysroot.path(&pem_keys.key);
+                    let mok_pem = sysroot.path(&pem_keys.cert_pem);
                     if mok_key.is_file()
                         && mok_pem.is_file()
                         && run_sanitized_step(
@@ -2542,7 +2908,7 @@ fn sync_eac_grub_bootnext_for_version(
         }
     }
 
-    if let Ok(grub_bn_script) = eac::render_grub_eac_bootnext_script(num) {
+    if let Ok(grub_bn_script) = eac::render_grub_eac_bootnext_script_for_distro(profile.kind, num) {
         let script_host = sysroot.path(eac::EAC_GRUB_BOOTNEXT_SCRIPT_PATH);
         let existing_script = fs::read_to_string(&script_host).ok();
         if existing_script.as_deref() != Some(grub_bn_script.as_str())
@@ -2585,6 +2951,22 @@ fn auto_repair_eac_grub_bootnext_if_needed(
     sink: &mut RecordingSink,
     step_idx: &mut u32,
 ) -> usize {
+    use debian_update_core::{distro, shield};
+
+    if sysroot.base() == Path::new("/") || distro::has_os_identity(sysroot) {
+        let profile = distro::DistroProfile::detect(sysroot);
+        let eac_allowed = if profile.init.is_systemd() {
+            !shield::evaluate_shield::<shield::EacSystemdSetupWrite>(&profile).is_blocked()
+        } else {
+            !shield::evaluate_shield::<shield::EacNonSystemdAdapterWrite>(&profile).is_blocked()
+        };
+        if !eac_allowed
+            || shield::evaluate_shield::<shield::GrubConfigAndHookWrite>(&profile).is_blocked()
+        {
+            return 0;
+        }
+    }
+
     match eac::audit_eac_grub_bootnext(sysroot) {
         eac::EacGrubBootnextAudit::NeedsUpgradeToNativeGrub216 { .. }
         | eac::EacGrubBootnextAudit::NeedsTrampolineRepair { .. } => {
@@ -2600,7 +2982,7 @@ fn resolve_esp_partition_info(
     sysroot: &SysRoot,
     runner: &dyn CommandRunner,
 ) -> Option<eac::EspPartitionInfo> {
-    let esp_mount = sysroot.path("/boot/efi");
+    let esp_mount = sysroot.path(resolve_eac_esp_root_rel(sysroot));
     let esp_mount_str = esp_mount.to_string_lossy().into_owned();
     let findmnt_out = runner
         .run(&sanitize_cmd(
@@ -2635,7 +3017,10 @@ fn resolve_esp_partition_info(
     eac::parse_lsblk_esp_info(&lsblk_out.stdout_text())
 }
 
-fn build_eac_efibootmgr_create_cmd(esp: &eac::EspPartitionInfo) -> Cmd {
+fn build_eac_efibootmgr_create_cmd(
+    esp: &eac::EspPartitionInfo,
+    kind: distro::DistroKind,
+) -> Cmd {
     Cmd::new(helper_dispatch::EFIBOOTMGR_BIN).args([
         "--create-only",
         "--disk",
@@ -2643,7 +3028,7 @@ fn build_eac_efibootmgr_create_cmd(esp: &eac::EspPartitionInfo) -> Cmd {
         "--part",
         esp.part.as_str(),
         "--label",
-        eac::EAC_UEFI_LABEL,
+        eac::eac_uefi_label_for_distro(kind),
         "--loader",
         r"\EFI\cachyos-eac\systemd-bootx64.efi",
     ])
@@ -2663,10 +3048,12 @@ fn execute_eac_boot_next(
         );
     }
 
+    let profile = distro::DistroProfile::detect(sysroot);
+    let esp_root = sysroot.path(resolve_eac_esp_root_rel(sysroot));
     // Verify CachyOS EAC signature on staged systemd-bootx64.efi before touching UEFI NVRAM.
     let ca_cert = sysroot.path("/usr/share/norse-eac/cachyos-eac-ca.crt");
-    let staged_efi = sysroot.path("/boot/efi/EFI/cachyos-eac/systemd-bootx64.efi");
-    let staged_entry = sysroot.path("/boot/efi/loader/entries/cachyos-eac.conf");
+    let staged_efi = esp_root.join("EFI/cachyos-eac/systemd-bootx64.efi");
+    let staged_entry = esp_root.join("loader/entries/cachyos-eac.conf");
     if ca_cert.is_file() && staged_efi.is_file() {
         let cert_str = ca_cert.to_string_lossy().into_owned();
         let efi_str = staged_efi.to_string_lossy().into_owned();
@@ -2713,7 +3100,7 @@ fn execute_eac_boot_next(
     {
         if let Err(err) = run_sanitized_step(
             runner,
-            build_eac_efibootmgr_create_cmd(esp),
+            build_eac_efibootmgr_create_cmd(esp, profile.kind),
             StepId(step_idx),
             Step::Apt { packages: 0 },
             sink,
@@ -2754,7 +3141,7 @@ fn execute_eac_boot_next(
     done += 1;
 
     if reboot {
-        let reboot_cmd = Cmd::new(helper_dispatch::SYSTEMCTL_BIN).arg("reboot");
+        let reboot_cmd = helper_dispatch::resolve_eac_reboot_cmd(sysroot);
         if let Err(err) = run_sanitized_step(
             runner,
             reboot_cmd,
@@ -2762,6 +3149,10 @@ fn execute_eac_boot_next(
             Step::Apt { packages: 0 },
             sink,
         ) {
+            // Safety invariant: never leave UEFI BootNext armed if reboot failed or was inhibited.
+            let _ = runner.run(&sanitize_cmd(
+                Cmd::new(helper_dispatch::EFIBOOTMGR_BIN).args(["--quiet", "--delete-bootnext"]),
+            ));
             return finish_error(sink, done, err);
         }
         done += 1;
@@ -2786,21 +3177,74 @@ fn execute_eac_rollback(
     runner: &dyn CommandRunner,
     sink: &mut RecordingSink,
 ) -> RunResult {
-    let esp_root = sysroot.path("/boot/efi");
+    if let Some(running) = kernel::running(sysroot)
+        && eac::is_eac_kernel_release(&running.release)
+    {
+        return finish_error(
+            sink,
+            0,
+            "Cannot remove EAC setup while booted into the CachyOS EAC kernel. Reboot into a regular kernel first.".to_owned(),
+        );
+    }
+    let profile = distro::DistroProfile::detect(sysroot);
+    if restore_grub_shim
+        && (profile.boot_governance == distro::BootGovernance::UbuntuCanonicalShim
+            || profile.kind.is_ubuntu_family())
+    {
+        return finish_error(
+            sink,
+            0,
+            format!(
+                "Refusing Debian grub-install --bootloader-id=debian on {} to protect EFI/ubuntu/shimx64.efi.",
+                profile.kind.display_name()
+            ),
+        );
+    }
+
+    let mut eac_releases: BTreeSet<String> = kernel::installed(sysroot)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|k| k.release)
+        .filter(|r| eac::is_eac_kernel_release(r))
+        .collect();
+    for mod_base in ["/usr/lib/modules", "/lib/modules"] {
+        if let Ok(rd) = fs::read_dir(sysroot.path(mod_base)) {
+            for ent in rd.flatten() {
+                if let Some(name) = ent.file_name().to_str()
+                    && eac::is_eac_kernel_release(name)
+                    && grub::validate_kernel_rel(name).is_ok()
+                {
+                    eac_releases.insert(name.to_owned());
+                }
+            }
+        }
+    }
+
+    let esp_root = sysroot.path(resolve_eac_esp_root_rel(sysroot));
     let _ = fs::remove_dir_all(esp_root.join("EFI/cachyos-eac"));
     let _ = fs::remove_file(esp_root.join("loader/entries/cachyos-eac.conf"));
-    if let Ok(mid) = fs::read_to_string(sysroot.path("/etc/machine-id")) {
-        let trimmed = mid.trim();
-        if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-            let _ = fs::remove_dir_all(esp_root.join(trimmed).join("linux-cachyos-eac"));
-        }
+    if let Some(mid) = eac::read_machine_id(sysroot) {
+        let _ = fs::remove_dir_all(esp_root.join(mid).join("linux-cachyos-eac"));
     }
     let _ = fs::remove_file(sysroot.path(eac::EAC_INITRAMFS_HOOK_PATH));
     let _ = fs::remove_file(sysroot.path(eac::EAC_GRUB_ORDER_DROPIN_PATH));
     let _ = fs::remove_file(sysroot.path(eac::EAC_GRUB_BOOTNEXT_SCRIPT_PATH));
-    let _ = fs::remove_file(sysroot.path(eac::EAC_TRAMPOLINE_HOST_PATH));
+    let _ = fs::remove_file(esp_root.join(eac::EAC_TRAMPOLINE_ESP_REL));
     let _ = fs::remove_dir(esp_root.join("EFI/norse-eac"));
-    sync_grub_kernel_priority(sysroot);
+
+    // Cleanly stop and remove the non-systemd EAC socket adapter if present.
+    if sysroot.path(eac::NORSE_EAC_SYSVINIT_PATH).exists()
+        || sysroot.path(eac::NORSE_EAC_LIBEXEC_DIR).exists()
+    {
+        let _ = runner.run(&sanitize_cmd(
+            Cmd::new(helper_dispatch::SERVICE_BIN).args(["norse-eac-service", "stop"]),
+        ));
+        let _ = runner.run(&sanitize_cmd(
+            Cmd::new(helper_dispatch::UPDATE_RC_D_BIN).args(["-f", "norse-eac-service", "remove"]),
+        ));
+        let _ = fs::remove_file(sysroot.path(eac::NORSE_EAC_SYSVINIT_PATH));
+        let _ = fs::remove_dir_all(sysroot.path(eac::NORSE_EAC_LIBEXEC_DIR));
+    }
 
     let mut done = 0usize;
     let mut step_idx = 1u32;
@@ -2821,6 +3265,94 @@ fn execute_eac_rollback(
         if let Err(err) = run_sanitized_step(
             runner,
             del_cmd,
+            StepId(step_idx),
+            Step::Apt { packages: 0 },
+            sink,
+        ) {
+            return finish_error(sink, done, err);
+        }
+        step_idx += 1;
+        done += 1;
+    }
+
+    // Purge all installed CachyOS EAC kernel/runtime .deb packages cleanly across distros.
+    let installed_pkgs = dpkg::installed(runner).unwrap_or_default();
+    let mut to_purge: Vec<String> = installed_pkgs
+        .iter()
+        .filter(|p| {
+            p.is_installed()
+                && (p.name == cachyos_mirror::NORSE_EAC_RUNTIME_DEB_NAME
+                    || eac::is_eac_kernel_release(&p.name))
+        })
+        .map(|p| p.name.clone())
+        .collect();
+    to_purge.sort();
+    to_purge.dedup();
+    for pkg in &to_purge {
+        if let Some(rel) = pkg.strip_prefix("linux-image-")
+            && eac::is_eac_kernel_release(rel)
+        {
+            eac_releases.insert(rel.to_owned());
+            if let Some(base_rel) = rel.strip_suffix("-norse") {
+                eac_releases.insert(base_rel.to_owned());
+            }
+        }
+    }
+    if !to_purge.is_empty() {
+        let purge_cmd = Cmd::new(apt::APT_GET)
+            .args([
+                "purge",
+                "-y",
+                "-o",
+                "Dpkg::Options::=--force-confdef",
+                "-o",
+                "Dpkg::Options::=--force-confold",
+                "--",
+            ])
+            .args(to_purge.iter().cloned())
+            .env("DEBIAN_FRONTEND", "noninteractive");
+        if let Err(err) = run_sanitized_step(
+            runner,
+            purge_cmd,
+            StepId(step_idx),
+            Step::Apt {
+                packages: to_purge.len(),
+            },
+            sink,
+        ) {
+            return finish_error(sink, done, err);
+        }
+        step_idx += 1;
+        done += 1;
+    }
+
+    for eac_rel in &eac_releases {
+        for orphan in [
+            format!("/boot/initrd.img-{eac_rel}"),
+            format!("/boot/initrd.img-{eac_rel}.bak"),
+            format!("/boot/vmlinuz-{eac_rel}.old"),
+        ] {
+            let p = sysroot.path(&orphan);
+            if p.is_file() {
+                let _ = fs::remove_file(&p);
+            }
+        }
+        for mod_base in ["/usr/lib/modules", "/lib/modules"] {
+            let mod_dir = sysroot.path(format!("{mod_base}/{eac_rel}"));
+            if mod_dir.is_dir() {
+                for sub in ["updates/dkms", "updates", "extramodules"] {
+                    let _ = fs::remove_dir(mod_dir.join(sub));
+                }
+                let _ = fs::remove_dir(&mod_dir);
+            }
+        }
+    }
+
+    sync_grub_kernel_priority(sysroot);
+    if sysroot.path(helper_dispatch::UPDATE_GRUB_BIN).is_file() {
+        if let Err(err) = run_sanitized_step(
+            runner,
+            Cmd::new(helper_dispatch::UPDATE_GRUB_BIN),
             StepId(step_idx),
             Step::Apt { packages: 0 },
             sink,
@@ -3321,7 +3853,13 @@ fn execute_disk_mount_add(
     let fstab_existed = prior_opt.is_some();
     let existing = prior_opt.as_deref().unwrap_or("");
 
-    let (updated, prev_managed_mounts) = match disks::upsert_managed_fstab_stanza(
+    let is_systemd = debian_update_core::distro::effective_systemd(sysroot);
+    let init_for_opts = if is_systemd {
+        debian_update_core::distro::InitKind::Systemd
+    } else {
+        debian_update_core::distro::detect_init_kind(sysroot)
+    };
+    let (updated, prev_managed_mounts) = match disks::upsert_managed_fstab_stanza_for_init(
         existing,
         id_kind,
         uuid,
@@ -3330,6 +3868,7 @@ fn execute_disk_mount_add(
         &opts,
         timeout_secs,
         passno,
+        init_for_opts,
     ) {
         Ok(res) => res,
         Err(err) => return finish_error(sink, 0, err.to_string()),
@@ -3426,25 +3965,32 @@ fn execute_disk_mount_add(
         }
     }
 
-    // 5. Reload systemd units and live-mount the target, rolling back /etc/fstab on any failure.
-    let reload_res = run_sanitized_step(
-        runner,
-        Cmd::new(helper_dispatch::SYSTEMCTL_BIN).arg("daemon-reload"),
-        StepId(2),
-        Step::Apt { packages: 0 },
-        sink,
-    );
+    // 5. Reload systemd units (only on systemd hosts) and live-mount the target, rolling back
+    //    `/etc/fstab` on any failure. On non-systemd hosts (MX 25 SysVinit, Devuan, OpenRC, runit),
+    //    skip `systemctl daemon-reload` so `/etc/fstab` is never falsely rolled back.
+    let reload_res = if is_systemd {
+        run_sanitized_step(
+            runner,
+            Cmd::new(helper_dispatch::SYSTEMCTL_BIN).arg("daemon-reload"),
+            StepId(2),
+            Step::Apt { packages: 0 },
+            sink,
+        )
+    } else {
+        Ok(())
+    };
     let mount_cmd = if remount_in_place {
         Cmd::new(helper_dispatch::MOUNT_BIN).args(["-o", "remount", mp_str.as_str()])
     } else {
         Cmd::new(helper_dispatch::MOUNT_BIN).arg(mp_str.as_str())
     };
+    let mount_step_id = if is_systemd { StepId(3) } else { StepId(2) };
     let failure_reason = match reload_res {
         Err(err) => Some(format!("systemctl daemon-reload failed: {err}")),
         Ok(()) => match run_sanitized_step(
             runner,
             mount_cmd,
-            StepId(3),
+            mount_step_id,
             Step::Apt { packages: 0 },
             sink,
         ) {
@@ -3459,7 +4005,7 @@ fn execute_disk_mount_add(
             restore_fstab_from_backup(&etc_dir, &fstab_host, &backup_host, fstab_existed)
         {
             rb_notes.push(format!("fstab restore failed: {rb_err}"));
-        } else {
+        } else if is_systemd {
             let _ = runner.run(&sanitize_cmd(
                 Cmd::new(helper_dispatch::SYSTEMCTL_BIN).arg("daemon-reload"),
             ));
@@ -3477,7 +4023,7 @@ fn execute_disk_mount_add(
 
     sink.event(&Event::RunFinished(Summary {
         end: End::Completed,
-        done: 3,
+        done: if is_systemd { 3 } else { 2 },
         failed: 0,
         skipped: 0,
     }));
@@ -3601,22 +4147,24 @@ fn execute_disk_mount_remove(
         );
     }
 
-    // 4. Reload systemd units, rolling back on failure.
-    if let Err(err) = run_sanitized_step(
-        runner,
-        Cmd::new(helper_dispatch::SYSTEMCTL_BIN).arg("daemon-reload"),
-        StepId(step_idx),
-        Step::Apt { packages: 0 },
-        sink,
-    ) {
-        let _ = restore_fstab_from_backup(&etc_dir, &fstab_host, &backup_host, true);
-        return finish_error(
+    // 4. Reload systemd units only on systemd hosts; skip gracefully on SysVinit/OpenRC/runit.
+    if debian_update_core::distro::effective_systemd(sysroot) {
+        if let Err(err) = run_sanitized_step(
+            runner,
+            Cmd::new(helper_dispatch::SYSTEMCTL_BIN).arg("daemon-reload"),
+            StepId(step_idx),
+            Step::Apt { packages: 0 },
             sink,
-            done,
-            format!("systemctl daemon-reload failed: {err}; rolled back /etc/fstab from backup"),
-        );
+        ) {
+            let _ = restore_fstab_from_backup(&etc_dir, &fstab_host, &backup_host, true);
+            return finish_error(
+                sink,
+                done,
+                format!("systemctl daemon-reload failed: {err}; rolled back /etc/fstab from backup"),
+            );
+        }
+        done += 1;
     }
-    done += 1;
 
     sink.event(&Event::RunFinished(Summary {
         end: End::Completed,
@@ -4345,44 +4893,58 @@ fn execute_limine_boot_commit(
         if signer_mode != limine::SignerMode::Unsigned {
             let raw_s = staged_k_raw.to_string_lossy().into_owned();
             let fin_s = staged_k_final.to_string_lossy().into_owned();
-            let sign_cmd = match signer_mode {
-                limine::SignerMode::Sbctl => {
-                    let sbctl = resolve_sbctl_bin(sysroot)
-                        .unwrap_or_else(|| limine::SBCTL_BIN.to_owned());
-                    let argv_check = ["sbctl", "sign", "-o", fin_s.as_str(), raw_s.as_str()];
-                    limine::reject_forbidden_signer_argv(&argv_check)
-                        .map_err(|e| e.to_string())?;
-                    Cmd::new(sbctl).args(["sign", "-o", fin_s.as_str(), raw_s.as_str()])
-                }
-                limine::SignerMode::ShimMok => {
-                    let argv_check = ["sbsign", "--output", fin_s.as_str(), raw_s.as_str()];
-                    limine::reject_forbidden_signer_argv(&argv_check)
-                        .map_err(|e| e.to_string())?;
-                    Cmd::new(helper_dispatch::SBSIGN_BIN).args([
-                        "--key",
-                        "/var/lib/dkms/mok.key",
+            let already_mok_signed = signer_mode == limine::SignerMode::ShimMok
+                && sysroot.path(SBVERIFY_BIN).is_file()
+                && runner
+                    .run(&sanitize_cmd(Cmd::new(SBVERIFY_BIN).args([
                         "--cert",
                         "/var/lib/dkms/mok.pem",
-                        "--output",
-                        fin_s.as_str(),
                         raw_s.as_str(),
-                    ])
+                    ])))
+                    .is_ok_and(|out| out.success());
+            if already_mok_signed {
+                fs::rename(&staged_k_raw, &staged_k_final)
+                    .map_err(|e| format!("rename already-MOK-signed staged kernel: {e}"))?;
+            } else {
+                let sign_cmd = match signer_mode {
+                    limine::SignerMode::Sbctl => {
+                        let sbctl = resolve_sbctl_bin(sysroot)
+                            .unwrap_or_else(|| limine::SBCTL_BIN.to_owned());
+                        let argv_check = ["sbctl", "sign", "-o", fin_s.as_str(), raw_s.as_str()];
+                        limine::reject_forbidden_signer_argv(&argv_check)
+                            .map_err(|e| e.to_string())?;
+                        Cmd::new(sbctl).args(["sign", "-o", fin_s.as_str(), raw_s.as_str()])
+                    }
+                    limine::SignerMode::ShimMok => {
+                        let argv_check = ["sbsign", "--output", fin_s.as_str(), raw_s.as_str()];
+                        limine::reject_forbidden_signer_argv(&argv_check)
+                            .map_err(|e| e.to_string())?;
+                        Cmd::new(helper_dispatch::SBSIGN_BIN).args([
+                            "--key",
+                            "/var/lib/dkms/mok.key",
+                            "--cert",
+                            "/var/lib/dkms/mok.pem",
+                            "--output",
+                            fin_s.as_str(),
+                            raw_s.as_str(),
+                        ])
+                    }
+                    limine::SignerMode::Unsigned => unreachable!(),
+                };
+                run_sanitized_step(
+                    runner,
+                    sign_cmd,
+                    StepId(*step_idx),
+                    Step::Apt { packages: 0 },
+                    sink,
+                )?;
+                *step_idx += 1;
+                steps_done += 1;
+                if is_isolated_sysroot && !staged_k_final.is_file() {
+                    let _ = fs::copy(&staged_k_raw, &staged_k_final);
                 }
-                limine::SignerMode::Unsigned => unreachable!(),
-            };
-            run_sanitized_step(
-                runner,
-                sign_cmd,
-                StepId(*step_idx),
-                Step::Apt { packages: 0 },
-                sink,
-            )?;
-            *step_idx += 1;
-            steps_done += 1;
-            if is_isolated_sysroot && !staged_k_final.is_file() {
-                let _ = fs::copy(&staged_k_raw, &staged_k_final);
+                let _ = fs::remove_file(&staged_k_raw);
             }
-            let _ = fs::remove_file(&staged_k_raw);
 
             run_sanitized_step(
                 runner,
@@ -5851,7 +6413,7 @@ fn execute_sdboot_sync_commit(
             managed_entries.insert(entry_name, content);
         } else if eac_rels.contains(rel) {
             // Copy untouched EAC kernel + initrd into ESP/<machine-id>/linux-cachyos-eac/{vmlinuz,initramfs} (never re-sign!).
-            let src_vmlinuz = host_boot.join(format!("vmlinuz-{rel}"));
+            let src_vmlinuz = eac::pristine_eac_vmlinuz_source(sysroot, rel);
             let src_initrd = host_boot.join(format!("initrd.img-{rel}"));
             let eac_esp_dir = sysroot.path(esp_root.join(&machine_id).join("linux-cachyos-eac"));
             fs::create_dir_all(&eac_esp_dir)
@@ -5860,7 +6422,16 @@ fn execute_sdboot_sync_commit(
                 .map_err(|e| format!("read {}: {e}", src_vmlinuz.display()))?;
             let initrd_bytes = fs::read(&src_initrd)
                 .map_err(|e| format!("read {}: {e}", src_initrd.display()))?;
-            write_atomic_file_0644(&eac_esp_dir, &eac_esp_dir.join("vmlinuz"), &vmlinuz_bytes)?;
+            let dest_vmlinuz = eac_esp_dir.join("vmlinuz");
+            write_atomic_file_0644(&eac_esp_dir, &dest_vmlinuz, &vmlinuz_bytes)?;
+            let ca_cert = sysroot.path(eac::EAC_CA_CERT_PATH);
+            if sysroot.path(SBVERIFY_BIN).is_file()
+                && ca_cert.is_file()
+                && let Err(msg) = eac::verify_pristine_eac_vmlinuz(runner, &dest_vmlinuz, &ca_cert)
+            {
+                let _ = fs::remove_file(&dest_vmlinuz);
+                return Err(msg);
+            }
             write_atomic_file_0644(&eac_esp_dir, &eac_esp_dir.join("initramfs"), &initrd_bytes)?;
 
             let entry_name = format!("norse-eac-{rel}.conf");
@@ -6824,11 +7395,12 @@ fn execute_system_tweak(
         done += 1;
     }
 
+    let is_systemd = debian_update_core::distro::effective_systemd(sysroot);
     let mut reload_cmds: Vec<Cmd> = Vec::new();
     match tweak {
         TweakId::FileLimits | TweakId::ShaderDiskCache | TweakId::PipewireQuantum => {}
         TweakId::TransparentHugepages => {
-            if apply {
+            if apply && is_systemd {
                 reload_cmds.push(
                     Cmd::new("/usr/bin/systemd-tmpfiles").args(["--create", spec.target_path]),
                 );
@@ -6847,7 +7419,9 @@ fn execute_system_tweak(
             reload_cmds.push(Cmd::new("/usr/bin/udevadm").args(["trigger"]));
         }
         TweakId::FastBootShutdown => {
-            reload_cmds.push(Cmd::new(helper_dispatch::SYSTEMCTL_BIN).args(["daemon-reexec"]));
+            if is_systemd {
+                reload_cmds.push(Cmd::new(helper_dispatch::SYSTEMCTL_BIN).args(["daemon-reexec"]));
+            }
         }
     }
 
@@ -6945,6 +7519,249 @@ fn execute_refind_rollback_grub(
     }
 }
 
+/// Executes `install-held-safe` (`HelperVerb::InstallHeldSafe`) with fail-closed lock-held
+/// re-simulation immediately before dpkg execution:
+/// 1. Acquires non-blocking `File::try_lock()` on `<sysroot>/var/lib/dpkg/lock-frontend` when present.
+/// 2. Checks `dpkg::interrupted`, `apt::held`, and runs a fresh non-locking `apt-get -s` simulation.
+/// 3. Enforces `removals == 0`, zero downgrades, zero holds, zero foreign origins, and exact
+///    [`update_order::OrderDigest`] match (`PlanDrifted` abort on any mismatch).
+/// 4. Drops the frontend lock and runs `apt-get` with `--no-remove`,
+///    `-o APT::Get::Remove=false`, `-o APT::Get::Allow-Downgrades=false`, and
+///    `-o APT::Get::Allow-Change-Held-Packages=false`.
+/// 5. Restores `apt-mark auto` on packages that were auto-installed prior to the run.
+fn execute_install_held_safe(
+    order_digest: &str,
+    with_upgrade: bool,
+    packages: &[String],
+    include_flatpak: bool,
+    include_snap: bool,
+    sysroot: &SysRoot,
+    runner: &dyn CommandRunner,
+    sink: &mut RecordingSink,
+) -> RunResult {
+    use debian_update_core::apt::AptCheck;
+    use debian_update_core::distro::{self, DistroKind, DistroProfile};
+    use debian_update_core::dpkg;
+    use debian_update_core::plan::PlanFingerprint;
+    use debian_update_core::update_order::{
+        OrderDigest, OrderExecutionMode, compute_preserve_auto_marks, simulate_install_held_safe,
+        simulate_joint_upgrade, validate_zero_removal_simulation,
+    };
+
+    // 1. Acquire non-blocking frontend lock if present on sysroot to eliminate TOCTOU drift.
+    let lock_path = sysroot.path("/var/lib/dpkg/lock-frontend");
+    let frontend_lock = if lock_path.is_file() {
+        let file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+            Ok(f) => f,
+            Err(err) => {
+                return finish_error(
+                    sink,
+                    0,
+                    format!("Cannot open /var/lib/dpkg/lock-frontend: {err}"),
+                );
+            }
+        };
+        if let Err(err) = file.try_lock() {
+            return finish_error(
+                sink,
+                0,
+                format!(
+                    "Package manager lock /var/lib/dpkg/lock-frontend is busy ({err}); aborting safely with zero changes."
+                ),
+            );
+        }
+        Some(file)
+    } else {
+        None
+    };
+
+    if dpkg::interrupted(sysroot).unwrap_or(false) {
+        drop(frontend_lock);
+        return finish_error(
+            sink,
+            0,
+            "An interrupted dpkg run was detected; repair packages before installing held-back packages."
+                .to_owned(),
+        );
+    }
+
+    let distro_kind = if sysroot.base() == Path::new("/") || distro::has_os_identity(sysroot) {
+        DistroProfile::detect(sysroot).kind
+    } else {
+        DistroKind::Debian
+    };
+
+    let held_pkgs = match apt::held(runner) {
+        Ok(h) => h,
+        Err(err) => {
+            drop(frontend_lock);
+            return finish_error(
+                sink,
+                0,
+                format!("Could not verify apt-mark showhold before execution: {err}"),
+            );
+        }
+    };
+    let manual_pkgs = apt::manual_packages(runner).unwrap_or_default();
+
+    let sim = match if with_upgrade {
+        simulate_joint_upgrade(runner, packages)
+    } else {
+        simulate_install_held_safe(runner, packages)
+    } {
+        AptCheck::Ok(s) => s,
+        AptCheck::Failed(msg) | AptCheck::Unknown(msg) => {
+            drop(frontend_lock);
+            return finish_error(
+                sink,
+                0,
+                format!("Re-simulation failed under dpkg lock: {msg}"),
+            );
+        }
+    };
+
+    if let Err(abort) =
+        validate_zero_removal_simulation(&sim, None, packages, &held_pkgs, distro_kind)
+    {
+        drop(frontend_lock);
+        return finish_error(sink, 0, abort.to_string());
+    }
+
+    let mode = if with_upgrade {
+        OrderExecutionMode::UpgradeWithSafeHeld
+    } else {
+        OrderExecutionMode::InstallHeldSafeOnly
+    };
+    let sim_fp = PlanFingerprint::from_simulation(&sim);
+    let actual_digest = OrderDigest::compute(distro_kind, mode, &sim_fp, packages);
+    if actual_digest.as_str() != order_digest {
+        drop(frontend_lock);
+        sink.event(&Event::Warning {
+            step: None,
+            warning: Warning::PlanChanged,
+        });
+        return finish_error(
+            sink,
+            0,
+            format!(
+                "The plan changed since you looked. Look again. (expected {order_digest}, got {})",
+                actual_digest.as_str()
+            ),
+        );
+    }
+
+    let preserve_auto = compute_preserve_auto_marks(packages, &manual_pkgs);
+
+    // Drop the frontend lock immediately before spawning `apt-get` (which acquires it itself and
+    // enforces hard `--no-remove` / `Allow-Downgrades=false` / `Allow-Change-Held-Packages=false`).
+    drop(frontend_lock);
+
+    let mut apt_cmd = Cmd::new(apt::APT_GET).args([
+        "-o",
+        "Dpkg::Options::=--force-confdef",
+        "-o",
+        "Dpkg::Options::=--force-confold",
+        "-o",
+        "APT::Get::Remove=false",
+        "-o",
+        "APT::Get::Allow-Downgrades=false",
+        "-o",
+        "APT::Get::Allow-Change-Held-Packages=false",
+    ]);
+    apt_cmd = if with_upgrade {
+        apt_cmd.args(["upgrade", "--with-new-pkgs", "--no-remove", "-y", "--"])
+    } else {
+        apt_cmd.args(["install", "--no-remove", "-y", "--"])
+    };
+    apt_cmd = apt_cmd
+        .args(packages.iter().cloned())
+        .env("DEBIAN_FRONTEND", "noninteractive");
+
+    let mut done = 0usize;
+    let mut step_idx = 1u32;
+    let apt_pkg_count = sim.changes.len().max(packages.len());
+    if let Err(err) = run_sanitized_step(
+        runner,
+        apt_cmd,
+        StepId(step_idx),
+        Step::Apt {
+            packages: apt_pkg_count,
+        },
+        sink,
+    ) {
+        return finish_error(sink, done, err);
+    }
+    step_idx += 1;
+    done += 1;
+
+    if !preserve_auto.is_empty() {
+        let mark_cmd = Cmd::new(apt::APT_MARK)
+            .args(["auto", "--"])
+            .args(preserve_auto.iter().cloned());
+        if let Err(err) = run_sanitized_step(
+            runner,
+            mark_cmd,
+            StepId(step_idx),
+            Step::Apt { packages: 0 },
+            sink,
+        ) {
+            return finish_error(sink, done, err);
+        }
+        step_idx += 1;
+        done += 1;
+    }
+
+    if include_flatpak && sysroot.path(flatpak::FLATPAK).is_file() {
+        let flatpak_cmd = Cmd::new(flatpak::FLATPAK)
+            .args(["update", "--system", "--noninteractive", "-y"])
+            .timeout(flatpak::MUTATE_TIMEOUT);
+        if let Err(err) = run_sanitized_step(
+            runner,
+            flatpak_cmd,
+            StepId(step_idx),
+            Step::Flatpak {
+                refname: "system".to_owned(),
+            },
+            sink,
+        ) {
+            return finish_error(sink, done, err);
+        }
+        step_idx += 1;
+        done += 1;
+    }
+
+    if include_snap
+        && !snap::is_nosnap_pinned(sysroot)
+        && sysroot.path(snap::SNAP).is_file()
+    {
+        let snap_cmd = Cmd::new(snap::SNAP).arg("refresh");
+        if let Err(err) = run_sanitized_step(
+            runner,
+            snap_cmd,
+            StepId(step_idx),
+            Step::Snap {
+                name: "all".to_owned(),
+            },
+            sink,
+        ) {
+            return finish_error(sink, done, err);
+        }
+        done += 1;
+    }
+
+    sink.event(&Event::RunFinished(Summary {
+        end: End::Completed,
+        done,
+        failed: 0,
+        skipped: 0,
+    }));
+    RunResult {
+        exit_code: EXIT_OK,
+        stdout: helper_dispatch::format_jsonl_stream(&sink.events),
+        stderr: String::new(),
+    }
+}
+
 fn execute_open_request(
     req: &HelperRequest,
     sysroot: &SysRoot,
@@ -6959,6 +7776,11 @@ fn execute_open_request(
             step: None,
             note: Note::DrillOpen,
         });
+    }
+
+    // Stage 2 fail-closed two-way distro isolation gate before ANY privileged mutation or script write.
+    if let Err(reason) = helper_dispatch::enforce_distro_shield(req, sysroot) {
+        return finish_error(&mut sink, 0, reason);
     }
 
     // Special-cased verbs with anti-TOCTOU file verification and multi-stage hooks.
@@ -6977,7 +7799,10 @@ fn execute_open_request(
         );
     }
 
-    if let HelperRequest::InstallLocalDeb { deb_path, sha256 } = req {
+    if let HelperRequest::InstallLocalDeb {
+        deb_path, sha256, ..
+    } = req
+    {
         let mut allowed_uids = vec![config.expected_uid];
         if config.expected_uid == 0
             && let Some(caller_uid) = pkexec_caller_uid()
@@ -7005,6 +7830,12 @@ fn execute_open_request(
             .as_ref()
             .map(|(_, file_path)| file_path.as_path())
             .unwrap_or(deb_path.as_path());
+        if let Err(reason) = helper_dispatch::validate_local_deb_for_distro(install_target, sysroot, runner) {
+            if let Some((stage_dir, _)) = staged_copy {
+                let _ = fs::remove_dir_all(stage_dir);
+            }
+            return finish_error(&mut sink, 0, reason);
+        }
         let deb_str = install_target.to_string_lossy().into_owned();
         let cmd = Cmd::new(apt::APT_GET)
             .args(["install", "-y", "--", deb_str.as_str()])
@@ -7206,6 +8037,27 @@ fn execute_open_request(
         return execute_refind_rollback_grub(sysroot, runner, &mut sink);
     }
 
+    if let HelperRequest::InstallHeldSafe {
+        order_digest,
+        with_upgrade,
+        packages,
+        include_flatpak,
+        include_snap,
+        ..
+    } = req
+    {
+        return execute_install_held_safe(
+            order_digest,
+            *with_upgrade,
+            packages,
+            *include_flatpak,
+            *include_snap,
+            sysroot,
+            runner,
+            &mut sink,
+        );
+    }
+
     // Enforce all domain safety preconditions (plan drift, desktop veto, sensitive conffiles,
     // unmanaged tweak/firewall conflicts, running kernel guard, NVIDIA .run leftovers).
     let ctx = HelperContext {
@@ -7285,7 +8137,15 @@ fn execute_open_request(
     };
 
     if matches!(req, HelperRequest::ApplyPlan { .. }) {
-        sync_grub_kernel_priority(sysroot);
+        let has_cachyos_kernel = kernel::installed(sysroot).unwrap_or_default().iter().any(|k| {
+            matches!(
+                cachyos::classify_kernel(k),
+                cachyos::KernelKind::CachyOs(_)
+            )
+        });
+        if has_cachyos_kernel {
+            sync_grub_kernel_priority(sysroot);
+        }
     }
 
     let mut done = 0usize;
@@ -7322,6 +8182,146 @@ fn execute_open_request(
     }
 }
 
+/// Returns `true` for package-mutating helper verbs whose package deltas should be recorded into
+/// `/var/lib/debian-update/transactions.jsonl`.
+pub(crate) fn should_record_txlog(verb: HelperVerb) -> bool {
+    matches!(
+        verb,
+        HelperVerb::ApplyPlan
+            | HelperVerb::InstallHeldSafe
+            | HelperVerb::Install
+            | HelperVerb::Remove
+            | HelperVerb::ApplyCachyosBundle
+            | HelperVerb::InstallLocalDeb
+            | HelperVerb::KernelInstall
+            | HelperVerb::KernelRemove
+            | HelperVerb::Repair
+            | HelperVerb::NvidiaApply
+    )
+}
+
+fn describe_helper_request(req: &HelperRequest) -> String {
+    let suffix = |flatpak: bool, snap: bool| -> &'static str {
+        match (flatpak, snap) {
+            (true, true) => " + flatpak + snap",
+            (true, false) => " + flatpak",
+            (false, true) => " + snap",
+            (false, false) => "",
+        }
+    };
+    match req {
+        HelperRequest::ApplyPlan {
+            include_flatpak,
+            include_snap,
+            ..
+        } => format!(
+            "debian-update-helper apply-plan{}",
+            suffix(*include_flatpak, *include_snap)
+        ),
+        HelperRequest::InstallHeldSafe {
+            with_upgrade: true,
+            packages,
+            include_flatpak,
+            include_snap,
+            ..
+        } => format!(
+            "debian-update-helper install-held-safe --with-upgrade ({}){}",
+            packages.join(", "),
+            suffix(*include_flatpak, *include_snap)
+        ),
+        HelperRequest::InstallHeldSafe {
+            with_upgrade: false,
+            packages,
+            include_flatpak,
+            include_snap,
+            ..
+        } => format!(
+            "debian-update-helper install-held-safe ({}){}",
+            packages.join(", "),
+            suffix(*include_flatpak, *include_snap)
+        ),
+        HelperRequest::Install { packages, .. } => {
+            format!("debian-update-helper install ({})", packages.join(", "))
+        }
+        HelperRequest::Remove { packages, .. } => {
+            format!("debian-update-helper remove ({})", packages.join(", "))
+        }
+        HelperRequest::ApplyCachyosBundle { .. } => {
+            "debian-update-helper apply-cachyos-bundle".to_owned()
+        }
+        HelperRequest::InstallLocalDeb { deb_path, .. } => {
+            let name = deb_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("local.deb");
+            format!("debian-update-helper install-local-deb ({name})")
+        }
+        other => format!("debian-update-helper {}", other.verb().as_str()),
+    }
+}
+
+/// Best-effort transaction recorder: diffs `dpkg::installed` before and after a live mutating
+/// helper run and appends a world-readable record to `<sysroot>/var/lib/debian-update/transactions.jsonl`.
+///
+/// Never fails a completed APT run if recording fails (logs a clean warning to stderr only).
+fn record_helper_transaction(
+    req: &HelperRequest,
+    sysroot: &SysRoot,
+    runner: &dyn CommandRunner,
+    before: &[dpkg::Package],
+    started_utc: &str,
+    result: &RunResult,
+) {
+    let Ok(after) = dpkg::installed(runner) else {
+        return;
+    };
+    let deltas = txlog::diff_installed_packages(before, &after);
+    let unified_non_apt_ok = result.exit_code == EXIT_OK
+        && matches!(
+            req,
+            HelperRequest::ApplyPlan {
+                include_flatpak: true,
+                ..
+            } | HelperRequest::ApplyPlan {
+                include_snap: true,
+                ..
+            } | HelperRequest::InstallHeldSafe {
+                include_flatpak: true,
+                ..
+            } | HelperRequest::InstallHeldSafe {
+                include_snap: true,
+                ..
+            }
+        );
+    if deltas.is_empty() && !unified_non_apt_ok {
+        return;
+    }
+
+    let finished_utc = Some(txlog::now_utc_iso());
+    let status = if result.exit_code == EXIT_OK {
+        txlog::TxStatus::Succeeded
+    } else {
+        txlog::TxStatus::Failed
+    };
+    let compact_ts: String = started_utc
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let rec = txlog::TransactionRecord {
+        id: format!("tx-{compact_ts}-{}", req.verb().as_str()),
+        started_utc: started_utc.to_owned(),
+        finished_utc,
+        status,
+        snapshot_note: describe_helper_request(req),
+        deltas,
+    };
+
+    let tx_dir = sysroot.path("/var/lib/debian-update");
+    if let Err(err) = txlog::append_shared_record(&tx_dir, &rec) {
+        eprintln!("{BIN_NAME}: warning: could not record transaction history: {err}");
+    }
+}
+
 /// Returns `true` for mutating helper verbs whose completion changes package, kernel, driver, or
 /// reboot state and should immediately refresh `/var/cache/debian-update/status.json` so the tray
 /// icon never shows stale counts (zero split-brain between GUI and tray).
@@ -7329,6 +8329,7 @@ pub(crate) fn should_refresh_tray_status(verb: HelperVerb) -> bool {
     matches!(
         verb,
         HelperVerb::ApplyPlan
+            | HelperVerb::InstallHeldSafe
             | HelperVerb::ApplyCachyosBundle
             | HelperVerb::Install
             | HelperVerb::Remove
@@ -7352,7 +8353,10 @@ pub(crate) fn should_refresh_tray_status(verb: HelperVerb) -> bool {
 /// `/var/cache/debian-update/status.json` updates immediately for `debian-update-tray`'s inotify
 /// watcher. Never runs against test `--root` sysroots or pollutes JSONL stdout.
 fn trigger_status_refresh_if_real_root(sysroot: &SysRoot) {
-    if cfg!(test) || sysroot.base() != Path::new("/") {
+    if cfg!(test)
+        || sysroot.base() != Path::new("/")
+        || !debian_update_core::distro::effective_systemd(sysroot)
+    {
         return;
     }
     let _ = Command::new(helper_dispatch::SYSTEMCTL_BIN)
@@ -7437,7 +8441,22 @@ pub fn run_with_config(
             });
 
             if !dry_run && gate.open {
+                let record_tx = should_record_txlog(verb);
+                let tx_started_utc = record_tx.then(txlog::now_utc_iso);
+                let before_pkgs = if record_tx {
+                    dpkg::installed(runner).ok()
+                } else {
+                    None
+                };
+
                 let result = execute_open_request(&req, &sysroot, runner, config, gate.by_drill);
+
+                if let (Some(before), Some(started)) =
+                    (before_pkgs.as_deref(), tx_started_utc.as_deref())
+                {
+                    record_helper_transaction(&req, &sysroot, runner, before, started, &result);
+                }
+
                 // Refresh tray/GUI status after every mutating execution — even if a late
                 // post-APT step failed — so `/var/cache/debian-update/status.json` never stays
                 // stale after package state changed.
@@ -8812,7 +9831,7 @@ mod tests {
 
     #[test]
     fn help_and_version_render_all_29_verbs() {
-        assert_eq!(HelperVerb::ALL.len(), 47);
+        assert_eq!(HelperVerb::ALL.len(), 48);
         let help = render_help();
         for verb in HelperVerb::ALL {
             assert!(
@@ -9225,6 +10244,115 @@ mod tests {
     }
 
     #[test]
+    fn apt_download_size_and_speed_parsers_handle_units_and_invalid_lines() {
+        assert_eq!(
+            parse_apt_get_size_bytes(
+                "Get:12 http://deb.debian.org/debian sid/main amd64 foo amd64 1.0 [842 B]"
+            ),
+            Some(842)
+        );
+        assert_eq!(
+            parse_apt_get_size_bytes(
+                "Get:13 http://deb.debian.org/debian sid/main amd64 bar amd64 1.0 [45.2 kB]"
+            ),
+            Some(45_200)
+        );
+        assert_eq!(
+            parse_apt_get_size_bytes(
+                "Get:14 http://deb.debian.org/debian sid/main amd64 baz amd64 1.0 [12.4 MB]"
+            ),
+            Some(12_400_000)
+        );
+        assert_eq!(
+            parse_apt_get_size_bytes(
+                "Get:15 http://deb.debian.org/debian sid/main amd64 qux amd64 1.0 [2 GB]"
+            ),
+            Some(2_000_000_000)
+        );
+        assert_eq!(
+            parse_apt_get_size_bytes(
+                "Get:16 http://deb.debian.org/debian sid/main amd64 kib amd64 1.0 [4 KiB]"
+            ),
+            Some(4_096)
+        );
+        assert_eq!(
+            parse_apt_get_size_bytes(
+                "Get:17 http://deb.debian.org/debian sid/main amd64 mib amd64 1.0 [1.5 MiB]"
+            ),
+            Some(1_572_864)
+        );
+        assert_eq!(
+            parse_apt_get_size_bytes(
+                "Get:18 http://deb.debian.org/debian sid/main amd64 gib amd64 1.0 [1 GiB]"
+            ),
+            Some(1_073_741_824)
+        );
+        assert_eq!(
+            parse_apt_get_size_bytes(
+                "Get:19 https://pkg.noctalia.dev/deb/trixie/noctalia_5.6.0-1_amd64.deb [12.4 MB]"
+            ),
+            Some(12_400_000)
+        );
+        assert_eq!(
+            parse_apt_get_size_bytes(
+                "Get:20 ftp://ftp.debian.org/debian/pool/main/f/foo/foo_1.0_amd64.deb [2 kB]"
+            ),
+            Some(2_000)
+        );
+        assert_eq!(
+            parse_apt_get_size_bytes(
+                "Get:1 /tmp/noctalia-stage/foo.deb foo amd64 5.6.0-1 [12.4 MB]"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_apt_get_size_bytes(
+                "Get:1 /var/cache/apt/archives/foo_1.0_amd64.deb [12.4 MB]"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_apt_get_size_bytes(
+                "Get:1 file:/tmp/noctalia-stage/foo.deb foo amd64 5.6.0-1 [12.4 MB]"
+            ),
+            None
+        );
+        assert_eq!(parse_apt_get_size_bytes("Hit:1 http://deb.debian.org InRelease"), None);
+        assert_eq!(parse_apt_get_size_bytes("Get:1 http://x [invalid]"), None);
+        assert_eq!(parse_apt_get_size_bytes("Get:1 http://x [12 PB]"), None);
+
+        assert_eq!(
+            parse_apt_fetched_speed_bps("Fetched 42.8 MB in 1s (42.8 MB/s)"),
+            Some(42_800_000)
+        );
+        assert_eq!(
+            parse_apt_fetched_speed_bps("Fetched 850 kB in 1s (850 kB/s)"),
+            Some(850_000)
+        );
+        assert_eq!(
+            parse_apt_fetched_speed_bps("Fetched 2.50 GB in 2s (1.25 GB/s)"),
+            Some(1_250_000_000)
+        );
+        assert_eq!(
+            parse_apt_fetched_speed_bps("Fetched 512 B in 0s (512 B/s)"),
+            Some(512)
+        );
+        assert_eq!(
+            parse_apt_fetched_speed_bps("Fetched 1.5 MiB in 1s (1.5 MiB/s)"),
+            Some(1_572_864)
+        );
+        assert_eq!(parse_apt_fetched_speed_bps("Fetched 10 MB in 1s"), None);
+        assert_eq!(
+            parse_apt_fetched_speed_bps("Get:1 http://x (42.8 MB/s)"),
+            None
+        );
+        assert_eq!(
+            parse_apt_fetched_speed_bps("Fetched 10 MB in 1s (fast)"),
+            None
+        );
+    }
+
+    #[test]
     fn startup_env_scrubbing_preserves_only_allowlist_and_pkexec_uid() {
         let dirty = vec![
             (OsString::from("PATH"), OsString::from("/tmp/evil:/usr/bin")),
@@ -9462,6 +10590,183 @@ Boot0006* Debian CachyOS EAC\tHD(8,GPT,d6bc1b31-77e8-4808-92dc-cdeac0e8cb80,0x38
             .find(|argv| argv.iter().any(|a| a == "--bootnext"))
             .expect("must call efibootmgr --bootnext");
         assert_eq!(bootnext_call[3], "0006");
+    }
+
+    #[test]
+    fn stage_nonsystemd_eac_adapter_stages_scripts_libelogind_symlink_and_registers_service() {
+        let td = TestDir::new("eac-nonsystemd-stage");
+        let sysroot = SysRoot::at(td.path());
+        fs::create_dir_all(sysroot.path("/sys/firmware/efi")).expect("mkdir efi");
+        fs::create_dir_all(sysroot.path("/boot/efi/EFI/debian")).expect("mkdir debian efi");
+        fs::write(sysroot.path("/boot/efi/EFI/debian/grubx64.efi"), b"MZ").expect("grub");
+        fs::create_dir_all(sysroot.path("/usr/lib/x86_64-linux-gnu")).expect("mkdir lib");
+        fs::write(
+            sysroot.path("/usr/lib/x86_64-linux-gnu/libelogind.so.0"),
+            b"ELF",
+        )
+        .expect("libelogind");
+
+        let probe_runner = QueueRunner::new(vec![]);
+        let snap = eac::probe_eac_readiness(&sysroot, &probe_runner);
+        assert_eq!(snap.init_runtime, eac::EacInitRuntime::NonSystemdNeedsAdapter);
+
+        let runner = QueueRunner::new(vec![
+            QueueRunner::ok_stdout(""),
+            QueueRunner::ok_stdout(""),
+        ]);
+        let mut sink = RecordingSink::new();
+        let mut step_idx = 1u32;
+        let done = stage_nonsystemd_eac_adapter(&sysroot, &runner, &snap, &mut sink, &mut step_idx)
+            .expect("stage adapter");
+        assert_eq!(done, 2);
+
+        for rel in [
+            eac::NORSE_EAC_ACTIVATE_PATH,
+            eac::NORSE_EAC_SYSTEMCTL_PATH,
+            eac::NORSE_EAC_SYSTEMD_RUN_PATH,
+            eac::NORSE_EAC_SYSVINIT_PATH,
+        ] {
+            let p = sysroot.path(rel);
+            assert!(p.is_file(), "expected staged file {rel}");
+            let mode = fs::symlink_metadata(&p).expect("meta").mode() & 0o777;
+            assert_eq!(mode, 0o755, "expected 0755 on {rel}");
+        }
+
+        // Private libsystemd.so.0 symlink created -> /usr/lib/x86_64-linux-gnu/libelogind.so.0
+        let sym = sysroot.path(eac::NORSE_EAC_LIBSYSTEMD_SYMLINK_PATH);
+        assert_eq!(
+            fs::read_link(&sym).expect("read_link"),
+            PathBuf::from("/usr/lib/x86_64-linux-gnu/libelogind.so.0")
+        );
+
+        let calls = runner.recorded_argv();
+        assert_eq!(
+            calls[0],
+            vec![
+                helper_dispatch::UPDATE_RC_D_BIN.to_owned(),
+                "norse-eac-service".to_owned(),
+                "defaults".to_owned(),
+            ]
+        );
+        assert_eq!(
+            calls[1],
+            vec![
+                helper_dispatch::SERVICE_BIN.to_owned(),
+                "norse-eac-service".to_owned(),
+                "start".to_owned(),
+            ]
+        );
+
+        // When system libsystemd.so.0 IS present, private symlink must be removed/absent.
+        fs::write(
+            sysroot.path("/usr/lib/x86_64-linux-gnu/libsystemd.so.0"),
+            b"ELF",
+        )
+        .expect("libsystemd");
+        let runner2 = QueueRunner::new(vec![
+            QueueRunner::ok_stdout(""),
+            QueueRunner::ok_stdout(""),
+        ]);
+        let _ = stage_nonsystemd_eac_adapter(&sysroot, &runner2, &snap, &mut sink, &mut step_idx)
+            .expect("re-stage with system libsystemd");
+        assert!(fs::symlink_metadata(&sym).is_err());
+
+        // Refuses on systemd host.
+        fs::create_dir_all(sysroot.path("/run/systemd/system")).expect("mkdir systemd");
+        let runner3 = QueueRunner::new(vec![]);
+        assert!(
+            stage_nonsystemd_eac_adapter(&sysroot, &runner3, &snap, &mut sink, &mut step_idx)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn execute_eac_boot_next_clears_bootnext_when_reboot_fails_on_nonsystemd() {
+        let td = TestDir::new("eac-bootnext-reboot-fail");
+        let sysroot = SysRoot::at(td.path());
+        fs::create_dir_all(sysroot.path("/sys/firmware/efi")).expect("mkdir efi");
+        fs::create_dir_all(sysroot.path("/usr/bin")).expect("mkdir usr/bin");
+        fs::write(sysroot.path(helper_dispatch::USR_LOGINCTL_BIN), b"elf").expect("loginctl");
+
+        let efiboot_v = "\
+BootCurrent: 0003
+BootOrder: 0003,0006
+Boot0003* debian\tHD(8,GPT,d6bc1b31-77e8-4808-92dc-cdeac0e8cb80,0x1,0x2)/File(\\EFI\\debian\\shimx64.efi)
+Boot0006* Debian CachyOS EAC\tHD(8,GPT,d6bc1b31-77e8-4808-92dc-cdeac0e8cb80,0x1,0x2)/File(\\EFI\\cachyos-eac\\systemd-bootx64.efi)
+";
+        let runner = QueueRunner::new(vec![
+            QueueRunner::ok_stdout("/dev/nvme1n1p8\n"),
+            QueueRunner::ok_stdout("nvme1n1 8 d6bc1b31-77e8-4808-92dc-cdeac0e8cb80\n"),
+            QueueRunner::ok_stdout(efiboot_v),
+            QueueRunner::ok_stdout(""), // efibootmgr --quiet --bootnext 0006
+            debian_update_core::runner::Output {
+                code: Some(1),
+                stdout: Vec::new(),
+                stderr: b"Operation inhibited\n".to_vec(),
+                timed_out: false,
+            }, // loginctl reboot fails
+            QueueRunner::ok_stdout(""), // efibootmgr --quiet --delete-bootnext
+        ]);
+
+        let mut sink = RecordingSink::new();
+        let res = execute_eac_boot_next(true, &sysroot, &runner, &mut sink);
+        assert_ne!(res.exit_code, EXIT_OK);
+
+        let calls = runner.recorded_argv();
+        assert!(calls.iter().any(|argv| {
+            argv == &vec![
+                helper_dispatch::USR_LOGINCTL_BIN.to_owned(),
+                "reboot".to_owned(),
+            ]
+        }));
+        assert!(calls.iter().any(|argv| {
+            argv == &vec![
+                helper_dispatch::EFIBOOTMGR_BIN.to_owned(),
+                "--quiet".to_owned(),
+                "--delete-bootnext".to_owned(),
+            ]
+        }));
+    }
+
+    #[test]
+    fn execute_eac_rollback_stops_and_removes_nonsystemd_eac_adapter() {
+        let td = TestDir::new("eac-rollback-nonsystemd");
+        let sysroot = SysRoot::at(td.path());
+        fs::create_dir_all(sysroot.path(eac::NORSE_EAC_BIN_DIR)).expect("mkdir bin");
+        fs::create_dir_all(sysroot.path("/etc/init.d")).expect("mkdir init.d");
+        fs::write(sysroot.path(eac::NORSE_EAC_ACTIVATE_PATH), b"#!/usr/bin/python3 -I\n")
+            .expect("activate");
+        fs::write(sysroot.path(eac::NORSE_EAC_SYSVINIT_PATH), b"#!/bin/sh\n").expect("init.d");
+
+        let runner = QueueRunner::new(vec![
+            QueueRunner::ok_stdout(""), // service norse-eac-service stop
+            QueueRunner::ok_stdout(""), // update-rc.d -f norse-eac-service remove
+            QueueRunner::ok_stdout(""), // findmnt
+            QueueRunner::ok_stdout(""), // efibootmgr -v
+            QueueRunner::ok_stdout(""), // dpkg-query
+        ]);
+        let mut sink = RecordingSink::new();
+        let res = execute_eac_rollback(false, &sysroot, &runner, &mut sink);
+        assert_eq!(res.exit_code, EXIT_OK);
+        assert!(!sysroot.path(eac::NORSE_EAC_SYSVINIT_PATH).exists());
+        assert!(!sysroot.path(eac::NORSE_EAC_LIBEXEC_DIR).exists());
+
+        let calls = runner.recorded_argv();
+        assert!(calls.iter().any(|argv| {
+            argv == &vec![
+                helper_dispatch::SERVICE_BIN.to_owned(),
+                "norse-eac-service".to_owned(),
+                "stop".to_owned(),
+            ]
+        }));
+        assert!(calls.iter().any(|argv| {
+            argv == &vec![
+                helper_dispatch::UPDATE_RC_D_BIN.to_owned(),
+                "-f".to_owned(),
+                "norse-eac-service".to_owned(),
+                "remove".to_owned(),
+            ]
+        }));
     }
 
     #[test]
@@ -10037,5 +11342,761 @@ Boot0006* Debian CachyOS EAC\tHD(8,GPT,d6bc1b31-77e8-4808-92dc-cdeac0e8cb80,0x38
                 grub_version: "2.16-1".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn install_held_safe_verifies_digest_lock_removals_and_restores_auto_marks() {
+        use debian_update_core::distro::DistroKind;
+        use debian_update_core::plan::PlanFingerprint;
+        use debian_update_core::update_order::{OrderDigest, OrderExecutionMode};
+
+        let td = TestDir::new("install-held-safe");
+        let sysroot = SysRoot::at(td.path());
+        fs::create_dir_all(sysroot.path("/etc/default")).expect("mkdir etc/default");
+        fs::create_dir_all(sysroot.path("/run/systemd/system")).expect("mkdir systemd");
+        fs::write(
+            sysroot.path("/etc/os-release"),
+            "ID=debian\nVERSION_CODENAME=sid\nPRETTY_NAME=\"Debian Sid\"\n",
+        )
+        .expect("os-release");
+        fs::create_dir_all(sysroot.path("/var/lib/dpkg")).expect("mkdir dpkg");
+        let lock_path = sysroot.path("/var/lib/dpkg/lock-frontend");
+        fs::write(&lock_path, b"").expect("lock file");
+
+        let sim_stdout = "\
+Reading package lists...
+Building dependency tree...
+Inst mesa-vulkan-drivers [24.2-1] (25.0-1 Debian:unstable [amd64])
+Conf mesa-vulkan-drivers (25.0-1 Debian:unstable [amd64])
+1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+";
+        let sim = apt::parse_simulation(sim_stdout).expect("parse sim");
+        let fp = PlanFingerprint::from_simulation(&sim);
+        let digest = OrderDigest::compute(
+            DistroKind::Debian,
+            OrderExecutionMode::InstallHeldSafeOnly,
+            &fp,
+            &["mesa-vulkan-drivers".to_owned()],
+        );
+
+        // 1. Contended dpkg lock aborts with zero runner calls!
+        let held_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock");
+        held_lock.try_lock().expect("lock for test");
+        let empty_runner = QueueRunner::new(vec![]);
+        let mut sink = RecordingSink::new();
+        let locked_res = execute_install_held_safe(
+            digest.as_str(),
+            false,
+            &["mesa-vulkan-drivers".to_owned()],
+            false,
+            false,
+            &sysroot,
+            &empty_runner,
+            &mut sink,
+        );
+        assert_ne!(locked_res.exit_code, EXIT_OK);
+        assert!(empty_runner.recorded_argv().is_empty());
+        drop(held_lock);
+
+        // 2. PlanDrifted abort when digest does not match (zero mutating apt-get calls).
+        let bad_digest = "0".repeat(64);
+        let r_drift = QueueRunner::new(vec![
+            QueueRunner::ok_stdout(""),         // apt-mark showhold
+            QueueRunner::ok_stdout("curl\n"),   // apt-mark showmanual
+            QueueRunner::ok_stdout(sim_stdout), // apt-get -s install --no-remove
+        ]);
+        let mut sink = RecordingSink::new();
+        let drift_res = execute_install_held_safe(
+            &bad_digest,
+            false,
+            &["mesa-vulkan-drivers".to_owned()],
+            false,
+            false,
+            &sysroot,
+            &r_drift,
+            &mut sink,
+        );
+        assert_ne!(drift_res.exit_code, EXIT_OK);
+        assert_eq!(r_drift.recorded_argv().len(), 3);
+
+        // 3. Removal injected during re-sim aborts with zero mutating apt-get calls!
+        let rem_stdout = "\
+Inst mesa-vulkan-drivers [24.2-1] (25.0-1 Debian:unstable [amd64])
+Remv innocent-app [1.0]
+1 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.
+";
+        let r_rem = QueueRunner::new(vec![
+            QueueRunner::ok_stdout(""),
+            QueueRunner::ok_stdout("curl\n"),
+            QueueRunner::ok_stdout(rem_stdout),
+        ]);
+        let mut sink = RecordingSink::new();
+        let rem_res = execute_install_held_safe(
+            digest.as_str(),
+            false,
+            &["mesa-vulkan-drivers".to_owned()],
+            false,
+            false,
+            &sysroot,
+            &r_rem,
+            &mut sink,
+        );
+        assert_ne!(rem_res.exit_code, EXIT_OK);
+        assert_eq!(r_rem.recorded_argv().len(), 3);
+
+        // 4. Happy path enforces --no-remove, Allow-Downgrades=false, Allow-Change-Held-Packages=false,
+        //    and restores `apt-mark auto -- mesa-vulkan-drivers`!
+        let r_ok = QueueRunner::new(vec![
+            QueueRunner::ok_stdout(""),         // apt-mark showhold
+            QueueRunner::ok_stdout("curl\n"),   // apt-mark showmanual (mesa is auto!)
+            QueueRunner::ok_stdout(sim_stdout), // apt-get -s
+            QueueRunner::ok_stdout(""),         // apt-get install --no-remove
+            QueueRunner::ok_stdout(""),         // apt-mark auto
+        ]);
+        let mut sink = RecordingSink::new();
+        let ok_res = execute_install_held_safe(
+            digest.as_str(),
+            false,
+            &["mesa-vulkan-drivers".to_owned()],
+            false,
+            false,
+            &sysroot,
+            &r_ok,
+            &mut sink,
+        );
+        assert_eq!(ok_res.exit_code, EXIT_OK);
+        let calls = r_ok.recorded_argv();
+        assert_eq!(calls.len(), 5);
+        assert!(calls[3].iter().any(|a| a == "--no-remove"));
+        assert!(calls[3].iter().any(|a| a == "APT::Get::Remove=false"));
+        assert!(calls[3].iter().any(|a| a == "APT::Get::Allow-Downgrades=false"));
+        assert!(calls[3].iter().any(|a| a == "APT::Get::Allow-Change-Held-Packages=false"));
+        assert_eq!(
+            calls[4],
+            vec![apt::APT_MARK, "auto", "--", "mesa-vulkan-drivers"]
+        );
+    }
+
+    #[test]
+    fn mx25_sysvinit_disk_mount_add_and_remove_succeed_without_systemctl_daemon_reload() {
+        let td = TestDir::new("mx25-sysv-disk");
+        let sysroot = SysRoot::at(td.path());
+        fs::create_dir_all(sysroot.path("/etc/default")).expect("mkdir etc/default");
+        fs::create_dir_all(sysroot.path("/proc/1")).expect("mkdir proc/1");
+        fs::write(
+            sysroot.path("/etc/os-release"),
+            "ID=mx\nVERSION_ID=\"25\"\nVERSION_CODENAME=trixie\n",
+        )
+        .expect("os-release");
+        fs::write(sysroot.path("/etc/mx-version"), "MX-25_x64 Infinity\n").expect("mx-version");
+        fs::write(sysroot.path("/proc/1/comm"), "init\n").expect("proc1");
+        fs::write(sysroot.path("/etc/fstab"), "# existing fstab\n").expect("fstab");
+
+        let r_add = QueueRunner::new(vec![
+            QueueRunner::ok_stdout(""), // findmnt --verify
+            QueueRunner::ok_stdout(""), // mount /mnt/games
+        ]);
+        let mut sink = RecordingSink::new();
+        let res = execute_disk_mount_add(
+            "uuid",
+            "a1b2c3d4-e5f6-4789-abcd-0123456789ef",
+            "ext4",
+            Path::new("/mnt/games"),
+            "gaming",
+            10,
+            None,
+            0,
+            &sysroot,
+            &r_add,
+            &ExecConfig::production(),
+            &mut sink,
+        );
+        assert_eq!(res.exit_code, EXIT_OK);
+        let calls = r_add.recorded_argv();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .iter()
+                .all(|argv| argv.first().map(String::as_str) != Some(helper_dispatch::SYSTEMCTL_BIN))
+        );
+        let fstab = fs::read_to_string(sysroot.path("/etc/fstab")).expect("read fstab");
+        assert!(fstab.contains("/mnt/games"));
+        assert!(fstab.contains("nofail"));
+        assert!(!fstab.contains("x-systemd."));
+    }
+
+    #[test]
+    fn live_upgrade_records_shared_txlog_and_dry_run_skips_it() {
+        let td = TestDir::new("helper-txlog-upgrade");
+        let sysroot = SysRoot::at(td.path());
+
+        let before_dpkg = "\
+pipewire\t1.4.1-1\tamd64\tii \tpipewire
+bash\t5.2-1\tamd64\tii \tbash
+";
+        let after_dpkg = "\
+pipewire\t1.4.2-1\tamd64\tii \tpipewire
+bash\t5.2-1\tamd64\tii \tbash
+libspa-0.2-modules\t1.4.2-1\tamd64\tii \tpipewire
+";
+
+        let req = HelperRequest::ApplyPlan {
+            fingerprint_hex: "a".repeat(64),
+            include_flatpak: false,
+            include_snap: false,
+            full_upgrade: false,
+            defer_nvidia_dkms: false,
+            allow_mixed_archives: false,
+        };
+        let before = dpkg::installed(&QueueRunner::new(vec![QueueRunner::ok_stdout(before_dpkg)]))
+            .expect("before");
+        let runner = QueueRunner::new(vec![QueueRunner::ok_stdout(after_dpkg)]);
+        let ok_result = RunResult {
+            exit_code: EXIT_OK,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+
+        record_helper_transaction(
+            &req,
+            &sysroot,
+            &runner,
+            &before,
+            "2026-12-06T11:30:00Z",
+            &ok_result,
+        );
+
+        let tx_dir = sysroot.path("/var/lib/debian-update");
+        let tx_file = tx_dir.join(txlog::TXLOG_FILE);
+        assert!(tx_file.is_file(), "transactions.jsonl must be written");
+        assert_eq!(
+            fs::metadata(&tx_dir).expect("dir meta").permissions().mode() & 0o7777,
+            txlog::SHARED_DIR_MODE
+        );
+        assert_eq!(
+            fs::metadata(&tx_file)
+                .expect("file meta")
+                .permissions()
+                .mode()
+                & 0o7777,
+            txlog::SHARED_FILE_MODE
+        );
+
+        let history = txlog::load_history(&tx_dir, 10).expect("load history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, txlog::TxStatus::Succeeded);
+        assert_eq!(history[0].started_utc, "2026-12-06T11:30:00Z");
+        assert!(history[0].snapshot_note.contains("apply-plan"));
+        assert_eq!(history[0].deltas.len(), 2);
+        assert_eq!(history[0].deltas[0].name, "libspa-0.2-modules");
+        assert_eq!(history[0].deltas[0].kind, txlog::DeltaKind::Install);
+        assert_eq!(history[0].deltas[1].name, "pipewire");
+        assert_eq!(history[0].deltas[1].kind, txlog::DeltaKind::Upgrade);
+        assert_eq!(history[0].deltas[1].old_version.as_deref(), Some("1.4.1-1"));
+        assert_eq!(history[0].deltas[1].new_version.as_deref(), Some("1.4.2-1"));
+
+        // Verify should_record_txlog covers all package-mutating verbs.
+        assert!(should_record_txlog(HelperVerb::ApplyPlan));
+        assert!(should_record_txlog(HelperVerb::InstallHeldSafe));
+        assert!(should_record_txlog(HelperVerb::Install));
+        assert!(should_record_txlog(HelperVerb::Remove));
+        assert!(should_record_txlog(HelperVerb::ApplyCachyosBundle));
+    }
+
+    #[test]
+    fn ubuntu_nvidia_bundle_extra_apt_args_removes_conflicts_and_adds_stock_headers() {
+        let td = TestDir::new("helper-ubuntu-nv-args");
+        let sysroot = SysRoot::at(td.path());
+        fs::create_dir_all(sysroot.path("/etc/default")).expect("mkdir etc/default");
+        fs::write(
+            sysroot.path("/etc/os-release"),
+            "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n",
+        )
+        .expect("os-release");
+        fs::create_dir_all(sysroot.path("/boot")).expect("mkdir boot");
+        fs::write(sysroot.path("/boot/vmlinuz-6.8.0-51-generic"), b"vmlinuz").expect("vmlinuz");
+        fs::create_dir_all(sysroot.path("/proc/sys/kernel")).expect("mkdir proc");
+        fs::write(sysroot.path("/proc/sys/kernel/osrelease"), b"6.8.0-51-generic\n").expect("osrel");
+
+        let dpkg_out = "\
+nvidia-driver-550\t550.120-0ubuntu0.24.04.1\tamd64\tii \tnvidia-graphics-drivers-550
+libnvidia-gl-550\t550.120-0ubuntu0.24.04.1\tamd64\tii \tnvidia-graphics-drivers-550
+libnvidia-gl-550\t550.120-0ubuntu0.24.04.1\ti386\tii \tnvidia-graphics-drivers-550
+nvidia-dkms-550\t550.120-0ubuntu0.24.04.1\tamd64\tii \tnvidia-graphics-drivers-550
+linux-modules-nvidia-550-generic\t6.8.0-51.52\tamd64\tii \tlinux-restricted-modules
+cachyos-nvidia-userspace-norse\t620.73.04-1norse1\tamd64\tii \tcachyos-nvidia-userspace-norse
+nvidia-modprobe\t550.120-1\tamd64\tii \tnvidia-modprobe
+nvidia-vaapi-driver\t0.0.12-1\tamd64\tii \tnvidia-vaapi-driver
+libnvidia-egl-wayland1\t1.1.13-1\tamd64\tii \tegl-wayland
+libxnvctrl0\t550.120-1\tamd64\tii \tnvidia-settings
+cuda-toolkit-12-6\t12.6.0-1\tamd64\tii \tcuda
+";
+        let runner = QueueRunner::new(vec![QueueRunner::ok_stdout(dpkg_out)]);
+        let args = ubuntu_nvidia_bundle_extra_apt_args(&sysroot, &runner);
+        assert!(args.contains(&"linux-headers-6.8.0-51-generic".to_owned()));
+        assert!(args.contains(&"nvidia-driver-550-".to_owned()));
+        assert!(args.contains(&"libnvidia-gl-550-".to_owned()));
+        assert!(args.contains(&"libnvidia-gl-550:i386-".to_owned()));
+        assert!(args.contains(&"nvidia-dkms-550-".to_owned()));
+        assert!(args.contains(&"linux-modules-nvidia-550-generic-".to_owned()));
+        assert!(!args.iter().any(|a| a.contains("cachyos-nvidia")));
+        assert!(!args.iter().any(|a| a.contains("nvidia-modprobe")));
+        assert!(!args.iter().any(|a| a.contains("nvidia-vaapi-driver")));
+        assert!(!args.iter().any(|a| a.contains("libnvidia-egl")));
+        assert!(!args.iter().any(|a| a.contains("libxnvctrl0")));
+        assert!(!args.iter().any(|a| a.contains("cuda-toolkit")));
+    }
+
+    #[test]
+    fn ubuntu_eac_uses_canonical_shim_mok_and_refuses_shimless_grub() {
+        let td = TestDir::new("helper-ubuntu-eac");
+        let sysroot = SysRoot::at(td.path());
+        fs::create_dir_all(sysroot.path("/etc/default")).expect("mkdir etc/default");
+        fs::write(
+            sysroot.path("/etc/os-release"),
+            "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n",
+        )
+        .expect("os-release");
+        fs::create_dir_all(sysroot.path("/sys/firmware/efi")).expect("mkdir efi");
+
+        let runner = QueueRunner::new(vec![]);
+        let mut sink = RecordingSink::new();
+        let res = execute_eac_setup_grub(
+            Path::new("/var/cache/debian-update/eac.json"),
+            &"a".repeat(64),
+            true,
+            true,
+            &sysroot,
+            &runner,
+            &ExecConfig::production(),
+            &mut sink,
+        );
+        assert_eq!(res.exit_code, EXIT_ERROR);
+        assert!(
+            res.stderr.contains("EFI/ubuntu/shimx64.efi"),
+            "stderr: {}",
+            res.stderr
+        );
+
+        // Verify sync_eac_grub_bootnext_for_version discovers /var/lib/shim-signed/mok/MOK.{priv,der}
+        fs::create_dir_all(sysroot.path("/boot")).expect("mkdir boot");
+        fs::write(sysroot.path("/boot/vmlinuz-6.18.0-2-cachyos-eac"), b"MZ").expect("eac kernel");
+        fs::create_dir_all(sysroot.path("/var/lib/shim-signed/mok")).expect("mkdir mok");
+        fs::write(sysroot.path("/var/lib/shim-signed/mok/MOK.priv"), b"PRIV").expect("priv");
+        fs::write(sysroot.path("/var/lib/shim-signed/mok/MOK.der"), b"DER").expect("der");
+        fs::write(sysroot.path("/var/lib/shim-signed/mok/MOK.pem"), b"PEM").expect("pem");
+        fs::create_dir_all(sysroot.path("/sys/firmware/efi/efivars")).expect("mkdir efivars");
+        fs::write(
+            sysroot.path("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"),
+            [0x06, 0x00, 0x00, 0x00, 0x01],
+        )
+        .expect("sb var");
+        fs::create_dir_all(sysroot.path("/var/lib/dpkg")).expect("mkdir dpkg");
+        fs::write(
+            sysroot.path("/var/lib/dpkg/status"),
+            b"Package: grub-efi-amd64-bin\nStatus: install ok installed\nVersion: 2.12-1ubuntu7\n\n",
+        )
+        .expect("dpkg status");
+        fs::create_dir_all(sysroot.path("/boot/efi/EFI/ubuntu")).expect("mkdir ubuntu esp");
+        fs::write(sysroot.path("/boot/efi/EFI/ubuntu/shimx64.efi"), b"MZ").expect("shim");
+
+        let sign_runner = QueueRunner::new(vec![
+            QueueRunner::ok_stdout(""), // sbsign
+            QueueRunner::ok_stdout(""), // update-grub
+        ]);
+        let mut step_idx = 1u32;
+        let done = sync_eac_grub_bootnext_for_version(
+            &sysroot,
+            &sign_runner,
+            Some("0008"),
+            &mut sink,
+            &mut step_idx,
+            true,
+        );
+        assert!(done >= 2);
+        let calls = sign_runner.recorded_argv();
+        let sbsign_call = calls
+            .iter()
+            .find(|a| a.first().map(String::as_str) == Some(helper_dispatch::SBSIGN_BIN))
+            .expect("must sign bootnext-eac.efi with Ubuntu MOK");
+        assert!(sbsign_call.iter().any(|a| a.contains("MOK.priv")));
+        assert!(sbsign_call.iter().any(|a| a.contains("MOK.pem")));
+        let grub_script =
+            fs::read_to_string(sysroot.path(eac::EAC_GRUB_BOOTNEXT_SCRIPT_PATH)).expect("42 script");
+        assert!(grub_script.contains("Ubuntu (Easy Anti-Cheat)"));
+    }
+
+    #[test]
+    fn install_held_safe_emits_sim_count_and_runs_flatpak_and_snap() {
+        use debian_update_core::distro::DistroKind;
+        use debian_update_core::plan::PlanFingerprint;
+        use debian_update_core::update_order::{OrderDigest, OrderExecutionMode};
+
+        let td = TestDir::new("install-held-safe-unified");
+        let sysroot = SysRoot::at(td.path());
+        fs::create_dir_all(sysroot.path("/etc/default")).expect("mkdir etc/default");
+        fs::create_dir_all(sysroot.path("/run/systemd/system")).expect("mkdir systemd");
+        fs::write(
+            sysroot.path("/etc/os-release"),
+            "ID=debian\nVERSION_CODENAME=sid\nPRETTY_NAME=\"Debian Sid\"\n",
+        )
+        .expect("os-release");
+        fs::create_dir_all(sysroot.path("/usr/bin")).expect("mkdir usr/bin");
+        fs::write(sysroot.path(flatpak::FLATPAK), b"elf").expect("write flatpak");
+        fs::write(sysroot.path(snap::SNAP), b"elf").expect("write snap");
+
+        let sim_stdout = "\
+Reading package lists...
+Building dependency tree...
+Inst mesa-vulkan-drivers [24.2-1] (25.0-1 Debian:unstable [amd64])
+Inst libgbm1 [24.2-1] (25.0-1 Debian:unstable [amd64])
+Conf mesa-vulkan-drivers (25.0-1 Debian:unstable [amd64])
+Conf libgbm1 (25.0-1 Debian:unstable [amd64])
+2 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+";
+        let sim = apt::parse_simulation(sim_stdout).expect("parse sim");
+        let fp = PlanFingerprint::from_simulation(&sim);
+        let digest = OrderDigest::compute(
+            DistroKind::Debian,
+            OrderExecutionMode::UpgradeWithSafeHeld,
+            &fp,
+            &["mesa-vulkan-drivers".to_owned()],
+        );
+
+        let runner = QueueRunner::new(vec![
+            QueueRunner::ok_stdout(""),         // apt-mark showhold
+            QueueRunner::ok_stdout("mesa-vulkan-drivers\n"), // apt-mark showmanual
+            QueueRunner::ok_stdout(sim_stdout), // apt-get -s upgrade
+            QueueRunner::ok_stdout(""),         // apt-get upgrade --with-new-pkgs --no-remove
+            QueueRunner::ok_stdout(""),         // flatpak update
+            QueueRunner::ok_stdout(""),         // snap refresh
+        ]);
+        let mut sink = RecordingSink::new();
+        let res = execute_install_held_safe(
+            digest.as_str(),
+            true,
+            &["mesa-vulkan-drivers".to_owned()],
+            true,
+            true,
+            &sysroot,
+            &runner,
+            &mut sink,
+        );
+        assert_eq!(res.exit_code, EXIT_OK, "stderr={}", res.stderr);
+        assert!(sink.events.iter().any(|e| matches!(
+            e,
+            Event::StepStarted {
+                step: Step::Apt { packages: 2 },
+                ..
+            }
+        )));
+        assert!(sink.events.iter().any(|e| matches!(
+            e,
+            Event::StepStarted {
+                step: Step::Flatpak { refname },
+                ..
+            } if refname == "system"
+        )));
+        assert!(sink.events.iter().any(|e| matches!(
+            e,
+            Event::StepStarted {
+                step: Step::Snap { name },
+                ..
+            } if name == "all"
+        )));
+        let calls = runner.recorded_argv();
+        assert_eq!(
+            calls[4],
+            vec![
+                flatpak::FLATPAK,
+                "update",
+                "--system",
+                "--noninteractive",
+                "-y",
+            ]
+        );
+        assert_eq!(calls[5], vec![snap::SNAP, "refresh"]);
+
+        // Verify step_for_cmd maps flatpak + snap + InstallHeldSafe properly.
+        let dummy_req = HelperRequest::ApplyPlan {
+            fingerprint_hex: "a".repeat(64),
+            include_flatpak: true,
+            include_snap: true,
+            defer_nvidia_dkms: false,
+            full_upgrade: false,
+            allow_mixed_archives: false,
+        };
+        assert_eq!(
+            step_for_cmd(&dummy_req, &Cmd::new(flatpak::FLATPAK)),
+            Step::Flatpak {
+                refname: "system".to_owned(),
+            }
+        );
+        assert_eq!(
+            step_for_cmd(&dummy_req, &Cmd::new(snap::SNAP)),
+            Step::Snap {
+                name: "all".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn record_helper_transaction_persists_unified_non_apt_run_with_empty_deltas() {
+        let td = TestDir::new("helper-txlog-non-apt");
+        let sysroot = SysRoot::at(td.path());
+        let dpkg_out = "bash\t5.2-1\tamd64\tii \tbash\n";
+        let before = dpkg::installed(&QueueRunner::new(vec![QueueRunner::ok_stdout(dpkg_out)]))
+            .expect("before");
+        let ok_result = RunResult {
+            exit_code: EXIT_OK,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+
+        // 1. Plain ApplyPlan with empty deltas is skipped.
+        let apt_only = HelperRequest::ApplyPlan {
+            fingerprint_hex: "a".repeat(64),
+            include_flatpak: false,
+            include_snap: false,
+            defer_nvidia_dkms: false,
+            full_upgrade: false,
+            allow_mixed_archives: false,
+        };
+        record_helper_transaction(
+            &apt_only,
+            &sysroot,
+            &QueueRunner::new(vec![QueueRunner::ok_stdout(dpkg_out)]),
+            &before,
+            "2026-12-06T12:00:00Z",
+            &ok_result,
+        );
+        let tx_dir = sysroot.path("/var/lib/debian-update");
+        assert!(!tx_dir.join(txlog::TXLOG_FILE).exists());
+
+        // 2. Unified ApplyPlan with include_flatpak/include_snap and empty deltas IS persisted.
+        let unified_req = HelperRequest::ApplyPlan {
+            fingerprint_hex: "a".repeat(64),
+            include_flatpak: true,
+            include_snap: true,
+            defer_nvidia_dkms: false,
+            full_upgrade: false,
+            allow_mixed_archives: false,
+        };
+        record_helper_transaction(
+            &unified_req,
+            &sysroot,
+            &QueueRunner::new(vec![QueueRunner::ok_stdout(dpkg_out)]),
+            &before,
+            "2026-12-06T12:01:00Z",
+            &ok_result,
+        );
+        let history = txlog::load_history(&tx_dir, 10).expect("load history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, txlog::TxStatus::Succeeded);
+        assert!(history[0].deltas.is_empty());
+        assert!(history[0].snapshot_note.contains("apply-plan"));
+        assert!(history[0].snapshot_note.contains("flatpak"));
+        assert!(history[0].snapshot_note.contains("snap"));
+    }
+
+    #[test]
+    fn eac_staging_prefers_pristine_modules_vmlinuz_and_fails_closed_on_verify_error() {
+        let td = TestDir::new("eac-pristine-vmlinuz");
+        let sysroot = SysRoot::at(td.path());
+        let rel = "6.18.0-2-cachyos-eac";
+        fs::create_dir_all(sysroot.path(format!("/usr/lib/modules/{rel}"))).expect("mkdir mod");
+        fs::write(
+            sysroot.path(format!("/usr/lib/modules/{rel}/vmlinuz")),
+            b"PRISTINE-MOD-VMLINUZ",
+        )
+        .expect("write pristine");
+        fs::create_dir_all(sysroot.path("/boot/efi/EFI/norse-sdboot")).expect("mkdir sdboot");
+        fs::write(sysroot.path("/boot/vmlinuz-6.18.0-2-cachyos-eac"), b"DOUBLE-SIGNED-BOOT")
+            .expect("write boot vmlinuz");
+        fs::write(
+            sysroot.path("/boot/initrd.img-6.18.0-2-cachyos-eac"),
+            b"INITRD",
+        )
+        .expect("write initrd");
+        fs::create_dir_all(sysroot.path("/etc/default")).expect("mkdir etc/default");
+        fs::write(
+            sysroot.path("/etc/machine-id"),
+            "0123456789abcdef0123456789abcdef\n",
+        )
+        .expect("machine-id");
+        fs::write(
+            sysroot.path("/etc/default/norse-sdboot"),
+            "SDBOOT_ENABLED=yes\nSDBOOT_PROFILE=standard\n",
+        )
+        .expect("sdboot cfg");
+        fs::create_dir_all(sysroot.path("/usr/bin")).expect("mkdir usr/bin");
+        fs::write(sysroot.path(SBVERIFY_BIN), b"elf").expect("sbverify");
+        fs::create_dir_all(sysroot.path("/usr/share/norse-eac")).expect("mkdir norse-eac");
+        fs::write(sysroot.path(eac::EAC_CA_CERT_PATH), b"PEM").expect("ca cert");
+
+        // 1. Failing sbverify --list (2 signatures) must remove staged ESP vmlinuz and fail closed.
+        let mut cfg = SdBootConfig::parse_defaults("");
+        cfg.profile = SdBootProfile::StandardShim;
+        cfg.snapper_depth = 0;
+        let fail_runner = QueueRunner::new(vec![
+            QueueRunner::ok_stdout(""), // sbverify --cert ok
+            QueueRunner::ok_stdout("signature 1\nsignature 2\n"), // sbverify --list reports 2 sigs!
+        ]);
+        let mut sink = RecordingSink::new();
+        let mut step_idx = 1u32;
+        let err = execute_sdboot_sync_commit(&cfg, &sysroot, &fail_runner, &mut sink, &mut step_idx)
+            .err()
+            .expect("double-signed EAC vmlinuz must fail closed");
+        assert!(err.contains("signature") || err.contains("pristine") || err.contains("2"));
+        assert!(
+            !sysroot
+                .path("/boot/efi/0123456789abcdef0123456789abcdef/linux-cachyos-eac/vmlinuz")
+                .exists(),
+            "failed verification must remove staged EAC vmlinuz"
+        );
+
+        // 2. Single-signature verification passes and stages the pristine /usr/lib/modules vmlinuz.
+        let ok_runner = QueueRunner::new(vec![
+            QueueRunner::ok_stdout(""),            // sbverify --cert ok
+            QueueRunner::ok_stdout("signature 1\n"), // exactly 1 signature
+        ]);
+        let mut sink2 = RecordingSink::new();
+        let mut step_idx2 = 1u32;
+        execute_sdboot_sync_commit(&cfg, &sysroot, &ok_runner, &mut sink2, &mut step_idx2)
+            .expect("single-signed pristine EAC vmlinuz succeeds");
+        let staged_bytes = fs::read(
+            sysroot.path("/boot/efi/0123456789abcdef0123456789abcdef/linux-cachyos-eac/vmlinuz"),
+        )
+        .expect("read staged vmlinuz");
+        assert_eq!(staged_bytes, b"PRISTINE-MOD-VMLINUZ");
+    }
+
+    #[test]
+    fn limine_shim_mok_skips_sbsign_when_already_mok_signed() {
+        let td = TestDir::new("limine-mok-nosign-dup");
+        let sysroot = SysRoot::at(td.path());
+        fs::create_dir_all(sysroot.path("/sys/firmware/efi")).expect("mkdir efi");
+        fs::create_dir_all(sysroot.path("/boot/efi/EFI/limine")).expect("mkdir limine");
+        fs::create_dir_all(sysroot.path("/etc/default")).expect("mkdir default");
+        fs::create_dir_all(sysroot.path("/usr/bin")).expect("mkdir usr/bin");
+        fs::write(sysroot.path("/etc/machine-id"), "0123456789abcdef0123456789abcdef\n")
+            .expect("machine-id");
+        fs::write(
+            sysroot.path("/etc/default/norse-limine"),
+            "LIMINE_ENABLED=yes\nSIGNER_MODE=shim-mok\nSNAPPER_POLICY=important\nSNAPPER_DEPTH=0\n",
+        )
+        .expect("defaults");
+        fs::write(sysroot.path("/boot/vmlinuz-6.12.48+deb13-amd64"), b"MZ-MOK-SIGNED")
+            .expect("vmlinuz");
+        fs::write(sysroot.path("/boot/initrd.img-6.12.48+deb13-amd64"), b"INITRD")
+            .expect("initrd");
+        fs::write(sysroot.path(SBVERIFY_BIN), b"elf").expect("sbverify");
+
+        // sbverify --cert /var/lib/dkms/mok.pem succeeds -> sbsign must NOT be invoked!
+        let runner = QueueRunner::new(vec![
+            QueueRunner::ok_stdout(""), // sbverify --cert /var/lib/dkms/mok.pem
+            QueueRunner::ok_stdout("signature 1\n"), // sbverify --list
+        ]);
+        let mut sink = RecordingSink::new();
+        let res = execute_limine_sync(None, None, &sysroot, &runner, &mut sink);
+        assert_eq!(res.exit_code, EXIT_OK, "stderr={}", res.stderr);
+        let calls = runner.recorded_argv();
+        assert!(
+            !calls.iter().any(|a| {
+                a.first().map(String::as_str) == Some(helper_dispatch::SBSIGN_BIN)
+                    && a.iter().any(|x| x.contains("vmlinuz-"))
+            }),
+            "already-MOK-signed kernel must not be double-signed: {calls:?}"
+        );
+        assert!(calls.iter().any(|a| {
+            a.first().map(String::as_str) == Some(SBVERIFY_BIN)
+                && a.iter().any(|x| x == "--cert")
+                && a.iter().any(|x| x == "/var/lib/dkms/mok.pem")
+        }));
+    }
+
+    #[test]
+    fn eac_rollback_refuses_when_booted_into_eac_and_purges_eac_packages_on_normal_kernel() {
+        let td = TestDir::new("eac-rollback-purge");
+        let sysroot = SysRoot::at(td.path());
+        fs::create_dir_all(sysroot.path("/proc/sys/kernel")).expect("mkdir proc");
+        fs::write(
+            sysroot.path("/proc/sys/kernel/osrelease"),
+            "6.18.0-2-cachyos-eac\n",
+        )
+        .expect("osrelease eac");
+
+        // 1. Refuses when booted into EAC kernel with zero runner calls.
+        let empty_runner = QueueRunner::new(vec![]);
+        let mut sink = RecordingSink::new();
+        let refused = execute_eac_rollback(false, &sysroot, &empty_runner, &mut sink);
+        assert_eq!(refused.exit_code, EXIT_ERROR);
+        assert!(refused.stderr.contains("CachyOS EAC kernel"));
+        assert!(empty_runner.recorded_argv().is_empty());
+
+        // 2. When booted into a regular kernel, purges all EAC .debs, orphans, and runs update-grub.
+        fs::write(
+            sysroot.path("/proc/sys/kernel/osrelease"),
+            "6.12.48+deb13-amd64\n",
+        )
+        .expect("osrelease normal");
+        fs::create_dir_all(sysroot.path("/boot")).expect("mkdir boot");
+        fs::write(sysroot.path("/boot/initrd.img-6.18.0-2-cachyos-eac"), b"initrd")
+            .expect("orphan initrd");
+        fs::write(
+            sysroot.path("/boot/initrd.img-6.18.0-2-cachyos-eac.bak"),
+            b"bak",
+        )
+        .expect("orphan bak");
+        fs::write(
+            sysroot.path("/boot/vmlinuz-6.18.0-2-cachyos-eac.old"),
+            b"old",
+        )
+        .expect("orphan old");
+        fs::create_dir_all(sysroot.path("/usr/lib/modules/6.18.0-2-cachyos-eac/updates/dkms"))
+            .expect("mkdir mod");
+        fs::create_dir_all(sysroot.path("/usr/sbin")).expect("mkdir usr/sbin");
+        fs::write(sysroot.path(helper_dispatch::UPDATE_GRUB_BIN), b"#!/bin/sh\n")
+            .expect("update-grub");
+
+        let dpkg_out = "\
+linux-image-6.18.0-2-cachyos-eac\t6.18.0-2\tamd64\tii \tkernel
+linux-headers-6.18.0-2-cachyos-eac\t6.18.0-2\tamd64\tii \theaders
+norse-cachyos-eac-runtime\t1.0-1\tamd64\tii \truntime
+linux-image-6.12.48+deb13-amd64\t6.12.48-1\tamd64\tii \tkernel
+";
+        let runner = QueueRunner::new(vec![
+            QueueRunner::ok_stdout(""),       // findmnt
+            QueueRunner::ok_stdout(""),       // efibootmgr -v
+            QueueRunner::ok_stdout(dpkg_out), // dpkg-query
+            QueueRunner::ok_stdout(""),       // apt-get purge
+            QueueRunner::ok_stdout(""),       // update-grub
+        ]);
+        let mut sink2 = RecordingSink::new();
+        let res = execute_eac_rollback(false, &sysroot, &runner, &mut sink2);
+        assert_eq!(res.exit_code, EXIT_OK, "stderr={}", res.stderr);
+        let calls = runner.recorded_argv();
+        let purge_call = calls
+            .iter()
+            .find(|a| a.first().map(String::as_str) == Some(apt::APT_GET))
+            .expect("apt-get purge must run");
+        assert!(purge_call.contains(&"purge".to_owned()));
+        assert!(purge_call.contains(&"linux-image-6.18.0-2-cachyos-eac".to_owned()));
+        assert!(purge_call.contains(&"linux-headers-6.18.0-2-cachyos-eac".to_owned()));
+        assert!(purge_call.contains(&cachyos_mirror::NORSE_EAC_RUNTIME_DEB_NAME.to_owned()));
+        assert!(!purge_call.contains(&"linux-image-6.12.48+deb13-amd64".to_owned()));
+        assert!(
+            calls
+                .iter()
+                .any(|a| a.first().map(String::as_str) == Some(helper_dispatch::UPDATE_GRUB_BIN))
+        );
+        assert!(!sysroot.path("/boot/initrd.img-6.18.0-2-cachyos-eac").exists());
+        assert!(!sysroot.path("/boot/initrd.img-6.18.0-2-cachyos-eac.bak").exists());
+        assert!(!sysroot.path("/boot/vmlinuz-6.18.0-2-cachyos-eac.old").exists());
+        assert!(!sysroot.path("/usr/lib/modules/6.18.0-2-cachyos-eac").exists());
     }
 }

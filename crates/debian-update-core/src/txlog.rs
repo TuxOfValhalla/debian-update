@@ -37,6 +37,18 @@ pub const STATE_DIR_MODE: u32 = 0o700;
 /// Mode of persisted transaction logs and package list backups (`rw-------`).
 pub const FILE_MODE: u32 = 0o600;
 
+/// Mode of the shared state directory (`rwxr-xr-x`) readable by the unprivileged GUI.
+pub const SHARED_DIR_MODE: u32 = 0o755;
+
+/// Mode of the shared transaction log (`rw-r--r--`) readable by the unprivileged GUI.
+pub const SHARED_FILE_MODE: u32 = 0o644;
+
+/// Standard Debian APT history log path under a [`SysRoot`].
+pub const APT_HISTORY_LOG: &str = "/var/log/apt/history.log";
+
+/// Maximum timestamp skew (in seconds) when deduplicating `txlog` and APT history records.
+const DEDUP_WINDOW_SECS: i64 = 15;
+
 /// Upper bound on bytes read from `transactions.jsonl` (16 MiB).
 pub const MAX_LOG_READ: u64 = 16 * 1024 * 1024;
 
@@ -374,7 +386,7 @@ fn opt_str(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<Str
     }
 }
 
-fn ensure_secure_dir(dir: &Path) -> Result<(), String> {
+fn ensure_dir_with_mode(dir: &Path, dir_mode: u32) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
         Ok(m) if m.file_type().is_symlink() => Err(format!(
             "refusing to use symlinked directory: {}",
@@ -382,8 +394,8 @@ fn ensure_secure_dir(dir: &Path) -> Result<(), String> {
         )),
         Ok(m) if !m.is_dir() => Err(format!("path is not a directory: {}", dir.display())),
         Ok(m) => {
-            if m.permissions().mode() & 0o7777 != STATE_DIR_MODE {
-                std::fs::set_permissions(dir, Permissions::from_mode(STATE_DIR_MODE))
+            if m.permissions().mode() & 0o7777 != dir_mode {
+                std::fs::set_permissions(dir, Permissions::from_mode(dir_mode))
                     .map_err(|e| format!("failed to set directory permissions: {e}"))?;
             }
             Ok(())
@@ -391,15 +403,19 @@ fn ensure_secure_dir(dir: &Path) -> Result<(), String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             std::fs::DirBuilder::new()
                 .recursive(true)
-                .mode(STATE_DIR_MODE)
+                .mode(dir_mode)
                 .create(dir)
                 .map_err(|e| format!("failed to create directory {}: {e}", dir.display()))?;
-            std::fs::set_permissions(dir, Permissions::from_mode(STATE_DIR_MODE))
+            std::fs::set_permissions(dir, Permissions::from_mode(dir_mode))
                 .map_err(|e| format!("failed to set directory permissions: {e}"))?;
             Ok(())
         }
         Err(e) => Err(format!("failed to inspect {}: {e}", dir.display())),
     }
+}
+
+fn ensure_secure_dir(dir: &Path) -> Result<(), String> {
+    ensure_dir_with_mode(dir, STATE_DIR_MODE)
 }
 
 fn refuse_symlink_file(path: &Path) -> Result<(), String> {
@@ -440,6 +456,499 @@ pub fn append_record(state_dir: &Path, rec: &TransactionRecord) -> Result<PathBu
     file.sync_all()
         .map_err(|e| format!("failed to sync transaction log: {e}"))?;
     Ok(path)
+}
+
+/// Appends `rec` as one JSONL line to `<state_dir>/transactions.jsonl` with world-readable
+/// permissions (`0755` dir, `0644` file) so the unprivileged GUI can read transactions recorded by
+/// `debian-update-helper`.
+///
+/// Refuses symlinks on both `state_dir` and `transactions.jsonl`, acquires an exclusive file lock
+/// before appending, writes atomically in one buffer, and fsyncs before releasing the lock.
+pub fn append_shared_record(state_dir: &Path, record: &TransactionRecord) -> Result<PathBuf, String> {
+    ensure_dir_with_mode(state_dir, SHARED_DIR_MODE)?;
+    let path = state_dir.join(TXLOG_FILE);
+    refuse_symlink_file(&path)?;
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(SHARED_FILE_MODE)
+        .open(&path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    file.set_permissions(Permissions::from_mode(SHARED_FILE_MODE))
+        .map_err(|e| format!("failed to set permissions on {}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("failed to lock {}: {e}", path.display()))?;
+
+    let mut line = record.to_json_line();
+    line.push('\n');
+    file.write_all(line.as_bytes())
+        .map_err(|e| format!("failed to write transaction record: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("failed to sync transaction log: {e}"))?;
+    Ok(path)
+}
+
+/// Formats a Unix timestamp (seconds since 1970-01-01T00:00:00Z) as ISO-8601 UTC
+/// (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_unix_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Returns the current UTC timestamp formatted as `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn now_utc_iso() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format_unix_utc(secs)
+}
+
+/// Computes deterministic package deltas between two `dpkg::installed` snapshots.
+pub fn diff_installed_packages(
+    before: &[dpkg::Package],
+    after: &[dpkg::Package],
+) -> Vec<PackageDelta> {
+    use std::collections::BTreeMap;
+
+    let mut before_map: BTreeMap<(String, String), String> = BTreeMap::new();
+    for pkg in before {
+        if pkg.is_installed() {
+            before_map.insert((pkg.name.clone(), pkg.arch.clone()), pkg.version.clone());
+        }
+    }
+
+    let mut after_map: BTreeMap<(String, String), String> = BTreeMap::new();
+    for pkg in after {
+        if pkg.is_installed() {
+            after_map.insert((pkg.name.clone(), pkg.arch.clone()), pkg.version.clone());
+        }
+    }
+
+    let mut deltas = Vec::new();
+    for ((name, arch), new_ver) in &after_map {
+        let arch_opt = (!arch.is_empty()).then(|| arch.clone());
+        match before_map.get(&(name.clone(), arch.clone())) {
+            None => deltas.push(PackageDelta {
+                name: name.clone(),
+                arch: arch_opt,
+                old_version: None,
+                new_version: Some(new_ver.clone()),
+                kind: DeltaKind::Install,
+            }),
+            Some(old_ver) if old_ver != new_ver => {
+                let kind = match (
+                    debver::DebVersion::parse(old_ver),
+                    debver::DebVersion::parse(new_ver),
+                ) {
+                    (Some(o), Some(n)) if n < o => DeltaKind::Downgrade,
+                    _ => DeltaKind::Upgrade,
+                };
+                deltas.push(PackageDelta {
+                    name: name.clone(),
+                    arch: arch_opt,
+                    old_version: Some(old_ver.clone()),
+                    new_version: Some(new_ver.clone()),
+                    kind,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+
+    for ((name, arch), old_ver) in &before_map {
+        if !after_map.contains_key(&(name.clone(), arch.clone())) {
+            let arch_opt = (!arch.is_empty()).then(|| arch.clone());
+            deltas.push(PackageDelta {
+                name: name.clone(),
+                arch: arch_opt,
+                old_version: Some(old_ver.clone()),
+                new_version: None,
+                kind: DeltaKind::Remove,
+            });
+        }
+    }
+
+    deltas.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.arch.cmp(&b.arch)));
+    deltas
+}
+
+/// Converts days since 1970-01-01 into `(year, month, day)` using Howard Hinnant's civil calendar
+/// algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+/// Converts `(year, month, day)` into days since 1970-01-01.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Parses ISO-8601 (`2026-12-05T14:22:01Z`) or APT history (`2026-12-05  14:22:01`) timestamps
+/// into Unix seconds.
+fn parse_timestamp_secs(s: &str) -> Option<i64> {
+    let trimmed = s.trim().trim_end_matches('Z');
+    let (date_part, time_part) = if let Some((d, t)) = trimmed.split_once('T') {
+        (d, t)
+    } else {
+        let mut parts = trimmed.split_whitespace();
+        (parts.next()?, parts.next()?)
+    };
+    let mut d_it = date_part.split('-');
+    let year: i64 = d_it.next()?.parse().ok()?;
+    let month: u32 = d_it.next()?.parse().ok()?;
+    let day: u32 = d_it.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let time_clean = time_part.split('.').next().unwrap_or(time_part);
+    let mut t_it = time_clean.split(':');
+    let hour: i64 = t_it.next()?.parse().ok()?;
+    let min: i64 = t_it.next()?.parse().ok()?;
+    let sec: i64 = t_it.next()?.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec.min(59))
+}
+
+fn normalize_apt_timestamp(raw: &str) -> Option<String> {
+    let secs = parse_timestamp_secs(raw)?;
+    if secs < 0 {
+        return None;
+    }
+    Some(format_unix_utc(secs as u64))
+}
+
+/// Splits a comma-separated APT package list at top-level commas (outside parentheses).
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let item = s[start..idx].trim();
+                if !item.is_empty() {
+                    items.push(item);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    items
+}
+
+fn parse_apt_package_list(raw: &str, kind: DeltaKind) -> Vec<PackageDelta> {
+    let mut out = Vec::new();
+    for item in split_top_level_commas(raw) {
+        let (pkg_spec, ver_spec) = match item.find('(') {
+            Some(open) => {
+                let close = item.rfind(')').unwrap_or(item.len());
+                let inside = if close > open + 1 {
+                    item[open + 1..close].trim()
+                } else {
+                    ""
+                };
+                (item[..open].trim(), inside)
+            }
+            None => (item.trim(), ""),
+        };
+        if pkg_spec.is_empty() {
+            continue;
+        }
+        let (name, arch) = match pkg_spec.split_once(':') {
+            Some((n, a)) if !n.is_empty() && !a.is_empty() => (n.to_owned(), Some(a.to_owned())),
+            _ => (pkg_spec.to_owned(), None),
+        };
+
+        let ver_parts: Vec<&str> = ver_spec
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("automatic"))
+            .collect();
+
+        let (old_version, new_version) = match kind {
+            DeltaKind::Install => (None, ver_parts.first().map(|s| (*s).to_owned())),
+            DeltaKind::Remove | DeltaKind::Purge => {
+                (ver_parts.first().map(|s| (*s).to_owned()), None)
+            }
+            DeltaKind::Upgrade | DeltaKind::Downgrade => match ver_parts.as_slice() {
+                [old, new, ..] => (Some((*old).to_owned()), Some((*new).to_owned())),
+                [only] => (None, Some((*only).to_owned())),
+                [] => (None, None),
+            },
+            DeltaKind::Reinstall => match ver_parts.as_slice() {
+                [old, new, ..] => (Some((*old).to_owned()), Some((*new).to_owned())),
+                [only] => (Some((*only).to_owned()), Some((*only).to_owned())),
+                [] => (None, None),
+            },
+        };
+
+        out.push(PackageDelta {
+            name,
+            arch,
+            old_version,
+            new_version,
+            kind,
+        });
+    }
+    out
+}
+
+fn parse_apt_history_stanza(stanza: &str, seen_ids: &mut std::collections::BTreeMap<String, usize>) -> Option<TransactionRecord> {
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for line in stanza.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if (line.starts_with(' ') || line.starts_with('\t'))
+            && let Some(last) = fields.last_mut()
+        {
+            if !last.1.is_empty() {
+                last.1.push(' ');
+            }
+            last.1.push_str(line.trim());
+            continue;
+        }
+        if let Some((key, val)) = line.split_once(':') {
+            fields.push((key.trim().to_owned(), val.trim().to_owned()));
+        }
+    }
+
+    let mut start_raw: Option<String> = None;
+    let mut end_raw: Option<String> = None;
+    let mut commandline: Option<String> = None;
+    let mut requested_by: Option<String> = None;
+    let mut error_line: Option<String> = None;
+    let mut deltas: Vec<PackageDelta> = Vec::new();
+
+    for (key, val) in fields {
+        match key.as_str() {
+            "Start-Date" => start_raw = Some(val),
+            "End-Date" => end_raw = Some(val),
+            "Commandline" => commandline = Some(val),
+            "Requested-By" => requested_by = Some(val),
+            "Error" => {
+                if !val.is_empty() {
+                    error_line = Some(val);
+                }
+            }
+            "Install" => deltas.extend(parse_apt_package_list(&val, DeltaKind::Install)),
+            "Upgrade" => deltas.extend(parse_apt_package_list(&val, DeltaKind::Upgrade)),
+            "Remove" => deltas.extend(parse_apt_package_list(&val, DeltaKind::Remove)),
+            "Purge" => deltas.extend(parse_apt_package_list(&val, DeltaKind::Purge)),
+            "Downgrade" => deltas.extend(parse_apt_package_list(&val, DeltaKind::Downgrade)),
+            "Reinstall" => deltas.extend(parse_apt_package_list(&val, DeltaKind::Reinstall)),
+            _ => {}
+        }
+    }
+
+    let start_str = start_raw?;
+    let started_utc = normalize_apt_timestamp(&start_str).unwrap_or(start_str);
+    let finished_utc = end_raw
+        .as_deref()
+        .map(|s| normalize_apt_timestamp(s).unwrap_or_else(|| s.to_owned()));
+
+    let status = if error_line.is_some() {
+        TxStatus::Failed
+    } else if finished_utc.is_some() {
+        TxStatus::Succeeded
+    } else {
+        TxStatus::Interrupted
+    };
+
+    let compact_ts: String = started_utc
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let base_id = format!("apt-history-{compact_ts}");
+    let count = seen_ids.entry(base_id.clone()).or_insert(0);
+    *count += 1;
+    let id = if *count == 1 {
+        base_id
+    } else {
+        format!("{base_id}-{count}")
+    };
+
+    let mut note_parts = Vec::new();
+    if let Some(cmd) = commandline
+        && !cmd.is_empty()
+    {
+        note_parts.push(cmd);
+    }
+    if let Some(req_by) = requested_by
+        && !req_by.is_empty()
+    {
+        note_parts.push(format!("by {req_by}"));
+    }
+    if let Some(err) = error_line {
+        note_parts.push(format!("error: {err}"));
+    }
+    let snapshot_note = if note_parts.is_empty() {
+        "APT history log".to_owned()
+    } else {
+        note_parts.join(" · ")
+    };
+
+    Some(TransactionRecord {
+        id,
+        started_utc,
+        finished_utc,
+        status,
+        snapshot_note,
+        deltas,
+    })
+}
+
+/// Reads and parses `/var/log/apt/history.log` under `root`, returning up to `limit`
+/// [`TransactionRecord`] entries newest first.
+///
+/// Refuses symlinks and bounds the read to [`MAX_LOG_READ`]. Returns an empty list if the file is
+/// absent, unreadable, a symlink, or exceeds [`MAX_LOG_READ`].
+pub fn load_apt_history_log(root: &SysRoot, limit: usize) -> Vec<TransactionRecord> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let path = root.path(APT_HISTORY_LOG);
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => {}
+        _ => return Vec::new(),
+    }
+
+    let Ok(file) = File::open(&path) else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_LOG_READ + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    if buf.len() as u64 > MAX_LOG_READ {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+
+    let mut seen_ids = std::collections::BTreeMap::new();
+    let mut records = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if !current.trim().is_empty()
+                && let Some(rec) = parse_apt_history_stanza(&current, &mut seen_ids)
+            {
+                records.push(rec);
+            }
+            current.clear();
+        } else {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    if !current.trim().is_empty()
+        && let Some(rec) = parse_apt_history_stanza(&current, &mut seen_ids)
+    {
+        records.push(rec);
+    }
+
+    records.reverse();
+    records.truncate(limit);
+    records
+}
+
+fn records_overlap_within_window(a: &TransactionRecord, b: &TransactionRecord) -> bool {
+    let (Some(ta), Some(tb)) = (
+        parse_timestamp_secs(&a.started_utc),
+        parse_timestamp_secs(&b.started_utc),
+    ) else {
+        return false;
+    };
+    if (ta - tb).abs() > DEDUP_WINDOW_SECS {
+        return false;
+    }
+    if a.deltas.is_empty() || b.deltas.is_empty() {
+        return false;
+    }
+    a.deltas
+        .iter()
+        .any(|da| b.deltas.iter().any(|db| da.name == db.name))
+}
+
+/// Loads and merges transaction history from both `<txlog_dir>/transactions.jsonl` and
+/// `/var/log/apt/history.log` under `root`, newest first.
+///
+/// Deduplicates entries whose timestamps are within ±15 seconds and share at least one package,
+/// preferring the richer `txlog` record over the APT log entry.
+pub fn load_combined_history(
+    root: &SysRoot,
+    txlog_dir: &Path,
+    limit: usize,
+) -> Vec<TransactionRecord> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let tx_records = load_history(txlog_dir, limit).unwrap_or_default();
+    let apt_records = load_apt_history_log(root, limit);
+
+    let mut combined: Vec<(TransactionRecord, bool)> = tx_records
+        .iter()
+        .cloned()
+        .map(|r| (r, true))
+        .collect();
+
+    for apt_rec in apt_records {
+        let duplicated = tx_records
+            .iter()
+            .any(|tx_rec| records_overlap_within_window(tx_rec, &apt_rec));
+        if !duplicated {
+            combined.push((apt_rec, false));
+        }
+    }
+
+    combined.sort_by(|(a, a_is_tx), (b, b_is_tx)| {
+        let ta = parse_timestamp_secs(&a.started_utc);
+        let tb = parse_timestamp_secs(&b.started_utc);
+        tb.cmp(&ta)
+            .then_with(|| b.started_utc.cmp(&a.started_utc))
+            .then_with(|| b_is_tx.cmp(a_is_tx))
+    });
+
+    combined.into_iter().take(limit).map(|(r, _)| r).collect()
 }
 
 /// Loads up to `limit` transaction records from `<state_dir>/transactions.jsonl`, newest first.
@@ -1318,5 +1827,248 @@ Remv gnome-shell [48.0-1]
         let backup =
             capture_package_list(&fake, "2026-11-22T13:05:00Z").expect("capture with flatpak");
         assert_eq!(backup.flatpak_system, ["io.mpv.Mpv", "org.mozilla.firefox"]);
+    }
+
+    // ---- Shared txlog append, APT history parser, combined deduplication ----
+
+    #[test]
+    fn append_shared_record_sets_0755_0644_and_refuses_symlinks() {
+        let tmp = TempDir::new("txlog-shared").expect("tmp");
+        let state_dir = tmp.path().join("shared-state");
+
+        let rec = TransactionRecord {
+            id: "tx-shared-1".to_owned(),
+            started_utc: "2026-12-06T10:00:00Z".to_owned(),
+            finished_utc: Some("2026-12-06T10:00:12Z".to_owned()),
+            status: TxStatus::Succeeded,
+            snapshot_note: "apply-plan".to_owned(),
+            deltas: vec![PackageDelta {
+                name: "pipewire".to_owned(),
+                arch: Some("amd64".to_owned()),
+                old_version: Some("1.4.1-1".to_owned()),
+                new_version: Some("1.4.2-1".to_owned()),
+                kind: DeltaKind::Upgrade,
+            }],
+        };
+
+        let log_path = append_shared_record(&state_dir, &rec).expect("append shared");
+        assert_eq!(mode(&state_dir), SHARED_DIR_MODE);
+        assert_eq!(mode(&log_path), SHARED_FILE_MODE);
+
+        let loaded = load_history(&state_dir, 10).expect("load shared");
+        assert_eq!(loaded, vec![rec.clone()]);
+
+        // Symlinked directory is refused.
+        let link_dir = tmp.path().join("link-shared");
+        std::os::unix::fs::symlink(&state_dir, &link_dir).expect("symlink dir");
+        assert!(append_shared_record(&link_dir, &rec).is_err());
+
+        // Symlinked transactions.jsonl is refused without touching target.
+        let bad_dir = tmp.path().join("bad-shared");
+        std::fs::create_dir(&bad_dir).expect("mkdir");
+        let victim = tmp.path().join("victim.txt");
+        std::fs::write(&victim, "untouched").expect("write");
+        std::os::unix::fs::symlink(&victim, bad_dir.join(TXLOG_FILE)).expect("symlink file");
+        assert!(append_shared_record(&bad_dir, &rec).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).expect("read"), "untouched");
+    }
+
+    #[test]
+    fn load_apt_history_log_parses_real_stanzas_multiline_and_refuses_symlinks() {
+        let tmp = TempDir::new("apt-history").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+        let log_path = root.path(APT_HISTORY_LOG);
+        std::fs::create_dir_all(log_path.parent().expect("parent")).expect("mkdir");
+
+        let sample = "\
+Start-Date: 2026-12-04  09:15:00
+Commandline: apt-get install -y pipewire
+Requested-By: tux (1000)
+Install: libspa-0.2-modules:amd64 (1.4.1-1, automatic), pipewire:amd64 (1.4.1-1)
+End-Date: 2026-12-04  09:15:18
+
+Start-Date: 2026-12-05  14:22:01
+Commandline: /usr/bin/apt-get upgrade --with-new-pkgs -y
+Requested-By: tux (1000)
+Upgrade: pipewire:amd64 (1.4.1-1, 1.4.2-1),
+ mesa-vulkan-drivers:amd64 (25.0.1-1, 25.0.2-1), mesa-vulkan-drivers:i386 (25.0.1-1, 25.0.2-1)
+Remove: old-helper:amd64 (0.9-1, automatic)
+Purge: legacy-conf:all (0.8-1)
+End-Date: 2026-12-05  14:22:45
+
+Start-Date: 2026-12-06  08:00:00
+Commandline: apt-get install broken-pkg
+Error: Sub-process /usr/bin/dpkg returned an error code (1)
+End-Date: 2026-12-06  08:00:09
+";
+        std::fs::write(&log_path, sample).expect("write history.log");
+
+        let records = load_apt_history_log(&root, 10);
+        assert_eq!(records.len(), 3);
+
+        // Newest first.
+        assert_eq!(records[0].started_utc, "2026-12-06T08:00:00Z");
+        assert_eq!(records[0].status, TxStatus::Failed);
+        assert!(records[0].snapshot_note.contains("broken-pkg"));
+        assert!(records[0].snapshot_note.contains("dpkg returned an error"));
+
+        assert_eq!(records[1].started_utc, "2026-12-05T14:22:01Z");
+        assert_eq!(records[1].finished_utc.as_deref(), Some("2026-12-05T14:22:45Z"));
+        assert_eq!(records[1].status, TxStatus::Succeeded);
+        assert!(records[1].snapshot_note.contains("apt-get upgrade"));
+        assert_eq!(records[1].deltas.len(), 5);
+        assert_eq!(
+            records[1].deltas[0],
+            PackageDelta {
+                name: "pipewire".to_owned(),
+                arch: Some("amd64".to_owned()),
+                old_version: Some("1.4.1-1".to_owned()),
+                new_version: Some("1.4.2-1".to_owned()),
+                kind: DeltaKind::Upgrade,
+            }
+        );
+        assert_eq!(records[1].deltas[1].name, "mesa-vulkan-drivers");
+        assert_eq!(records[1].deltas[1].arch.as_deref(), Some("amd64"));
+        assert_eq!(records[1].deltas[2].name, "mesa-vulkan-drivers");
+        assert_eq!(records[1].deltas[2].arch.as_deref(), Some("i386"));
+        assert_eq!(
+            records[1].deltas[3],
+            PackageDelta {
+                name: "old-helper".to_owned(),
+                arch: Some("amd64".to_owned()),
+                old_version: Some("0.9-1".to_owned()),
+                new_version: None,
+                kind: DeltaKind::Remove,
+            }
+        );
+        assert_eq!(
+            records[1].deltas[4],
+            PackageDelta {
+                name: "legacy-conf".to_owned(),
+                arch: Some("all".to_owned()),
+                old_version: Some("0.8-1".to_owned()),
+                new_version: None,
+                kind: DeltaKind::Purge,
+            }
+        );
+
+        // Oldest stanza: automatic flag stripped from Install version.
+        assert_eq!(records[2].started_utc, "2026-12-04T09:15:00Z");
+        assert_eq!(
+            records[2].deltas[0],
+            PackageDelta {
+                name: "libspa-0.2-modules".to_owned(),
+                arch: Some("amd64".to_owned()),
+                old_version: None,
+                new_version: Some("1.4.1-1".to_owned()),
+                kind: DeltaKind::Install,
+            }
+        );
+
+        // Limit is respected.
+        assert_eq!(load_apt_history_log(&root, 2).len(), 2);
+
+        // Symlinked history.log is refused.
+        let sym_tmp = TempDir::new("apt-history-sym").expect("tmp");
+        let sym_root = SysRoot::at(sym_tmp.path());
+        let sym_log = sym_root.path(APT_HISTORY_LOG);
+        std::fs::create_dir_all(sym_log.parent().expect("parent")).expect("mkdir");
+        std::os::unix::fs::symlink(&log_path, &sym_log).expect("symlink");
+        assert!(load_apt_history_log(&sym_root, 10).is_empty());
+    }
+
+    #[test]
+    fn load_combined_history_deduplicates_within_window_and_sorts_newest_first() {
+        let tmp = TempDir::new("combined-history").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+        let tx_dir = root.path("/var/lib/debian-update");
+
+        // Rich txlog record at 14:22:05Z (4 seconds after APT history log entry at 14:22:01).
+        let tx_rec = TransactionRecord {
+            id: "tx-helper-1".to_owned(),
+            started_utc: "2026-12-05T14:22:05Z".to_owned(),
+            finished_utc: Some("2026-12-05T14:22:46Z".to_owned()),
+            status: TxStatus::Succeeded,
+            snapshot_note: "apply-plan · snapshot none (ext4)".to_owned(),
+            deltas: vec![PackageDelta {
+                name: "pipewire".to_owned(),
+                arch: Some("amd64".to_owned()),
+                old_version: Some("1.4.1-1".to_owned()),
+                new_version: Some("1.4.2-1".to_owned()),
+                kind: DeltaKind::Upgrade,
+            }],
+        };
+        append_shared_record(&tx_dir, &tx_rec).expect("append tx");
+
+        // APT history log has:
+        // 1) An older distinct run (10:00:00) -> kept
+        // 2) A duplicate of tx-helper-1 (14:22:01, within 15s, overlapping pipewire) -> deduplicated
+        // 3) A newer distinct CLI run (16:30:00) -> kept and sorted first
+        let apt_log = root.path(APT_HISTORY_LOG);
+        std::fs::create_dir_all(apt_log.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &apt_log,
+            "\
+Start-Date: 2026-12-05  10:00:00
+Commandline: apt-get install mesa-utils
+Install: mesa-utils:amd64 (9.0.0-2)
+End-Date: 2026-12-05  10:00:05
+
+Start-Date: 2026-12-05  14:22:01
+Commandline: /usr/bin/apt-get upgrade --with-new-pkgs -y
+Upgrade: pipewire:amd64 (1.4.1-1, 1.4.2-1)
+End-Date: 2026-12-05  14:22:45
+
+Start-Date: 2026-12-05  16:30:00
+Commandline: apt-get install nvidia-smi
+Install: nvidia-smi:amd64 (570.124-1)
+End-Date: 2026-12-05  16:30:10
+",
+        )
+        .expect("write apt history");
+
+        let combined = load_combined_history(&root, &tx_dir, 10);
+        assert_eq!(combined.len(), 3);
+        assert_eq!(combined[0].started_utc, "2026-12-05T16:30:00Z");
+        assert_eq!(combined[0].deltas[0].name, "nvidia-smi");
+        // Richer txlog record won over the duplicate apt-history stanza.
+        assert_eq!(combined[1].id, "tx-helper-1");
+        assert_eq!(combined[1].snapshot_note, "apply-plan · snapshot none (ext4)");
+        assert_eq!(combined[2].started_utc, "2026-12-05T10:00:00Z");
+        assert_eq!(combined[2].deltas[0].name, "mesa-utils");
+    }
+
+    #[test]
+    fn diff_installed_packages_detects_install_upgrade_downgrade_and_remove() {
+        let mk = |name: &str, ver: &str, arch: &str| dpkg::Package {
+            name: name.to_owned(),
+            version: ver.to_owned(),
+            arch: arch.to_owned(),
+            status: "ii ".to_owned(),
+            source: name.to_owned(),
+        };
+        let before = vec![
+            mk("pipewire", "1.4.1-1", "amd64"),
+            mk("mesa", "25.0.2-1", "amd64"),
+            mk("old-tool", "0.5-1", "amd64"),
+            mk("unchanged", "1.0-1", "amd64"),
+        ];
+        let after = vec![
+            mk("pipewire", "1.4.2-1", "amd64"),
+            mk("mesa", "25.0.1-1", "amd64"),
+            mk("new-tool", "2.0-1", "amd64"),
+            mk("unchanged", "1.0-1", "amd64"),
+        ];
+
+        let deltas = diff_installed_packages(&before, &after);
+        assert_eq!(deltas.len(), 4);
+        assert_eq!(deltas[0].name, "mesa");
+        assert_eq!(deltas[0].kind, DeltaKind::Downgrade);
+        assert_eq!(deltas[1].name, "new-tool");
+        assert_eq!(deltas[1].kind, DeltaKind::Install);
+        assert_eq!(deltas[2].name, "old-tool");
+        assert_eq!(deltas[2].kind, DeltaKind::Remove);
+        assert_eq!(deltas[3].name, "pipewire");
+        assert_eq!(deltas[3].kind, DeltaKind::Upgrade);
     }
 }

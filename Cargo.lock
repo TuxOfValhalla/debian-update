@@ -716,7 +716,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "debian-update-check"
-version = "26.12.1"
+version = "26.12.2"
 dependencies = [
  "debian-update-core",
  "serde_json",
@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "debian-update-cli"
-version = "26.12.1"
+version = "26.12.2"
 dependencies = [
  "debian-update-core",
  "debian-update-i18n",
@@ -733,18 +733,20 @@ dependencies = [
 
 [[package]]
 name = "debian-update-core"
-version = "26.12.1"
+version = "26.12.2"
 dependencies = [
  "debian-update-core",
+ "jpeg-encoder",
  "nix",
  "norse-rustguard",
  "norse-rustguard-desktop",
+ "png 0.18.1",
  "serde_json",
 ]
 
 [[package]]
 name = "debian-update-gui"
-version = "26.12.1"
+version = "26.12.2"
 dependencies = [
  "debian-update-core",
  "debian-update-i18n",
@@ -757,14 +759,14 @@ dependencies = [
 
 [[package]]
 name = "debian-update-helper"
-version = "26.12.1"
+version = "26.12.2"
 dependencies = [
  "debian-update-core",
 ]
 
 [[package]]
 name = "debian-update-i18n"
-version = "26.12.1"
+version = "26.12.2"
 dependencies = [
  "debian-update-core",
  "serde_json",
@@ -772,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "debian-update-probe"
-version = "26.12.1"
+version = "26.12.2"
 dependencies = [
  "debian-update-core",
  "serde_json",
@@ -780,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "debian-update-tray"
-version = "26.12.1"
+version = "26.12.2"
 dependencies = [
  "debian-update-core",
  "debian-update-i18n",
@@ -788,6 +790,7 @@ dependencies = [
  "ksni",
  "nix",
  "png 0.18.1",
+ "resvg",
  "serde_json",
  "tokio",
  "zbus",
@@ -1647,6 +1650,12 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
 ]
+
+[[package]]
+name = "jpeg-encoder"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b454d911ac55068f53495488d8ccd0646eaa540c033a28ee15b07838afafb01f"
 
 [[package]]
 name = "js-sys"

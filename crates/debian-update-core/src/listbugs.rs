@@ -19,9 +19,12 @@
 //! packages?" even with `apt-get -y`. The install step sets [`HOOK_ENV`] for its one run.
 
 use crate::apt::PackageName;
+use crate::distro::{self, DistroProfile};
 use crate::listchanges::plain_text;
 use crate::progress::Bug;
 use crate::runner::{Cmd, CommandRunner};
+use crate::shield;
+use crate::sysroot::SysRoot;
 use std::io;
 use std::time::Duration;
 
@@ -80,9 +83,70 @@ pub fn command(pkgs: &[(String, String)]) -> Cmd {
         .timeout(TIMEOUT)
 }
 
+/// Returns `true` when `apt-listbugs` (`bugs.debian.org`) is appropriate for the host OS under
+/// `root`.
+///
+/// Ubuntu, official Ubuntu flavors, Ubuntu-based Linux Mint, Pop!_OS, Zorin OS, and Devuan do not
+/// track package versions against Debian's BTS, so `apt-listbugs` is gated off there.
+#[must_use]
+pub fn is_supported_on_root(root: &SysRoot) -> bool {
+    if !distro::has_os_identity(root) {
+        return true;
+    }
+    let profile = DistroProfile::detect(root);
+    shield::allows_apt_listbugs(&profile)
+}
+
+/// Checks release-critical bugs using `apt-listbugs` only when `profile` is Debian or an allowed
+/// Debian derivative.
+///
+/// On non-Debian / Ubuntu-family distributions (Linux Mint, Ubuntu, official Ubuntu flavors,
+/// Pop!_OS, Zorin OS, etc.), returns [`BugsCheck::NotInstalled`] immediately without running
+/// `apt-listbugs` or querying `bugs.debian.org`.
+pub fn check_for_profile(
+    profile: &DistroProfile,
+    runner: &dyn CommandRunner,
+    pkgs: &[(String, String)],
+) -> BugsCheck {
+    if !shield::allows_apt_listbugs(profile) {
+        return BugsCheck::NotInstalled;
+    }
+    check_raw(runner, pkgs)
+}
+
+/// Checks release-critical bugs using `apt-listbugs` only when the OS detected under `root` is
+/// Debian or an allowed Debian derivative.
+///
+/// On Ubuntu-family distributions (Linux Mint, Ubuntu, Pop!_OS, etc.), returns
+/// [`BugsCheck::NotInstalled`] immediately without invoking `runner`.
+pub fn check_for_root(
+    root: &SysRoot,
+    runner: &dyn CommandRunner,
+    pkgs: &[(String, String)],
+) -> BugsCheck {
+    if !is_supported_on_root(root) {
+        return BugsCheck::NotInstalled;
+    }
+    check_raw(runner, pkgs)
+}
+
 /// The release-critical bugs (as apt-listbugs is configured) of the planned new versions, as the
 /// normal user. No valid package: `Ok` and empty, without a call.
+///
+/// On live non-Debian / Ubuntu-family hosts, this gates off cleanly without querying
+/// `bugs.debian.org`.
 pub fn check(runner: &dyn CommandRunner, pkgs: &[(String, String)]) -> BugsCheck {
+    #[cfg(not(test))]
+    {
+        let host = SysRoot::real();
+        if !is_supported_on_root(&host) {
+            return BugsCheck::NotInstalled;
+        }
+    }
+    check_raw(runner, pkgs)
+}
+
+fn check_raw(runner: &dyn CommandRunner, pkgs: &[(String, String)]) -> BugsCheck {
     if pkg_args(pkgs).is_empty() {
         return BugsCheck::Ok(Vec::new());
     }

@@ -65,22 +65,29 @@ pub fn show_conffiles_page(
     previews: &BTreeMap<PathBuf, DiffPreview>,
     state: &mut ConffilesPageState,
 ) -> ConffilesPageAction {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let t = theme::tokens_of(ui);
     let mut action = ConffilesPageAction::None;
 
     head(
         ui,
-        "Configuration files",
-        Some("Settings files saved during updates. Nothing is changed until you choose an action."),
+        i18n.get(Key::GUI_CONF_TITLE),
+        Some(i18n.get(Key::GUI_CONF_SUB)),
         |ui| {
-            let refresh =
-                widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small);
+            let refresh = widgets::button(
+                ui,
+                i18n.get(Key::GUI_COMMON_REFRESH),
+                Some(Icon::Restart),
+                Kind::Ghost,
+                Size::Small,
+            );
             help_card::attach(
                 &refresh,
                 &HelpCardSpec {
                     title: "Refresh configuration files".to_owned(),
                     plain_summary: "Scans for configuration files saved during package updates without modifying anything.".to_owned(),
-                    badges: vec!["Read-only".to_owned()],
+                    badges: vec![i18n.get(Key::GUI_COMMON_READ_ONLY).to_owned()],
                     tech_detail: Some(
                         "Checks /etc for dpkg/ucf saved configuration files.".to_owned(),
                     ),
@@ -97,7 +104,7 @@ pub fn show_conffiles_page(
         if !scan.warnings.is_empty() {
             widgets::notice(ui, Tone::Warn, Icon::Info, |ui| {
                 ui.spacing_mut().item_spacing.y = space::XS;
-                widgets::label(ui, "Scan notes", Txt::Label, t.text);
+                widgets::label(ui, i18n.get(Key::GUI_CONF_SCAN_NOTES), Txt::Label, t.text);
                 for warning in &scan.warnings {
                     widgets::label(ui, warning, Txt::Small, t.text_muted);
                 }
@@ -107,18 +114,13 @@ pub fn show_conffiles_page(
         let groups = scan.grouped();
         if groups.is_empty() {
             widgets::notice(ui, Tone::Ok, Icon::Ok, |ui| {
-                widgets::label(
-                    ui,
-                    "No pending configuration files were found.",
-                    Txt::Body,
-                    t.text,
-                );
+                widgets::label(ui, i18n.get(Key::GUI_CONF_EMPTY), Txt::Body, t.text);
             });
             return;
         }
 
         for (group_idx, group_summary) in groups.iter().enumerate() {
-            widgets::section_cap(ui, group_title(group_summary.group), group_idx == 0);
+            widgets::section_cap(ui, group_title(ui, group_summary.group), group_idx == 0);
             for entry in &group_summary.entries {
                 let preview = previews.get(&entry.artifact_path);
                 if let Some(choice) = show_entry_card(ui, entry, preview, state, &t) {
@@ -134,23 +136,27 @@ pub fn show_conffiles_page(
     action
 }
 
-fn group_title(group: ConffileGroup) -> &'static str {
+fn group_title(ui: &Ui, group: ConffileGroup) -> &'static str {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     match group {
-        ConffileGroup::AuthAndAccess => "Login and access",
-        ConffileGroup::Boot => "Boot and startup",
-        ConffileGroup::Network => "Network",
-        ConffileGroup::Services => "Services",
-        ConffileGroup::Desktop => "Desktop",
-        ConffileGroup::Other => "Other settings",
+        ConffileGroup::AuthAndAccess => i18n.get(Key::GUI_CONF_GRP_AUTH),
+        ConffileGroup::Boot => i18n.get(Key::GUI_DOCTOR_CAT_BOOT),
+        ConffileGroup::Network => i18n.get(Key::GUI_CONF_GRP_NET),
+        ConffileGroup::Services => i18n.get(Key::GUI_DOCTOR_CAT_SERVICES),
+        ConffileGroup::Desktop => i18n.get(Key::GUI_DOCTOR_CAT_DESKTOP),
+        ConffileGroup::Other => i18n.get(Key::GUI_CONF_GRP_OTHER),
     }
 }
 
-fn recommendation_badge(rec: Recommendation) -> (&'static str, Tone, Option<Icon>) {
+fn recommendation_badge(ui: &Ui, rec: Recommendation) -> (&'static str, Tone, Option<Icon>) {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     match rec {
-        Recommendation::KeepMine => ("Recommended: Keep mine", Tone::Ok, Some(Icon::Shield)),
-        Recommendation::TakeNew => ("Recommended: Take new", Tone::Info, None),
-        Recommendation::ReviewMerge => ("Recommended: Review changes", Tone::Warn, None),
-        Recommendation::CleanOldBackup => ("Recommended: Remove old backup", Tone::Neutral, None),
+        Recommendation::KeepMine => (i18n.get(Key::GUI_CONF_REC_KEEP), Tone::Ok, Some(Icon::Shield)),
+        Recommendation::TakeNew => (i18n.get(Key::GUI_CONF_REC_TAKE), Tone::Info, None),
+        Recommendation::ReviewMerge => (i18n.get(Key::GUI_CONF_REC_REVIEW), Tone::Warn, None),
+        Recommendation::CleanOldBackup => (i18n.get(Key::GUI_CONF_REC_CLEAN), Tone::Neutral, None),
     }
 }
 
@@ -186,6 +192,8 @@ fn show_entry_card(
     state: &mut ConffilesPageState,
     t: &Tokens,
 ) -> Option<Choice> {
+    use debian_update_i18n::Key;
+    let i18n = crate::i18n_of(ui);
     let mut chosen = None;
     let is_redacted = entry.sensitive || matches!(preview, Some(DiffPreview::Redacted));
     let display_name = entry
@@ -203,9 +211,9 @@ fn show_entry_card(
                 ui.spacing_mut().item_spacing.x = space::MD;
                 widgets::label_line(ui, &display_name, Txt::Title, t.text);
                 if entry.sensitive {
-                    widgets::badge(ui, "Protected", Tone::Warn, Some(Icon::Lock));
+                    widgets::badge(ui, i18n.get(Key::GUI_CONF_PROTECTED), Tone::Warn, Some(Icon::Lock));
                 }
-                let (rec_text, rec_tone, rec_icon) = recommendation_badge(entry.recommendation);
+                let (rec_text, rec_tone, rec_icon) = recommendation_badge(ui, entry.recommendation);
                 widgets::badge(ui, rec_text, rec_tone, rec_icon);
             });
 
@@ -218,7 +226,7 @@ fn show_entry_card(
                 .ctx()
                 .data(|d| d.get_temp::<bool>(meta_key))
                 .unwrap_or(false);
-            let meta_exp = widgets::expander(ui, "File details", meta_open);
+            let meta_exp = widgets::expander(ui, i18n.get(Key::GUI_CONF_FILE_DETAILS), meta_open);
             help_card::attach(
                 &meta_exp,
                 &entry_help_spec(entry, &display_name, &entry.reason),
@@ -264,19 +272,20 @@ fn show_entry_card(
                 widgets::notice(ui, Tone::Neutral, Icon::Lock, |ui| {
                     widgets::label(
                         ui,
-                        "Contents hidden to protect login and security settings.",
+                        i18n.get(Key::GUI_CONF_HIDDEN_NOTICE),
                         Txt::Small,
                         t.text_muted,
                     );
                 });
             } else {
                 let open = state.is_expanded(&entry.artifact_path);
-                let diff_exp = widgets::expander(ui, "Show changes", open);
+                let show_changes = i18n.get(Key::GUI_CONF_SHOW_CHANGES);
+                let diff_exp = widgets::expander(ui, show_changes, open);
                 help_card::attach(
                     &diff_exp,
                     &entry_help_spec(
                         entry,
-                        "Show changes",
+                        show_changes,
                         "Compares your active configuration file with the version saved during the update.",
                     ),
                 );
@@ -289,15 +298,19 @@ fn show_entry_card(
             }
 
             // Explicit choice buttons.
+            let keep_lbl = i18n.get(Key::GUI_CONF_BTN_KEEP);
+            let take_lbl = i18n.get(Key::GUI_CONF_BTN_TAKE);
+            let remove_old_lbl = i18n.get(Key::GUI_CONF_BTN_REMOVE_OLD);
+            let leave_lbl = i18n.get(Key::GUI_CONF_BTN_LEAVE);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = space::MD;
                 if entry.kind.is_dist() {
-                    let keep = widgets::button(ui, "Keep mine", None, Kind::Normal, Size::Small);
+                    let keep = widgets::button(ui, keep_lbl, None, Kind::Normal, Size::Small);
                     help_card::attach(
                         &keep,
                         &entry_help_spec(
                             entry,
-                            "Keep mine",
+                            keep_lbl,
                             "Keeps your current configuration file and removes the extra saved copy.",
                         ),
                     );
@@ -306,12 +319,12 @@ fn show_entry_card(
                     }
                     if !is_redacted {
                         let take =
-                            widgets::button(ui, "Take new", None, Kind::Normal, Size::Small);
+                            widgets::button(ui, take_lbl, None, Kind::Normal, Size::Small);
                         help_card::attach(
                             &take,
                             &entry_help_spec(
                                 entry,
-                                "Take new",
+                                take_lbl,
                                 "Replaces your active configuration file with the newer package default.",
                             ),
                         );
@@ -323,7 +336,7 @@ fn show_entry_card(
                     if !entry.sensitive {
                         let remove = widgets::button(
                             ui,
-                            "Remove old backup",
+                            remove_old_lbl,
                             None,
                             Kind::Normal,
                             Size::Small,
@@ -332,7 +345,7 @@ fn show_entry_card(
                             &remove,
                             &entry_help_spec(
                                 entry,
-                                "Remove old backup",
+                                remove_old_lbl,
                                 "Deletes the old backup file while keeping your active configuration.",
                             ),
                         );
@@ -341,12 +354,12 @@ fn show_entry_card(
                         }
                     }
                 } else if entry.kind.is_new() {
-                    let keep = widgets::button(ui, "Keep mine", None, Kind::Normal, Size::Small);
+                    let keep = widgets::button(ui, keep_lbl, None, Kind::Normal, Size::Small);
                     help_card::attach(
                         &keep,
                         &entry_help_spec(
                             entry,
-                            "Keep mine",
+                            keep_lbl,
                             "Keeps your current configuration file and clears the pending copy.",
                         ),
                     );
@@ -355,12 +368,12 @@ fn show_entry_card(
                     }
                 }
 
-                let leave = widgets::button(ui, "Leave alone", None, Kind::Ghost, Size::Small);
+                let leave = widgets::button(ui, leave_lbl, None, Kind::Ghost, Size::Small);
                 help_card::attach(
                     &leave,
                     &entry_help_spec(
                         entry,
-                        "Leave alone",
+                        leave_lbl,
                         "Leaves both files untouched so you can decide later.",
                     ),
                 );
@@ -409,7 +422,7 @@ fn show_diff_preview(ui: &mut Ui, preview: Option<&DiffPreview>, t: &Tokens) {
                 Some(DiffPreview::Identical) => {
                     widgets::label(
                         ui,
-                        "Both files have identical contents.",
+                        crate::tr(ui, debian_update_i18n::Key::GUI_CONF_DIFF_IDENTICAL),
                         Txt::Small,
                         t.text_muted,
                     );
@@ -417,7 +430,7 @@ fn show_diff_preview(ui: &mut Ui, preview: Option<&DiffPreview>, t: &Tokens) {
                 Some(DiffPreview::BaseMissing) => {
                     widgets::label(
                         ui,
-                        "The active configuration file does not exist.",
+                        crate::tr(ui, debian_update_i18n::Key::GUI_CONF_DIFF_MISSING),
                         Txt::Small,
                         t.text_muted,
                     );
@@ -425,7 +438,7 @@ fn show_diff_preview(ui: &mut Ui, preview: Option<&DiffPreview>, t: &Tokens) {
                 Some(DiffPreview::Binary) => {
                     widgets::label(
                         ui,
-                        "Preview unavailable because one of the files is binary.",
+                        crate::tr(ui, debian_update_i18n::Key::GUI_CONF_DIFF_BINARY),
                         Txt::Small,
                         t.text_muted,
                     );
@@ -433,7 +446,7 @@ fn show_diff_preview(ui: &mut Ui, preview: Option<&DiffPreview>, t: &Tokens) {
                 Some(DiffPreview::TooLarge) => {
                     widgets::label(
                         ui,
-                        "Preview unavailable because the file is too large to display.",
+                        crate::tr(ui, debian_update_i18n::Key::GUI_CONF_DIFF_TOO_LARGE),
                         Txt::Small,
                         t.text_muted,
                     );
@@ -441,7 +454,11 @@ fn show_diff_preview(ui: &mut Ui, preview: Option<&DiffPreview>, t: &Tokens) {
                 Some(DiffPreview::Unreadable(reason)) => {
                     widgets::label(
                         ui,
-                        format!("Preview unavailable: {reason}"),
+                        crate::tr_fmt(
+                            ui,
+                            debian_update_i18n::Key::GUI_CONF_DIFF_UNREADABLE,
+                            &[("reason", reason)],
+                        ),
                         Txt::Small,
                         t.text_muted,
                     );
@@ -449,7 +466,7 @@ fn show_diff_preview(ui: &mut Ui, preview: Option<&DiffPreview>, t: &Tokens) {
                 Some(DiffPreview::Redacted) => {
                     widgets::label(
                         ui,
-                        "Contents hidden to protect login and security settings.",
+                        crate::tr(ui, debian_update_i18n::Key::GUI_CONF_HIDDEN_NOTICE),
                         Txt::Small,
                         t.text_muted,
                     );
@@ -457,7 +474,7 @@ fn show_diff_preview(ui: &mut Ui, preview: Option<&DiffPreview>, t: &Tokens) {
                 None => {
                     widgets::label(
                         ui,
-                        "Preview has not been loaded yet.",
+                        crate::tr(ui, debian_update_i18n::Key::GUI_CONF_DIFF_NOT_LOADED),
                         Txt::Small,
                         t.text_muted,
                     );

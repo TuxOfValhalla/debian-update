@@ -357,23 +357,41 @@ pub fn show_readonly_probes_dialog(
                     ui.set_width(card_w);
                     ui.spacing_mut().item_spacing.y = space::MD;
 
-                    widgets::label(ui, "Read-only system diagnostics", Txt::Heading, t.text_strong);
+                    let i18n = crate::i18n(ctx);
                     widgets::label(
                         ui,
-                        "Choose which read-only checks RustGuard may run without asking for a password each time. Private keys, passwords, and personal files are never read; any install or change always requires admin authentication.",
+                        i18n.get(debian_update_i18n::Key::GUI_PROBES_DIALOG_TITLE),
+                        Txt::Heading,
+                        t.text_strong,
+                    );
+                    widgets::label(
+                        ui,
+                        i18n.get(debian_update_i18n::Key::GUI_PROBES_DIALOG_DESC),
                         Txt::Small,
                         t.text_muted,
                     );
 
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = space::SM;
-                        if widgets::button(ui, "Select all", None, Kind::Ghost, Size::Small)
-                            .clicked()
+                        if widgets::button(
+                            ui,
+                            i18n.get(debian_update_i18n::Key::GUI_PROBES_SELECT_ALL),
+                            None,
+                            Kind::Ghost,
+                            Size::Small,
+                        )
+                        .clicked()
                         {
                             *draft = ProbeCategory::ALL.into_iter().collect();
                         }
-                        if widgets::button(ui, "Clear all", None, Kind::Ghost, Size::Small)
-                            .clicked()
+                        if widgets::button(
+                            ui,
+                            i18n.get(debian_update_i18n::Key::GUI_PROBES_CLEAR_ALL),
+                            None,
+                            Kind::Ghost,
+                            Size::Small,
+                        )
+                        .clicked()
                         {
                             draft.clear();
                         }
@@ -425,9 +443,9 @@ pub fn show_readonly_probes_dialog(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = space::MD;
                         let save_lbl = if draft.is_empty() {
-                            "Disable all"
+                            i18n.get(debian_update_i18n::Key::GUI_PROBES_DISABLE_ALL)
                         } else {
-                            "Save permissions"
+                            i18n.get(debian_update_i18n::Key::GUI_PROBES_SAVE_PERMS)
                         };
                         if widgets::button(ui, save_lbl, Some(Icon::Check), Kind::Primary, Size::Normal)
                             .clicked()
@@ -437,13 +455,26 @@ pub fn show_readonly_probes_dialog(
                             };
                             result = ReadonlyProbesDialogResult::Save(cfg.to_csv());
                         }
-                        if widgets::button(ui, "Cancel", None, Kind::Normal, Size::Normal).clicked()
+                        if widgets::button(
+                            ui,
+                            i18n.get(debian_update_i18n::Key::GUI_COMMON_CANCEL),
+                            None,
+                            Kind::Normal,
+                            Size::Normal,
+                        )
+                        .clicked()
                         {
                             result = ReadonlyProbesDialogResult::Cancel;
                         }
                         if has_active
-                            && widgets::button(ui, "Revoke all", None, Kind::Ghost, Size::Small)
-                                .clicked()
+                            && widgets::button(
+                                ui,
+                                i18n.get(debian_update_i18n::Key::GUI_PROBES_REVOKE_ALL),
+                                None,
+                                Kind::Ghost,
+                                Size::Small,
+                            )
+                            .clicked()
                         {
                             result = ReadonlyProbesDialogResult::RevokeAll;
                         }
@@ -639,26 +670,43 @@ pub fn show_dialog(
 }
 
 fn show_failure_body(ui: &mut Ui, failure: &RustGuardFailure, t: &Tokens) -> Option<DialogResult> {
+    use debian_update_i18n::Key as I18nKey;
+    let i18n = crate::i18n_of(ui);
     let mut out = None;
 
     // Header
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::LG;
         widgets::tile(ui, Icon::Shield, Tone::Bad, false, size::TILE);
-        widgets::label(ui, "Update stopped", Txt::Heading, t.text_strong);
+        widgets::label(
+            ui,
+            i18n.get(I18nKey::GUI_FAILURE_TITLE),
+            Txt::Heading,
+            t.text_strong,
+        );
     });
 
     // 1. One-sentence cause
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = space::SM;
-        widgets::label(ui, "WHAT HAPPENED", Txt::Caption, t.text_muted);
+        widgets::label(
+            ui,
+            i18n.get(I18nKey::GUI_FAILURE_WHAT_HAPPENED),
+            Txt::Caption,
+            t.text_muted,
+        );
         widgets::label(ui, &failure.cause, Txt::Body, t.text);
     });
 
     // 2. What is safe now
     widgets::notice(ui, Tone::Ok, Icon::Shield, |ui| {
         ui.spacing_mut().item_spacing.y = space::XS;
-        widgets::label(ui, "WHAT IS SAFE NOW", Txt::Caption, t.text_muted);
+        widgets::label(
+            ui,
+            i18n.get(I18nKey::GUI_FAILURE_WHAT_IS_SAFE),
+            Txt::Caption,
+            t.text_muted,
+        );
         widgets::label(ui, &failure.safe_now, Txt::Body, t.text);
     });
 
@@ -666,7 +714,12 @@ fn show_failure_body(ui: &mut Ui, failure: &RustGuardFailure, t: &Tokens) -> Opt
     if !failure.heal_actions.is_empty() {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = space::MD;
-            widgets::label(ui, "RECOVERY OPTIONS", Txt::Caption, t.text_muted);
+            widgets::label(
+                ui,
+                i18n.get(I18nKey::GUI_FAILURE_RECOVERY_OPTIONS),
+                Txt::Caption,
+                t.text_muted,
+            );
             for action in &failure.heal_actions {
                 Frame::new()
                     .fill(t.surface)
@@ -704,13 +757,27 @@ fn show_failure_body(ui: &mut Ui, failure: &RustGuardFailure, t: &Tokens) -> Opt
     ui.add_space(space::SM);
     ui.horizontal(|ui| {
         if failure.allow_ask_agent
-            && widgets::button(ui, "Ask agent", Some(Icon::Info), Kind::Ghost, Size::Normal)
-                .clicked()
+            && widgets::button(
+                ui,
+                i18n.get(I18nKey::GUI_FAILURE_ASK_AGENT),
+                Some(Icon::Info),
+                Kind::Ghost,
+                Size::Normal,
+            )
+            .clicked()
         {
             out = Some(DialogResult::Action("ask_agent".to_owned()));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::button(ui, "Close", None, Kind::Normal, Size::Normal).clicked() {
+            if widgets::button(
+                ui,
+                i18n.get(I18nKey::GUI_COMMON_CLOSE),
+                None,
+                Kind::Normal,
+                Size::Normal,
+            )
+            .clicked()
+            {
                 out = Some(DialogResult::SafeCancel);
             }
         });
@@ -719,7 +786,7 @@ fn show_failure_body(ui: &mut Ui, failure: &RustGuardFailure, t: &Tokens) -> Opt
     if failure.allow_ask_agent {
         widgets::label(
             ui,
-            "Read-only diagnostic help. Nothing changes without your approval.",
+            i18n.get(I18nKey::GUI_FAILURE_ASK_AGENT_HINT),
             Txt::Small,
             t.text_muted,
         );
@@ -875,7 +942,7 @@ pub fn show_progress_modal(
                     widgets::label(ui, &modal.step, Txt::Small, t.text_muted);
                     widgets::label(
                         ui,
-                        "Please wait while packages are verified and installed safely.",
+                        crate::tr(ui, debian_update_i18n::Key::GUI_PROGRESS_WAIT_HINT),
                         Txt::Caption,
                         t.text_muted,
                     );

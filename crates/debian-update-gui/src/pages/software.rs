@@ -1,4 +1,4 @@
-//! Software manager page: Debian APT packages and system-wide Flatpak applications.
+//! Software manager page: APT packages and system-wide Flatpak applications.
 //!
 //! Focuses exclusively on real package management (APT + Flatpak; Curated applications live on
 //! their own dedicated page). Renders real PNG/SVG application icons when present on disk, with a
@@ -30,14 +30,14 @@ pub struct InstalledSoftwareItem {
     pub name: String,
     /// Installed version or branch.
     pub version: String,
-    /// Origin label (e.g. `"Debian APT"` or `"flathub"`).
+    /// Origin label (e.g. `"APT"` or `"flathub"`).
     pub origin: String,
 }
 
 /// Read-only environment data rendered by [`show_software_page`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SoftwarePageModel {
-    /// Number of installed Debian packages tracked by dpkg/APT.
+    /// Number of installed system packages tracked by dpkg/APT.
     pub debian_installed_count: usize,
     /// Number of system-wide Flatpak applications.
     pub flatpak_system_count: usize,
@@ -45,21 +45,21 @@ pub struct SoftwarePageModel {
     pub flatpak_available: bool,
     /// Installed system-wide Flatpak applications.
     pub installed_flatpaks: Vec<InstalledSoftwareItem>,
-    /// Manually installed Debian APT packages.
+    /// Manually installed APT packages.
     pub installed_apt_apps: Vec<InstalledSoftwareItem>,
 }
 
 /// Active primary tab on the Software page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SoftwareTab {
-    /// Search and install packages from Debian APT and Flathub.
+    /// Search and install packages from APT and Flathub.
     #[default]
     Search,
     /// Inspect and remove installed Flatpak apps and manually installed APT packages.
     Installed,
 }
 
-/// Source filter narrowing results to Debian APT, Flatpak, or both.
+/// Source filter narrowing results to APT, Flatpak, or both.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SoftwareSourceFilter {
     #[default]
@@ -72,7 +72,7 @@ impl SoftwareSourceFilter {
     const fn label(self) -> &'static str {
         match self {
             SoftwareSourceFilter::All => "All sources",
-            SoftwareSourceFilter::Apt => "Debian APT",
+            SoftwareSourceFilter::Apt => "APT",
             SoftwareSourceFilter::Flatpak => "Flatpak",
         }
     }
@@ -94,7 +94,7 @@ impl SoftwareSourceFilter {
 pub struct SoftwarePageState {
     /// Active tab (Search & Install vs Installed).
     pub tab: SoftwareTab,
-    /// Source filter (All, Debian APT, Flatpak).
+    /// Source filter (All, APT, Flatpak).
     pub source_filter: SoftwareSourceFilter,
     /// Search input for APT + Flathub lookup.
     pub query: String,
@@ -193,9 +193,9 @@ pub enum SoftwarePageAction {
     Refresh,
     /// User submitted a combined APT + Flatpak search query.
     SearchSoftware(String),
-    /// User requested installing a Debian APT package (with full dependency resolution).
+    /// User requested installing an APT package (with full dependency resolution).
     InstallApt(String),
-    /// User requested removing an installed Debian APT package.
+    /// User requested removing an installed APT package.
     RemoveApt(String),
     /// User requested installing a system-wide Flatpak application.
     InstallFlatpak(String),
@@ -210,28 +210,35 @@ pub enum SoftwarePageAction {
     UpdateAllFlatpaks,
 }
 
-/// Renders the Software page (Debian APT + Flatpak).
+/// Renders the Software page (APT + Flatpak).
 pub fn show_software_page(
     ui: &mut Ui,
     model: &SoftwarePageModel,
     state: &mut SoftwarePageState,
 ) -> SoftwarePageAction {
+    use debian_update_i18n::Key as I18nKey;
+    let i18n = crate::i18n_of(ui);
     let t = theme::tokens_of(ui);
     let mut action = SoftwarePageAction::None;
 
     head(
         ui,
-        "Software",
-        Some("Search, install, and manage Debian APT packages and system-wide Flatpak applications."),
+        i18n.get(I18nKey::GUI_SW_TITLE),
+        Some(i18n.get(I18nKey::GUI_SW_SUB)),
         |ui| {
-            let refresh =
-                widgets::button(ui, "Refresh", Some(Icon::Restart), Kind::Ghost, Size::Small);
+            let refresh = widgets::button(
+                ui,
+                i18n.get(I18nKey::GUI_COMMON_REFRESH),
+                Some(Icon::Restart),
+                Kind::Ghost,
+                Size::Small,
+            );
             help_card::attach(
                 &refresh,
                 &HelpCardSpec {
                     title: "Refresh installed software".to_owned(),
-                    plain_summary: "Reloads installed Debian APT packages and system-wide Flatpak applications.".to_owned(),
-                    badges: vec!["Read-only".to_owned()],
+                    plain_summary: "Reloads installed APT packages and system-wide Flatpak applications.".to_owned(),
+                    badges: vec![i18n.get(I18nKey::GUI_COMMON_READ_ONLY).to_owned()],
                     tech_detail: None,
                     related_command: None,
                 },
@@ -240,18 +247,19 @@ pub fn show_software_page(
                 action = SoftwarePageAction::Refresh;
             }
             ui.add_enabled_ui(model.flatpak_available, |ui| {
+                let upd_fp_lbl = i18n.get(I18nKey::GUI_SW_UPDATE_FLATPAKS);
                 let resp = widgets::button(
                     ui,
-                    "Update all Flatpaks",
+                    upd_fp_lbl,
                     Some(Icon::Update),
                     Kind::Normal,
                     Size::Small,
                 )
-                .on_disabled_hover_text("Flatpak is not installed on this system.");
+                .on_disabled_hover_text(i18n.get(I18nKey::GUI_SW_FLATPAK_NOT_INSTALLED_TIP));
                 help_card::attach(
                     &resp,
                     &HelpCardSpec {
-                        title: "Update all Flatpaks".to_owned(),
+                        title: upd_fp_lbl.to_owned(),
                         plain_summary: "Updates all Flatpak applications installed for this computer.".to_owned(),
                         badges: vec!["System-wide".to_owned()],
                         tech_detail: Some(
@@ -315,7 +323,9 @@ pub fn show_software_page(
 }
 
 fn show_environment_summary(ui: &mut Ui, model: &SoftwarePageModel, t: &Tokens) {
-    widgets::section_cap(ui, "Package environment", true);
+    use debian_update_i18n::Key as I18nKey;
+    let i18n = crate::i18n_of(ui);
+    widgets::section_cap(ui, i18n.get(I18nKey::GUI_SW_ENV_CAP), true);
 
     widgets::card(ui, widgets::pad(), radius::LG, |ui| {
         ui.spacing_mut().item_spacing.y = space::MD;
@@ -327,26 +337,39 @@ fn show_environment_summary(ui: &mut Ui, model: &SoftwarePageModel, t: &Tokens) 
                 ui.spacing_mut().item_spacing.y = space::SM;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = space::MD;
-                    widgets::label_line(ui, "Debian APT & Flatpak", Txt::Title, t.text);
+                    widgets::label_line(ui, "APT & Flatpak", Txt::Title, t.text);
                     if model.flatpak_available {
-                        widgets::badge(ui, "Flatpak available", Tone::Neutral, Some(Icon::Check));
+                        widgets::badge(
+                            ui,
+                            i18n.get(I18nKey::GUI_SW_FLATPAK_AVAIL),
+                            Tone::Neutral,
+                            Some(Icon::Check),
+                        );
                     } else {
-                        widgets::badge(ui, "Flatpak not installed", Tone::Neutral, None);
+                        widgets::badge(
+                            ui,
+                            i18n.get(I18nKey::GUI_SW_FLATPAK_MISSING),
+                            Tone::Neutral,
+                            None,
+                        );
                     }
                 });
 
                 widgets::label(
                     ui,
-                    format!(
-                        "Debian packages installed: {}   |   System Flatpaks: {}",
-                        model.debian_installed_count, model.flatpak_system_count
+                    i18n.fmt(
+                        I18nKey::GUI_SW_ENV_COUNTS,
+                        &[
+                            ("apt", &model.debian_installed_count),
+                            ("flatpak", &model.flatpak_system_count),
+                        ],
                     ),
                     Txt::Body,
                     t.text,
                 );
                 widgets::label(
                     ui,
-                    "APT installations resolve all Debian dependencies automatically via the privileged helper. Flatpak apps are managed system-wide.",
+                    i18n.get(I18nKey::GUI_SW_ENV_NOTE),
                     Txt::Small,
                     t.text_muted,
                 );
@@ -356,13 +379,15 @@ fn show_environment_summary(ui: &mut Ui, model: &SoftwarePageModel, t: &Tokens) 
 }
 
 fn show_mode_tabs(ui: &mut Ui, model: &SoftwarePageModel, state: &mut SoftwarePageState) {
+    use debian_update_i18n::Key as I18nKey;
+    let i18n = crate::i18n_of(ui);
     ui.add_space(space::SM);
     let installed_total = model.installed_flatpaks.len() + model.installed_apt_apps.len();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = space::XS;
         if widgets::tab(
             ui,
-            "Search & Install",
+            i18n.get(I18nKey::GUI_SW_TAB_SEARCH),
             None,
             state.tab == SoftwareTab::Search,
         )
@@ -372,7 +397,7 @@ fn show_mode_tabs(ui: &mut Ui, model: &SoftwarePageModel, state: &mut SoftwarePa
         }
         if widgets::tab(
             ui,
-            "Installed",
+            i18n.get(I18nKey::GUI_CURATED_INSTALLED),
             Some(installed_total),
             state.tab == SoftwareTab::Installed,
         )
@@ -413,8 +438,10 @@ fn show_search_view(
     state: &mut SoftwarePageState,
     t: &Tokens,
 ) -> SoftwarePageAction {
+    use debian_update_i18n::Key as I18nKey;
+    let i18n = crate::i18n_of(ui);
     let mut action = SoftwarePageAction::None;
-    widgets::section_cap(ui, "Search packages & apps", false);
+    widgets::section_cap(ui, i18n.get(I18nKey::GUI_SW_SEARCH_CAP), false);
 
     let searching = state.apt_searching || state.flatpak_searching;
     let mut submit = false;
@@ -424,7 +451,7 @@ fn show_search_view(
         let input = ui.add_sized(
             [ui.available_width().clamp(200.0, 440.0), size::CONTROL],
             egui::TextEdit::singleline(&mut state.query)
-                .hint_text("Search Debian APT packages and Flathub apps..."),
+                .hint_text(i18n.get(I18nKey::GUI_SW_SEARCH_HINT)),
         );
         input.widget_info(|| {
             WidgetInfo::labeled(Role::TextInput, true, "Search APT and Flatpak software")
@@ -435,15 +462,19 @@ fn show_search_view(
 
         let can_search = !state.query.trim().is_empty() && !searching;
         ui.add_enabled_ui(can_search, |ui| {
-            let label = if searching { "Searching..." } else { "Search" };
+            let label = if searching {
+                i18n.get(I18nKey::GUI_SCAN_SEARCHING_BTN)
+            } else {
+                i18n.get(I18nKey::GUI_COMMON_SEARCH)
+            };
             let resp = widgets::button(ui, label, Some(Icon::Search), Kind::Primary, Size::Small)
-                .on_disabled_hover_text("Enter a package or application name to search.");
+                .on_disabled_hover_text(i18n.get(I18nKey::GUI_SW_SEARCH_EMPTY_TIP));
             help_card::attach(
                 &resp,
                 &HelpCardSpec {
                     title: "Search software".to_owned(),
                     plain_summary:
-                        "Searches both Debian APT repositories and Flathub for matching software."
+                        "Searches both APT repositories and Flathub for matching software."
                             .to_owned(),
                     badges: vec!["Read-only".to_owned()],
                     tech_detail: Some(
@@ -490,7 +521,7 @@ fn show_search_view(
             ui.spacing_mut().item_spacing.y = space::XS;
             widgets::label(
                 ui,
-                "Search for any Debian package or Flathub application above.",
+                "Search for any APT package or Flathub application above.",
                 Txt::Body,
                 t.text,
             );
@@ -504,7 +535,7 @@ fn show_search_view(
         return action;
     }
 
-    // Flatpak results first when included (rich desktop apps), then Debian APT packages.
+    // Flatpak results first when included (rich desktop apps), then APT packages.
     if state.source_filter.includes_flatpak()
         && (model.flatpak_available
             || !state.flatpak_results.is_empty()
@@ -533,7 +564,11 @@ fn show_flatpak_search_results(
     t: &Tokens,
 ) -> SoftwarePageAction {
     let mut action = SoftwarePageAction::None;
-    widgets::section_cap(ui, "Flatpak applications (Flathub)", false);
+    widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_SW_FLATHUB_CAP),
+        false,
+    );
 
     if state.flatpak_searching {
         widgets::notice(ui, Tone::Info, Icon::Search, |ui| {
@@ -749,13 +784,17 @@ fn show_apt_search_results(
     t: &Tokens,
 ) -> SoftwarePageAction {
     let mut action = SoftwarePageAction::None;
-    widgets::section_cap(ui, "Debian APT packages", false);
+    widgets::section_cap(
+        ui,
+        crate::tr(ui, debian_update_i18n::Key::GUI_SW_APT_CAP),
+        false,
+    );
 
     if state.apt_searching {
         widgets::notice(ui, Tone::Info, Icon::Search, |ui| {
             widgets::label(
                 ui,
-                "Searching Debian APT repositories...",
+                "Searching APT repositories...",
                 Txt::Body,
                 t.text_muted,
             );
@@ -773,7 +812,7 @@ fn show_apt_search_results(
     if state.apt_results.is_empty() {
         widgets::label(
             ui,
-            "No matching Debian APT packages found.",
+            "No matching APT packages found.",
             Txt::Small,
             t.text_muted,
         );
@@ -884,8 +923,8 @@ fn show_apt_search_results(
                                                 &resp,
                                                 &HelpCardSpec {
                                                     title: format!("Remove {}", hit.package),
-                                                    plain_summary: "Removes this Debian package safely with RustGuard protection against breaking desktop or essential packages.".to_owned(),
-                                                    badges: vec!["Debian APT".to_owned()],
+                                                    plain_summary: "Removes this APT package safely with RustGuard protection against breaking desktop or essential packages.".to_owned(),
+                                                    badges: vec!["APT".to_owned()],
                                                     tech_detail: None,
                                                     related_command: Some(format!(
                                                         "apt-get remove {}",
@@ -911,8 +950,8 @@ fn show_apt_search_results(
                                                 &resp,
                                                 &HelpCardSpec {
                                                     title: format!("Install {}", hit.package),
-                                                    plain_summary: "Installs this Debian package and all required dependencies via APT.".to_owned(),
-                                                    badges: vec!["Debian APT".to_owned()],
+                                                    plain_summary: "Installs this APT package and all required dependencies via APT.".to_owned(),
+                                                    badges: vec!["APT".to_owned()],
                                                     tech_detail: Some(
                                                         "Runs apt-get install via the privileged helper with full dependency resolution.".to_owned(),
                                                     ),
@@ -956,15 +995,17 @@ fn show_installed_view(
     state: &mut SoftwarePageState,
     t: &Tokens,
 ) -> SoftwarePageAction {
+    use debian_update_i18n::Key as I18nKey;
+    let i18n = crate::i18n_of(ui);
     let mut action = SoftwarePageAction::None;
-    widgets::section_cap(ui, "Installed software", false);
+    widgets::section_cap(ui, i18n.get(I18nKey::GUI_SW_INSTALLED_CAP), false);
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = space::MD;
         let input = ui.add_sized(
             [ui.available_width().clamp(200.0, 420.0), size::CONTROL],
             egui::TextEdit::singleline(&mut state.installed_filter)
-                .hint_text("Filter installed Flatpaks and APT packages..."),
+                .hint_text(i18n.get(I18nKey::GUI_SW_INSTALLED_FILTER_HINT)),
         );
         input.widget_info(|| {
             WidgetInfo::labeled(Role::TextInput, true, "Filter installed software")
@@ -995,7 +1036,7 @@ fn show_installed_view(
 
     if state.source_filter.includes_flatpak() && !matching_flatpaks.is_empty() {
         shown_any = true;
-        widgets::section_cap(ui, "Installed Flatpak applications", false);
+        widgets::section_cap(ui, i18n.get(I18nKey::GUI_SW_INSTALLED_FP_CAP), false);
         widgets::list(ui, false, |ui| {
             for (idx, item) in matching_flatpaks.iter().enumerate() {
                 ui.push_id(("installed-fp", &item.id), |ui| {
@@ -1027,7 +1068,8 @@ fn show_installed_view(
                             });
                         },
                         |ui| {
-                            let label = format!("Remove {}", item.name);
+                            let label =
+                                i18n.fmt(I18nKey::GUI_SW_REMOVE_ITEM, &[("name", &item.name)]);
                             let resp =
                                 widgets::button(ui, &label, None, Kind::Ghost, Size::Small);
                             if resp.clicked() {
@@ -1042,7 +1084,7 @@ fn show_installed_view(
 
     if state.source_filter.includes_apt() && !matching_apt.is_empty() {
         shown_any = true;
-        widgets::section_cap(ui, "Manually installed Debian APT packages", false);
+        widgets::section_cap(ui, i18n.get(I18nKey::GUI_SW_INSTALLED_APT_CAP), false);
         let total = matching_apt.len();
         let slice = &matching_apt[..total.min(MAX_VISIBLE_INSTALLED_ROWS)];
         widgets::list(ui, false, |ui| {
@@ -1159,7 +1201,7 @@ mod tests {
                 id: "btop".to_owned(),
                 name: "btop".to_owned(),
                 version: "1.4.0-1".to_owned(),
-                origin: "Debian APT".to_owned(),
+                origin: "APT".to_owned(),
             }],
         };
         let mut state = SoftwarePageState::default();
@@ -1188,7 +1230,7 @@ mod tests {
         );
         assert!(h.query_by_role_and_label(Role::Tab, "Installed").is_some());
         assert!(
-            h.query_by_label_contains("Debian packages installed: 1482")
+            h.query_by_label_contains("APT packages installed: 1482")
                 .is_some()
         );
         assert!(h.query_by_label_contains("System Flatpaks: 2").is_some());
@@ -1276,7 +1318,7 @@ mod tests {
                 id: "fastfetch".to_owned(),
                 name: "fastfetch".to_owned(),
                 version: "2.40.0-1".to_owned(),
-                origin: "Debian APT".to_owned(),
+                origin: "APT".to_owned(),
             }],
         };
         let mut state = SoftwarePageState {

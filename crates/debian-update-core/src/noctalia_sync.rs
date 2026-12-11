@@ -11,7 +11,9 @@
 //! * Fetches the latest Noctalia v5 release metadata via [`fetch_latest_noctalia_release`] using
 //!   `/usr/bin/curl` through [`CommandRunner`].
 
+use crate::distro::{DebianBase, DistroKind, DistroProfile};
 use crate::runner::{Cmd, CommandRunner, SystemRunner};
+use crate::shield::{AptSourcesDropinWrite, PermitKind, ShieldRefusal};
 use std::fmt;
 use std::time::Duration;
 
@@ -31,11 +33,35 @@ pub const CURL_BIN: &str = "/usr/bin/curl";
 /// Maximum permitted byte size for the GitHub latest-release JSON payload (256 KiB).
 pub const MAX_RELEASE_JSON_BYTES: usize = 262_144;
 
-/// Minimum Noctalia v5 version required when paired with Hyprland >= 0.57.0.
+/// Minimum Noctalia v5 version required when paired with Hyprland >= 0.57.0 (or >= 0.55.0 on Trixie / >= 0.56.0 on Stonking / >= 0.53.0 on Resolute).
 pub const MIN_NOCTALIA_FOR_HYPRLAND_057: SemVerCore = SemVerCore::new(5, 6, 0);
 
-/// Minimum Hyprland version that requires Noctalia >= 5.6.0.
+/// Minimum Hyprland version that requires Noctalia >= 5.6.0 on Debian Testing/Sid.
 pub const HYPRLAND_057_THRESHOLD: SemVerCore = SemVerCore::new(0, 57, 0);
+
+/// Minimum Hyprland version on Ubuntu 26.10 (`stonking` `universe`, `0.56.2+ds-1` Lua).
+pub const HYPRLAND_056_LUA_THRESHOLD: SemVerCore = SemVerCore::new(0, 56, 0);
+
+/// Minimum Hyprland version supporting native `hyprland.lua` on Debian 13 (`trixie-backports`, `0.55.2+ds-1~bpo13+1`).
+pub const HYPRLAND_055_LUA_THRESHOLD: SemVerCore = SemVerCore::new(0, 55, 0);
+
+/// Minimum Hyprland version on Ubuntu 26.04 LTS (`resolute` `universe`, `0.53.3+ds-4` pre-Lua `.conf`).
+pub const HYPRLAND_053_CONF_THRESHOLD: SemVerCore = SemVerCore::new(0, 53, 0);
+
+/// Official Noctalia APT package mirror hostname (`pkg.noctalia.dev`).
+pub const NOCTALIA_PKG_HOST: &str = "pkg.noctalia.dev";
+
+/// Official Noctalia APT repository base URL.
+pub const NOCTALIA_APT_REPO_URL: &str = "https://pkg.noctalia.dev/apt";
+
+/// Base URL for the official `pkg.noctalia.dev` flat `.deb` repository.
+pub const PKG_NOCTALIA_BASE_URL: &str = "https://pkg.noctalia.dev/deb";
+
+/// Isolated GPG keyring path for `pkg.noctalia.dev` (`nickh-archive-keyring.deb`).
+pub const NOCTALIA_KEYRING_PATH: &str = "/usr/share/keyrings/noctalia-archive-keyring.gpg";
+
+/// Upstream keyring package name for `pkg.noctalia.dev`.
+pub const NOCTALIA_KEYRING_PACKAGE: &str = "nickh-archive-keyring";
 
 /// Parsed `MAJOR.MINOR.PATCH` semantic version core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -628,6 +654,573 @@ pub fn fetch_latest_noctalia_release() -> Result<NoctaliaReleaseInfo, NoctaliaSy
     fetch_latest_noctalia_release_with_runner(&SystemRunner)
 }
 
+/// Isolated deb822 APT source specification for `pkg.noctalia.dev` on a verified [`DistroProfile`].
+///
+/// Every `dropin_path` lives under `/etc/apt/sources.list.d/noctalia-*.sources` (permitted by
+/// [`AptSourcesDropinWrite`]) and never touches distro-managed source files (`sources.list`,
+/// `mx.list`, `debian.list`, `official-package-repositories.list`, `ubuntu.sources`, `system.sources`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoctaliaAptRepoSpec {
+    /// Upstream `pkg.noctalia.dev` suite (`"trixie"`, `"resolute"`, `"stonking"`, or `"unstable"`).
+    pub suite: &'static str,
+    /// Isolated deb822 `.sources` drop-in path (`/etc/apt/sources.list.d/noctalia-<suite>.sources`).
+    pub dropin_path: &'static str,
+    /// Isolated archive keyring path under `/usr/share/keyrings/`.
+    pub keyring_path: &'static str,
+    /// Upstream keyring package (`nickh-archive-keyring`).
+    pub keyring_package: &'static str,
+    /// HTTPS repository URI (`https://pkg.noctalia.dev/apt`).
+    pub repo_url: &'static str,
+    /// Rendered deb822 `.sources` drop-in file content.
+    pub sources_content: String,
+    /// Matching local `mmdebstrap` chroot fallback suite (`"trixie"`, `"resolute"`, `"stonking"`, `"forky"`, `"sid"`).
+    pub mmdebstrap_fallback_suite: &'static str,
+}
+
+fn render_noctalia_deb822_sources(suite: &str) -> String {
+    format!(
+        "\
+# Managed by debian-update
+# Isolated pkg.noctalia.dev APT source for Noctalia v5 ({suite}).
+Types: deb
+URIs: {NOCTALIA_APT_REPO_URL}
+Suites: {suite}
+Components: main
+Signed-By: {NOCTALIA_KEYRING_PATH}
+"
+    )
+}
+
+/// Resolves the isolated `pkg.noctalia.dev` deb822 `.sources` specification for `profile`.
+///
+/// Supported mappings:
+/// * Debian Testing (`forky`) / Sid (`unstable`): `noctalia-unstable.sources`
+/// * Debian 13 (`trixie`), MX Linux 25, LMDE 7 (`Gigi`), Devuan 6 (`Excalibur`): `noctalia-trixie.sources`
+/// * Ubuntu 26.04 LTS (`resolute`, all official flavors) & Linux Mint 27 («Adrien»): `noctalia-resolute.sources`
+/// * Ubuntu 26.10 (`stonking`, all official flavors): `noctalia-stonking.sources`
+///
+/// Refuses Ubuntu 24.04 LTS (`noble`, `code: "noble-uses-opt-bundle"` — uses the isolated
+/// `/opt/norse-apps/hyprland-noctalia/` bundle without a `pkg.noctalia.dev` suite), Pop!_OS
+/// (22.04/24.04/26.04 COSMIC), LMDE 6 / Devuan 5 / Debian 12 (Bookworm), Ubuntu 22.04/25.x,
+/// FrankenMixed suites, and unknown distributions.
+pub fn noctalia_apt_repo_for_distro(
+    profile: &DistroProfile,
+) -> Result<NoctaliaAptRepoSpec, ShieldRefusal> {
+    if profile.track.is_franken_mixed() {
+        return Err(ShieldRefusal::DistroBlocked {
+            permit_id: AptSourcesDropinWrite::ID,
+            distro: profile.kind,
+            init: profile.init,
+            code: "franken-mixed-sources",
+            reason: "Refusing to configure pkg.noctalia.dev on mixed-suite APT sources.".to_owned(),
+        });
+    }
+
+    if profile.kind == DistroKind::PopOs {
+        return Err(ShieldRefusal::DistroBlocked {
+            permit_id: AptSourcesDropinWrite::ID,
+            distro: profile.kind,
+            init: profile.init,
+            code: "popos-cosmic-hyprland-blocked",
+            reason: "Pop!_OS (COSMIC / cosmic-greeter / xdg-desktop-portal-cosmic) is hard-blocked from Hyprland + Noctalia v5 staging.".to_owned(),
+        });
+    }
+
+    if profile.base.is_bookworm() {
+        return Err(ShieldRefusal::DistroBlocked {
+            permit_id: AptSourcesDropinWrite::ID,
+            distro: profile.kind,
+            init: profile.init,
+            code: "bookworm-noctalia-unsupported",
+            reason: format!(
+                "{} (Bookworm base) lacks C++23 / libwireplumber-0.5 and Hyprland backports required for Noctalia v5.",
+                profile.kind.display_name()
+            ),
+        });
+    }
+
+    match (profile.kind, profile.base) {
+        (DistroKind::Debian, DebianBase::Forky14) => Ok(NoctaliaAptRepoSpec {
+            suite: "unstable",
+            dropin_path: "/etc/apt/sources.list.d/noctalia-unstable.sources",
+            keyring_path: NOCTALIA_KEYRING_PATH,
+            keyring_package: NOCTALIA_KEYRING_PACKAGE,
+            repo_url: NOCTALIA_APT_REPO_URL,
+            sources_content: render_noctalia_deb822_sources("unstable"),
+            mmdebstrap_fallback_suite: "forky",
+        }),
+        (DistroKind::Debian, DebianBase::Sid) => Ok(NoctaliaAptRepoSpec {
+            suite: "unstable",
+            dropin_path: "/etc/apt/sources.list.d/noctalia-unstable.sources",
+            keyring_path: NOCTALIA_KEYRING_PATH,
+            keyring_package: NOCTALIA_KEYRING_PACKAGE,
+            repo_url: NOCTALIA_APT_REPO_URL,
+            sources_content: render_noctalia_deb822_sources("unstable"),
+            mmdebstrap_fallback_suite: "sid",
+        }),
+        (
+            DistroKind::Debian | DistroKind::MxLinux | DistroKind::Lmde | DistroKind::Devuan,
+            DebianBase::Trixie13,
+        ) => Ok(NoctaliaAptRepoSpec {
+            suite: "trixie",
+            dropin_path: "/etc/apt/sources.list.d/noctalia-trixie.sources",
+            keyring_path: NOCTALIA_KEYRING_PATH,
+            keyring_package: NOCTALIA_KEYRING_PACKAGE,
+            repo_url: NOCTALIA_APT_REPO_URL,
+            sources_content: render_noctalia_deb822_sources("trixie"),
+            mmdebstrap_fallback_suite: "trixie",
+        }),
+        (kind, DebianBase::UbuntuResolute2604)
+            if kind.is_ubuntu_official() || kind == DistroKind::LinuxMint =>
+        {
+            Ok(NoctaliaAptRepoSpec {
+                suite: "resolute",
+                dropin_path: "/etc/apt/sources.list.d/noctalia-resolute.sources",
+                keyring_path: NOCTALIA_KEYRING_PATH,
+                keyring_package: NOCTALIA_KEYRING_PACKAGE,
+                repo_url: NOCTALIA_APT_REPO_URL,
+                sources_content: render_noctalia_deb822_sources("resolute"),
+                mmdebstrap_fallback_suite: "resolute",
+            })
+        }
+        (kind, DebianBase::UbuntuStonking2610)
+            if kind.is_ubuntu_official() || kind == DistroKind::LinuxMint =>
+        {
+            Ok(NoctaliaAptRepoSpec {
+                suite: "stonking",
+                dropin_path: "/etc/apt/sources.list.d/noctalia-stonking.sources",
+                keyring_path: NOCTALIA_KEYRING_PATH,
+                keyring_package: NOCTALIA_KEYRING_PACKAGE,
+                repo_url: NOCTALIA_APT_REPO_URL,
+                sources_content: render_noctalia_deb822_sources("stonking"),
+                mmdebstrap_fallback_suite: "stonking",
+            })
+        }
+        (_, DebianBase::UbuntuNoble2404) => Err(ShieldRefusal::DistroBlocked {
+            permit_id: AptSourcesDropinWrite::ID,
+            distro: profile.kind,
+            init: profile.init,
+            code: "noble-uses-opt-bundle",
+            reason: format!(
+                "{} (24.04 Noble) has no pkg.noctalia.dev APT suite; it uses the isolated /opt/norse-apps/hyprland-noctalia/ bundle instead.",
+                profile.kind.display_name()
+            ),
+        }),
+        (_, DebianBase::UbuntuJammy2204 | DebianBase::UbuntuInterim25xx) => {
+            Err(ShieldRefusal::DistroBlocked {
+                permit_id: AptSourcesDropinWrite::ID,
+                distro: profile.kind,
+                init: profile.init,
+                code: "ubuntu-base-noctalia-unsupported",
+                reason: format!(
+                    "{} ({}) is not supported for pkg.noctalia.dev; Upgrade to Ubuntu 24.04 LTS+, 26.04 LTS, or 26.10.",
+                    profile.kind.display_name(),
+                    profile.base.slug()
+                ),
+            })
+        }
+        _ => Err(ShieldRefusal::DistroBlocked {
+            permit_id: AptSourcesDropinWrite::ID,
+            distro: profile.kind,
+            init: profile.init,
+            code: "noctalia-unsupported-distro",
+            reason: format!(
+                "Noctalia v5 repository configuration is blocked on {} ({}).",
+                profile.kind.display_name(),
+                profile.base.slug()
+            ),
+        }),
+    }
+}
+
+/// Returns the minimum Hyprland version supported with Noctalia v5 on `profile`.
+///
+/// * Ubuntu 26.04 LTS (`resolute` `universe`, `0.53.3+ds-4`, pre-Lua `.conf`): `0.53.0`.
+/// * Debian 13 (`trixie-backports`, `0.55.2+ds-1~bpo13+1`, Lua): `0.55.0`.
+/// * Ubuntu 26.10 (`stonking` `universe`, `0.56.2+ds-1`, Lua): `0.56.0`.
+/// * Debian Testing (`forky`) / Sid (`0.57.2+ds-1`, Lua): `0.57.0`.
+#[must_use]
+pub const fn min_hyprland_version_for_distro(profile: &DistroProfile) -> SemVerCore {
+    match profile.base {
+        DebianBase::UbuntuResolute2604 => HYPRLAND_053_CONF_THRESHOLD,
+        DebianBase::Trixie13 => HYPRLAND_055_LUA_THRESHOLD,
+        DebianBase::UbuntuStonking2610 => HYPRLAND_056_LUA_THRESHOLD,
+        _ => HYPRLAND_057_THRESHOLD,
+    }
+}
+
+/// Returns [`HyprConfigStyle::Conf`](crate::curated::HyprConfigStyle::Conf) when `version` is
+/// strictly older than `0.55.0` (per [`crate::debver::compare`]), and
+/// [`HyprConfigStyle::Lua`](crate::curated::HyprConfigStyle::Lua) otherwise.
+///
+/// Ubuntu 26.04 LTS (`resolute` `universe`) ships `hyprland 0.53.3+ds-4`, which predates
+/// Hyprland's native `hyprland.lua` runtime and requires `.conf` templates.
+#[must_use]
+pub fn hypr_config_style_for_version(version: &str) -> crate::curated::HyprConfigStyle {
+    if matches!(
+        crate::debver::compare(version, "0.55.0"),
+        Some(std::cmp::Ordering::Less)
+    ) {
+        crate::curated::HyprConfigStyle::Conf
+    } else {
+        crate::curated::HyprConfigStyle::Lua
+    }
+}
+
+/// Distro-aware Hyprland <-> Noctalia v5 version pairing assessment.
+///
+/// Uses distro-specific Hyprland minimum baselines:
+/// * `0.53.0` on Ubuntu 26.04 LTS (`UbuntuResolute2604`: `universe` ships `0.53.3+ds-4`, `.conf` syntax).
+/// * `0.55.0` on Debian 13 (`Trixie13`: `trixie-backports` ships `0.55.2+ds-1~bpo13+1`, Lua syntax).
+/// * `0.56.0` on Ubuntu 26.10 (`UbuntuStonking2610`: `universe` ships `0.56.2+ds-1`, Lua syntax).
+/// * `0.57.0` on Debian Testing (`forky`) / Sid (`main` ships `0.57.2+ds-1`, Lua syntax).
+pub fn assess_hyprland_noctalia_pairing_for_distro(
+    profile: &DistroProfile,
+    hyprland_ver: Option<&str>,
+    noctalia_ver: Option<&str>,
+    latest_release: Option<&NoctaliaReleaseInfo>,
+) -> HyprlandNoctaliaPairing {
+    let min_hypr = min_hyprland_version_for_distro(profile);
+    let mut pairing = assess_hyprland_noctalia_pairing(hyprland_ver, noctalia_ver, latest_release);
+
+    let parsed_hypr = pairing
+        .installed_hyprland
+        .as_deref()
+        .and_then(parse_debian_upstream_version);
+    let parsed_noc = pairing
+        .installed_noctalia
+        .as_deref()
+        .and_then(parse_debian_upstream_version);
+
+    if let Some(hl) = parsed_hypr {
+        if hl < min_hypr {
+            let source_hint = match profile.base {
+                DebianBase::Trixie13 => "trixie-backports",
+                DebianBase::UbuntuResolute2604 | DebianBase::UbuntuStonking2610 => "universe",
+                _ => "Debian main",
+            };
+            let syntax_hint = if min_hypr < HYPRLAND_055_LUA_THRESHOLD {
+                ".conf"
+            } else {
+                "Lua"
+            };
+            pairing.verdict = PairingVerdict::MinorSkewWarn;
+            pairing.rebuild_needed = true;
+            pairing.summary = format!(
+                "Installed Hyprland {hl} is below the {min_hypr} {syntax_hint} baseline for {} ({}); install Hyprland >= {min_hypr} from {source_hint}.",
+                profile.kind.display_name(),
+                profile.base.slug()
+            );
+        } else if let Some(noc) = parsed_noc
+            && noc.major == 5
+            && noc < MIN_NOCTALIA_FOR_HYPRLAND_057
+            && hl >= min_hypr
+        {
+            pairing.verdict = PairingVerdict::MinorSkewWarn;
+            pairing.rebuild_needed = true;
+            pairing.summary = format!(
+                "Minor skew on {}: Hyprland {hl} (>= {min_hypr}) requires Noctalia >= {DEFAULT_NOCTALIA_VERSION}, but {noc} is installed; upgrade Noctalia to {}.",
+                profile.kind.display_name(),
+                pairing.target_noctalia
+            );
+        }
+    }
+
+    pairing
+}
+
+/// Maps a [`DebianBase`] to the corresponding `pkg.noctalia.dev/deb/<suite>` suite name.
+#[must_use]
+pub fn pkg_noctalia_suite_for_base(base: DebianBase) -> Option<&'static str> {
+    match base {
+        DebianBase::Sid => Some("unstable"),
+        DebianBase::Trixie13 => Some("trixie"),
+        DebianBase::UbuntuResolute2604 => Some("resolute"),
+        DebianBase::UbuntuStonking2610 => Some("stonking"),
+        _ => None,
+    }
+}
+
+/// Extracts the lowercase 64-character hex SHA-256 digest of the `Packages` index
+/// from a Debian `InRelease` file's `SHA256:` block.
+#[must_use]
+pub fn parse_inrelease_packages_sha256(inrelease_text: &str) -> Option<String> {
+    let mut in_sha256 = false;
+    for raw_line in inrelease_text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if !line.starts_with([' ', '\t']) {
+            in_sha256 = line.trim_end() == "SHA256:";
+            continue;
+        }
+        if !in_sha256 {
+            continue;
+        }
+        let mut cols = line.split_whitespace();
+        let Some(hash) = cols.next() else {
+            continue;
+        };
+        let Some(size_str) = cols.next() else {
+            continue;
+        };
+        let Some(filename) = cols.next() else {
+            continue;
+        };
+        if cols.next().is_some() || filename != "Packages" {
+            continue;
+        }
+        if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Parsed `.deb` package entry from a `pkg.noctalia.dev/deb/<suite>/Packages` index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoctaliaPkgDebEntry {
+    /// Debian package name (`Package`).
+    pub package: String,
+    /// Debian package version (`Version`).
+    pub version: String,
+    /// Relative `.deb` archive path (`Filename`), validated against path traversal.
+    pub filename: String,
+    /// Lowercase 64-character hex SHA-256 checksum (`SHA256`).
+    pub sha256: String,
+    /// Archive size in bytes (`Size`).
+    pub size: u64,
+    /// Optional `Depends` control field.
+    pub depends: Option<String>,
+    /// Optional `Recommends` control field.
+    pub recommends: Option<String>,
+}
+
+struct ParsedPackagesStanza {
+    architecture: String,
+    entry: NoctaliaPkgDebEntry,
+}
+
+fn is_safe_pkg_filename(filename: &str) -> bool {
+    !filename.is_empty()
+        && !filename.starts_with('/')
+        && !filename.contains("..")
+        && !filename.contains('\\')
+        && filename.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+fn parse_packages_stanza(stanza: &str) -> Option<ParsedPackagesStanza> {
+    let mut package: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut architecture: Option<String> = None;
+    let mut filename: Option<String> = None;
+    let mut sha256: Option<String> = None;
+    let mut size: Option<u64> = None;
+    let mut depends: Option<String> = None;
+    let mut recommends: Option<String> = None;
+    let mut current_field: Option<&'static str> = None;
+
+    for line in stanza.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            let cont = line.trim();
+            if !cont.is_empty() {
+                match current_field {
+                    Some("Depends") => {
+                        if let Some(d) = depends.as_mut() {
+                            if !d.is_empty() {
+                                d.push(' ');
+                            }
+                            d.push_str(cont);
+                        }
+                    }
+                    Some("Recommends") => {
+                        if let Some(r) = recommends.as_mut() {
+                            if !r.is_empty() {
+                                r.push(' ');
+                            }
+                            r.push_str(cont);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            current_field = None;
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        match key {
+            "Package" => {
+                package = (!val.is_empty()).then(|| val.to_owned());
+                current_field = Some("Package");
+            }
+            "Version" => {
+                version = (!val.is_empty()).then(|| val.to_owned());
+                current_field = Some("Version");
+            }
+            "Architecture" => {
+                architecture = (!val.is_empty()).then(|| val.to_owned());
+                current_field = Some("Architecture");
+            }
+            "Filename" => {
+                if !is_safe_pkg_filename(val) {
+                    return None;
+                }
+                filename = Some(val.to_owned());
+                current_field = Some("Filename");
+            }
+            "SHA256" => {
+                if val.len() != 64 || !val.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                sha256 = Some(val.to_ascii_lowercase());
+                current_field = Some("SHA256");
+            }
+            "Size" => {
+                size = val.parse::<u64>().ok();
+                current_field = Some("Size");
+            }
+            "Depends" => {
+                depends = (!val.is_empty()).then(|| val.to_owned());
+                current_field = Some("Depends");
+            }
+            "Recommends" => {
+                recommends = (!val.is_empty()).then(|| val.to_owned());
+                current_field = Some("Recommends");
+            }
+            _ => {
+                current_field = None;
+            }
+        }
+    }
+
+    Some(ParsedPackagesStanza {
+        architecture: architecture?,
+        entry: NoctaliaPkgDebEntry {
+            package: package?,
+            version: version?,
+            filename: filename?,
+            sha256: sha256?,
+            size: size?,
+            depends,
+            recommends,
+        },
+    })
+}
+
+/// Parses a `pkg.noctalia.dev/deb/<suite>/Packages` index and resolves the matched
+/// `[noctalia, noctalia-data, fonts-noctalia-tabler]` bundle for `arch` with upstream version
+/// `>= min_version`.
+///
+/// Returns `None` if no qualifying `noctalia` stanza exists, any required companion stanza
+/// (`noctalia-data` or `fonts-noctalia-tabler`) at the exact same `Version` is missing, or any
+/// matched stanza has an invalid `Filename` or `SHA256`.
+#[must_use]
+pub fn parse_noctalia_packages_bundle(
+    packages_text: &str,
+    arch: &str,
+    min_version: &str,
+) -> Option<Vec<NoctaliaPkgDebEntry>> {
+    let min_ver_trimmed = min_version.trim().trim_start_matches('v');
+    if min_ver_trimmed.is_empty() {
+        return None;
+    }
+
+    let normalized = if packages_text.contains('\r') {
+        std::borrow::Cow::Owned(packages_text.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(packages_text)
+    };
+
+    let stanzas: Vec<ParsedPackagesStanza> = normalized
+        .split("\n\n")
+        .filter(|block| !block.trim().is_empty())
+        .filter_map(parse_packages_stanza)
+        .collect();
+
+    let mut best_noctalia: Option<&NoctaliaPkgDebEntry> = None;
+    for s in &stanzas {
+        if s.entry.package != "noctalia" || s.architecture != arch {
+            continue;
+        }
+        let upstream = s.entry.version.split('-').next().unwrap_or("");
+        let Some(ord) = crate::debver::compare(upstream, min_ver_trimmed) else {
+            continue;
+        };
+        if ord == std::cmp::Ordering::Less {
+            continue;
+        }
+        if crate::debver::DebVersion::parse(&s.entry.version).is_none() {
+            continue;
+        }
+        let replace = match best_noctalia {
+            None => true,
+            Some(cur) => {
+                crate::debver::compare(&s.entry.version, &cur.version)
+                    == Some(std::cmp::Ordering::Greater)
+            }
+        };
+        if replace {
+            best_noctalia = Some(&s.entry);
+        }
+    }
+
+    let noctalia_entry = best_noctalia?.clone();
+    let target_version = &noctalia_entry.version;
+
+    let find_companion = |pkg_name: &str| -> Option<NoctaliaPkgDebEntry> {
+        stanzas
+            .iter()
+            .find(|s| {
+                s.entry.package == pkg_name
+                    && s.entry.version == *target_version
+                    && (s.architecture == "all" || s.architecture == arch)
+            })
+            .map(|s| s.entry.clone())
+    };
+
+    let data_entry = find_companion("noctalia-data")?;
+    let fonts_entry = find_companion("fonts-noctalia-tabler")?;
+
+    Some(vec![noctalia_entry, data_entry, fonts_entry])
+}
+
+/// Removes `noctalia-data` and `fonts-noctalia-tabler` clauses from a comma-separated
+/// Debian `Depends` string when merging the three packages into one local `.deb`.
+#[must_use]
+pub fn rewrite_merged_noctalia_depends(depends: &str) -> String {
+    depends
+        .split(',')
+        .filter_map(|part| {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let base = trimmed
+                .split('(')
+                .next()
+                .unwrap_or(trimmed)
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if base == "noctalia-data" || base == "fonts-noctalia-tabler" {
+                None
+            } else {
+                Some(trimmed)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -961,6 +1554,329 @@ mod tests {
                 bytes: MAX_RELEASE_JSON_BYTES + 1,
                 limit: MAX_RELEASE_JSON_BYTES,
             })
+        );
+    }
+
+    fn detect_test_profile(
+        label: &str,
+        os_release: &str,
+        sources_path: &str,
+        sources_content: &str,
+    ) -> DistroProfile {
+        let dir = crate::testkit::TempDir::new(label).expect("tempdir");
+        let root = crate::sysroot::SysRoot::at(dir.path());
+        let os_path = root.path("/etc/os-release");
+        std::fs::create_dir_all(os_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(os_path, os_release).expect("write os-release");
+        let src_path = root.path(sources_path);
+        std::fs::create_dir_all(src_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(src_path, sources_content).expect("write sources");
+        std::fs::create_dir_all(root.path("/run/systemd/system")).expect("mkdir systemd");
+        DistroProfile::detect(&root)
+    }
+
+    #[test]
+    fn hypr_config_style_switches_from_conf_to_lua_at_055() {
+        use crate::curated::HyprConfigStyle;
+        assert_eq!(
+            hypr_config_style_for_version("0.53.3+ds-4"),
+            HyprConfigStyle::Conf
+        );
+        assert_eq!(
+            hypr_config_style_for_version("0.54.3+ds-1"),
+            HyprConfigStyle::Conf
+        );
+        assert_eq!(
+            hypr_config_style_for_version("0.55.0~rc1"),
+            HyprConfigStyle::Conf
+        );
+        assert_eq!(
+            hypr_config_style_for_version("0.55.0"),
+            HyprConfigStyle::Lua
+        );
+        assert_eq!(
+            hypr_config_style_for_version("0.55.2+ds-1~bpo13+1"),
+            HyprConfigStyle::Lua
+        );
+        assert_eq!(
+            hypr_config_style_for_version("0.56.2+ds-1"),
+            HyprConfigStyle::Lua
+        );
+        assert_eq!(
+            hypr_config_style_for_version("0.57.2+ds-1"),
+            HyprConfigStyle::Lua
+        );
+    }
+
+    #[test]
+    fn distro_noctalia_repo_and_hyprland_floors_cover_ubuntu_24_26_and_debian() {
+        let resolute = detect_test_profile(
+            "ns-resolute",
+            "ID=ubuntu\nVERSION_ID=\"26.04\"\nVERSION_CODENAME=resolute\nPRETTY_NAME=\"Ubuntu 26.04 LTS\"\n",
+            "/etc/apt/sources.list.d/ubuntu.sources",
+            "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: resolute\nComponents: main universe\n",
+        );
+        assert_eq!(
+            min_hyprland_version_for_distro(&resolute),
+            HYPRLAND_053_CONF_THRESHOLD
+        );
+        let resolute_repo = noctalia_apt_repo_for_distro(&resolute).expect("resolute repo");
+        assert_eq!(resolute_repo.suite, "resolute");
+        assert_eq!(
+            resolute_repo.dropin_path,
+            "/etc/apt/sources.list.d/noctalia-resolute.sources"
+        );
+        let resolute_pair = assess_hyprland_noctalia_pairing_for_distro(
+            &resolute,
+            Some("0.53.3+ds-4"),
+            Some("5.6.0-1"),
+            None,
+        );
+        assert_eq!(resolute_pair.verdict, PairingVerdict::Aligned);
+        assert!(!resolute_pair.rebuild_needed);
+
+        let stonking = detect_test_profile(
+            "ns-stonking",
+            "ID=ubuntu\nVERSION_ID=\"26.10\"\nVERSION_CODENAME=stonking\nPRETTY_NAME=\"Ubuntu 26.10\"\n",
+            "/etc/apt/sources.list.d/ubuntu.sources",
+            "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: stonking\nComponents: main universe\n",
+        );
+        assert_eq!(stonking.base, DebianBase::UbuntuStonking2610);
+        assert_eq!(
+            min_hyprland_version_for_distro(&stonking),
+            HYPRLAND_056_LUA_THRESHOLD
+        );
+        let stonking_repo = noctalia_apt_repo_for_distro(&stonking).expect("stonking repo");
+        assert_eq!(stonking_repo.suite, "stonking");
+        assert_eq!(
+            stonking_repo.dropin_path,
+            "/etc/apt/sources.list.d/noctalia-stonking.sources"
+        );
+        assert_eq!(stonking_repo.mmdebstrap_fallback_suite, "stonking");
+        assert!(stonking_repo.sources_content.contains("Suites: stonking"));
+
+        let stonking_pair = assess_hyprland_noctalia_pairing_for_distro(
+            &stonking,
+            Some("0.56.2+ds-1"),
+            Some("5.6.0-1"),
+            None,
+        );
+        assert_eq!(stonking_pair.verdict, PairingVerdict::Aligned);
+        let stonking_skew = assess_hyprland_noctalia_pairing_for_distro(
+            &stonking,
+            Some("0.55.0+ds-1"),
+            Some("5.6.0-1"),
+            None,
+        );
+        assert_eq!(stonking_skew.verdict, PairingVerdict::MinorSkewWarn);
+        assert!(stonking_skew.summary.contains("universe"));
+
+        let noble = detect_test_profile(
+            "ns-noble",
+            "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n",
+            "/etc/apt/sources.list.d/ubuntu.sources",
+            "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble\nComponents: main universe\n",
+        );
+        let noble_err = noctalia_apt_repo_for_distro(&noble).expect_err("noble has no apt repo");
+        assert!(matches!(
+            noble_err,
+            ShieldRefusal::DistroBlocked {
+                code: "noble-uses-opt-bundle",
+                ..
+            }
+        ));
+
+        for (label, ver, codename) in [
+            ("ns-jammy", "22.04", "jammy"),
+            ("ns-questing", "25.10", "questing"),
+        ] {
+            let prof = detect_test_profile(
+                label,
+                &format!(
+                    "ID=ubuntu\nVERSION_ID=\"{ver}\"\nVERSION_CODENAME={codename}\nPRETTY_NAME=\"Ubuntu {ver}\"\n"
+                ),
+                "/etc/apt/sources.list.d/ubuntu.sources",
+                &format!(
+                    "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: {codename}\nComponents: main universe\n"
+                ),
+            );
+            let err = noctalia_apt_repo_for_distro(&prof).expect_err("jammy/interim blocked");
+            match err {
+                ShieldRefusal::DistroBlocked { code, reason, .. } => {
+                    assert_eq!(code, "ubuntu-base-noctalia-unsupported");
+                    assert!(reason.contains("Upgrade to Ubuntu 24.04 LTS+, 26.04 LTS, or 26.10"));
+                }
+                other => panic!("expected DistroBlocked, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pkg_noctalia_suite_mapping_covers_supported_bases() {
+        assert_eq!(pkg_noctalia_suite_for_base(DebianBase::Sid), Some("unstable"));
+        assert_eq!(pkg_noctalia_suite_for_base(DebianBase::Trixie13), Some("trixie"));
+        assert_eq!(
+            pkg_noctalia_suite_for_base(DebianBase::UbuntuResolute2604),
+            Some("resolute")
+        );
+        assert_eq!(
+            pkg_noctalia_suite_for_base(DebianBase::UbuntuStonking2610),
+            Some("stonking")
+        );
+        assert_eq!(pkg_noctalia_suite_for_base(DebianBase::Forky14), None);
+        assert_eq!(pkg_noctalia_suite_for_base(DebianBase::Bookworm12), None);
+        assert_eq!(
+            pkg_noctalia_suite_for_base(DebianBase::UbuntuNoble2404),
+            None
+        );
+        assert_eq!(pkg_noctalia_suite_for_base(DebianBase::Unknown), None);
+    }
+
+    #[test]
+    fn parses_inrelease_packages_sha256_and_rejects_malformed() {
+        let upper_hash = "A1B2C3D4E5F60718293A4B5C6D7E8F90112233445566778899AABBCCDDEEFF00";
+        let inrelease = format!(
+            "\
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: Noctalia
+Suite: trixie
+MD5Sum:
+ d41d8cd98f00b204e9800998ecf8427e 1234 Packages
+SHA256:
+ 0000000000000000000000000000000000000000000000000000000000000000 999 Packages.gz
+ {upper_hash} 4210 Packages
+-----BEGIN PGP SIGNATURE-----
+"
+        );
+        assert_eq!(
+            parse_inrelease_packages_sha256(&inrelease),
+            Some(upper_hash.to_ascii_lowercase())
+        );
+
+        let missing_packages = "\
+SHA256:
+ 0000000000000000000000000000000000000000000000000000000000000000 999 Packages.gz
+";
+        assert_eq!(parse_inrelease_packages_sha256(missing_packages), None);
+
+        let bad_hex = "\
+SHA256:
+ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz 1234 Packages
+";
+        assert_eq!(parse_inrelease_packages_sha256(bad_hex), None);
+    }
+
+    #[test]
+    fn parses_noctalia_packages_bundle_picks_highest_and_validates_safety() {
+        let h_bin_old = "1".repeat(64);
+        let h_bin_new = "2".repeat(64);
+        let h_data = "A".repeat(64);
+        let h_fonts = "b".repeat(64);
+
+        let packages = format!(
+            "\
+Package: noctalia\r
+Version: 5.5.0-1\r
+Architecture: amd64\r
+Filename: pool/main/n/noctalia/noctalia_5.5.0-1_amd64.deb\r
+Size: 1000\r
+SHA256: {h_bin_old}\r
+Depends: noctalia-data (= 5.5.0-1), fonts-noctalia-tabler (= 5.5.0-1), quickshell-git\r
+\r
+Package: noctalia\r
+Version: 5.6.2-1\r
+Architecture: amd64\r
+Filename: pool/main/n/noctalia/noctalia_5.6.2-1_amd64.deb\r
+Size: 2048\r
+SHA256: {h_bin_new}\r
+Depends: noctalia-data (= 5.6.2-1), fonts-noctalia-tabler (= 5.6.2-1), quickshell-git (>= 0.1)\r
+Recommends: grim, slurp\r
+\r
+Package: noctalia-data\r
+Version: 5.6.2-1\r
+Architecture: all\r
+Filename: pool/main/n/noctalia/noctalia-data_5.6.2-1_all.deb\r
+Size: 4096\r
+SHA256: {h_data}\r
+\r
+Package: fonts-noctalia-tabler\r
+Version: 5.6.2-1\r
+Architecture: all\r
+Filename: pool/main/n/noctalia/fonts-noctalia-tabler_5.6.2-1_all.deb\r
+Size: 512\r
+SHA256: {h_fonts}\r
+"
+        );
+
+        let bundle = parse_noctalia_packages_bundle(&packages, "amd64", "v5.6.0")
+            .expect("valid 5.6.2 bundle");
+        assert_eq!(bundle.len(), 3);
+        assert_eq!(bundle[0].package, "noctalia");
+        assert_eq!(bundle[0].version, "5.6.2-1");
+        assert_eq!(bundle[0].size, 2048);
+        assert_eq!(
+            bundle[0].depends.as_deref(),
+            Some("noctalia-data (= 5.6.2-1), fonts-noctalia-tabler (= 5.6.2-1), quickshell-git (>= 0.1)")
+        );
+        assert_eq!(bundle[0].recommends.as_deref(), Some("grim, slurp"));
+        assert_eq!(bundle[1].package, "noctalia-data");
+        assert_eq!(bundle[1].sha256, "a".repeat(64));
+        assert_eq!(bundle[2].package, "fonts-noctalia-tabler");
+        assert_eq!(bundle[2].sha256, h_fonts);
+
+        // min_version filtering rejects 5.6.2 when requiring 5.7.0.
+        assert_eq!(
+            parse_noctalia_packages_bundle(&packages, "amd64", "5.7.0"),
+            None
+        );
+
+        // Wrong arch returns None.
+        assert_eq!(
+            parse_noctalia_packages_bundle(&packages, "arm64", "5.6.0"),
+            None
+        );
+
+        // Missing companion stanza returns None.
+        let missing_fonts = packages
+            .split("\n\r\nPackage: fonts-noctalia-tabler")
+            .next()
+            .expect("prefix");
+        assert_eq!(
+            parse_noctalia_packages_bundle(missing_fonts, "amd64", "5.6.0"),
+            None
+        );
+
+        // Unsafe Filename values (leading /, .., \) are rejected.
+        for bad_filename in [
+            "/etc/passwd",
+            "pool/../evil.deb",
+            "pool\\evil.deb",
+            "pool/bad\x07.deb",
+        ] {
+            let tampered = packages.replace(
+                "pool/main/n/noctalia/noctalia_5.6.2-1_amd64.deb",
+                bad_filename,
+            );
+            assert_eq!(
+                parse_noctalia_packages_bundle(&tampered, "amd64", "5.6.0"),
+                None,
+                "unsafe filename {bad_filename:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rewrites_merged_noctalia_depends_dropping_companion_packages() {
+        let deps = "quickshell-git (>= 0.1.0), noctalia-data (= 5.6.0-1), fonts-noctalia-tabler(=5.6.0-1), libc6 (>= 2.38), noctalia-data";
+        assert_eq!(
+            rewrite_merged_noctalia_depends(deps),
+            "quickshell-git (>= 0.1.0), libc6 (>= 2.38)"
+        );
+        assert_eq!(
+            rewrite_merged_noctalia_depends("noctalia-data (= 5.6.0-1), fonts-noctalia-tabler"),
+            ""
         );
     }
 }

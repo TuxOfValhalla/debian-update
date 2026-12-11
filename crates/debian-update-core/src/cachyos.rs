@@ -2483,6 +2483,7 @@ pub enum KernelKind {
 fn is_debian_stock_flavor(flavor: &str) -> bool {
     let f = flavor.to_ascii_lowercase();
     let f = f.strip_suffix("-unsigned").unwrap_or(&f);
+    let f = f.split_once("-hwe-").map_or(f, |(prefix, _)| prefix);
     let f = f
         .strip_prefix("rt-")
         .or_else(|| f.strip_prefix("cloud-"))
@@ -2499,6 +2500,14 @@ fn is_debian_stock_flavor(flavor: &str) -> bool {
             | "ppc64el"
             | "riscv64"
             | "s390x"
+            | "generic"
+            | "generic-64k"
+            | "generic-lpae"
+            | "lowlatency"
+            | "lowlatency-64k"
+            | "oem"
+            | "virtual"
+            | "kvm"
     )
 }
 
@@ -2805,7 +2814,7 @@ pub fn render_grub_priority_kernel_hook() -> &'static str {
          *-cachyos-eac|*-cachyos-eac-norse) echo 0 ;;\n\
          *-cachyos-rc|*-cachyos-rc-norse) echo 20 ;;\n\
          *-cachyos-*) echo 45 ;;\n\
-         *-amd64|*-arm64|*-amd64-unsigned|*-arm64-unsigned) echo 10 ;;\n\
+         *-amd64|*-arm64|*-amd64-unsigned|*-arm64-unsigned|*-generic|*-generic-64k|*-generic-lpae|*-generic-hwe-*|*-lowlatency|*-lowlatency-64k|*-lowlatency-hwe-*|*-oem|*-virtual|*-kvm|*-generic-unsigned|*-lowlatency-unsigned|*-oem-unsigned|*-virtual-unsigned|*-kvm-unsigned) echo 10 ;;\n\
          *) echo 15 ;;\n\
        esac\n\
      }\n\
@@ -4637,6 +4646,29 @@ flags\t\t: avx avx2 bmi1 bmi2 f16c fma movbe xsave lzcnt popcnt sse4_2
         assert!(hook.contains("*-cachyos-bore"));
         assert!(hook.contains("*-cachyos-rc"));
         assert!(hook.contains("*-cachyos-eac"));
+        assert!(hook.contains("*-generic|*-generic-64k"));
+
+        for rel_str in [
+            "6.8.0-51-generic",
+            "6.14.0-15-generic",
+            "6.8.0-51-generic-64k",
+            "6.8.0-51-generic-lpae",
+            "6.8.0-51-generic-hwe-24.04",
+            "6.8.0-51-lowlatency",
+            "6.8.0-51-lowlatency-64k",
+            "6.8.0-51-oem",
+            "6.8.0-51-virtual",
+            "6.8.0-51-kvm",
+            "6.8.0-51-generic-unsigned",
+        ] {
+            let rel = KernelRelease::parse(rel_str).expect("ubuntu kernel release");
+            assert_eq!(
+                classify_kernel(&rel),
+                KernelKind::DebianStock,
+                "{rel_str} must classify as stock"
+            );
+            assert_eq!(grub_kernel_priority(&rel), 10);
+        }
     }
 
     #[test]

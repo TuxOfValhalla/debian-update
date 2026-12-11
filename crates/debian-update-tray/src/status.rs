@@ -15,6 +15,9 @@ pub const DEFAULT_PATH: &str = "/var/cache/debian-update/status.json";
 /// The standard place of the running boot id.
 pub const BOOT_ID_FILE: &str = "/proc/sys/kernel/random/boot_id";
 
+/// The standard place of system uptime seconds.
+pub const UPTIME_FILE: &str = "/proc/uptime";
+
 /// Maximum status file size accepted by the tray (4 MiB).
 pub const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -128,8 +131,10 @@ fn part(view: &StatusView, name: &str) -> PartState {
     if view.schema_version < 2 && view.checks.is_empty() {
         return PartState::Fine;
     }
-    match view.checks.get(name).copied() {
-        Some(CheckState::Failed | CheckState::Unknown) => PartState::Bad,
+    match (name, view.checks.get(name).copied()) {
+        // Snap is optional; an older cached `unknown` state must not alarm the tray as failed.
+        ("snap", Some(CheckState::Unknown)) => PartState::Fine,
+        (_, Some(CheckState::Failed | CheckState::Unknown)) => PartState::Bad,
         _ => PartState::Fine,
     }
 }
@@ -196,17 +201,27 @@ impl Summary {
 
     /// Whether a reboot is pending right now.
     ///
-    /// Debian's `debian-update-check` reads `/run/reboot-required` (which lives on tmpfs and clears
-    /// across reboots) and does not emit `boot_id`. When `boot_id` is present, it must match
-    /// `current_boot_id`; when absent, `reboot_required` applies directly.
-    pub fn reboot_pending(&self, current_boot_id: &str) -> bool {
+    /// When `boot_id` is present, it must match `current_boot_id`. When `boot_id` is absent
+    /// (legacy status files), if both `last_check_ts` and `boot_started_ts` are known and
+    /// `last_check_ts` predates the current boot, the stale pre-reboot flag is ignored.
+    pub fn reboot_pending_at(&self, current_boot_id: &str, boot_started_ts: Option<f64>) -> bool {
         if !self.reboot_required {
             return false;
         }
-        if self.boot_id.is_empty() {
-            return true;
+        if !self.boot_id.is_empty() {
+            return !current_boot_id.is_empty() && self.boot_id == current_boot_id;
         }
-        !current_boot_id.is_empty() && self.boot_id == current_boot_id
+        if let (Some(check_ts), Some(boot_ts)) = (self.last_check_ts, boot_started_ts)
+            && check_ts + 2.0 < boot_ts
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Whether a reboot is pending right now without a boot-time fallback check.
+    pub fn reboot_pending(&self, current_boot_id: &str) -> bool {
+        self.reboot_pending_at(current_boot_id, None)
     }
 
     /// Whether the reboot answer is unknown right now.
@@ -265,11 +280,45 @@ pub fn read(path: &Path, trust: Trust) -> Snapshot {
     }
 }
 
+/// Reads `primary` and optional `fallback`, returning whichever readable snapshot has the newer
+/// `last_check_ts`.
+pub fn read_best(primary: &Path, primary_trust: Trust, fallback: Option<(&Path, Trust)>) -> Snapshot {
+    let primary_snap = read(primary, primary_trust);
+    let Some((fb_path, fb_trust)) = fallback else {
+        return primary_snap;
+    };
+    let fb_snap = read(fb_path, fb_trust);
+    match (primary_snap, fb_snap) {
+        (Snapshot::Data(a), Snapshot::Data(b)) => {
+            if b.last_check_ts.unwrap_or(0.0) > a.last_check_ts.unwrap_or(0.0) {
+                Snapshot::Data(b)
+            } else {
+                Snapshot::Data(a)
+            }
+        }
+        (Snapshot::Data(a), _) => Snapshot::Data(a),
+        (_, Snapshot::Data(b)) => Snapshot::Data(b),
+        (Snapshot::Missing, Snapshot::Unusable(e)) => Snapshot::Unusable(e),
+        (p, _) => p,
+    }
+}
+
 /// The boot id of the running system (empty when unreadable).
 pub fn current_boot_id(file: &Path) -> String {
     std::fs::read_to_string(file)
         .map(|s| s.trim().to_owned())
         .unwrap_or_default()
+}
+
+/// Approximate epoch timestamp when the current boot started, derived from `/proc/uptime`.
+pub fn boot_started_ts(uptime_file: &Path, now: f64) -> Option<f64> {
+    let raw = std::fs::read_to_string(uptime_file).ok()?;
+    let uptime_secs: f64 = raw.split_whitespace().next()?.parse().ok()?;
+    if uptime_secs.is_finite() && uptime_secs >= 0.0 && now > uptime_secs {
+        Some(now - uptime_secs)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -344,7 +393,7 @@ mod tests {
 
     #[test]
     fn failed_or_unknown_v2_checks_never_appear_up_to_date() {
-        for part in ["apt", "flatpak", "snap", "held"] {
+        for part in ["apt", "flatpak", "held"] {
             for state in ["failed", "unknown"] {
                 let s = summary(json!({
                     "schema_version": 2,
@@ -353,6 +402,12 @@ mod tests {
                 assert!(s.check_failed, "{part}.{state}");
             }
         }
+        let snap_failed = summary(json!({
+            "schema_version": 2,
+            "checks": { "snap": { "state": "failed" } }
+        }));
+        assert!(snap_failed.check_failed);
+
         let fine = summary(json!({
             "schema_version": 2,
             "checks": {
@@ -365,6 +420,21 @@ mod tests {
             }
         }));
         assert!(!fine.check_failed);
+    }
+
+    #[test]
+    fn optional_snap_unknown_does_not_mark_check_failed() {
+        let s = summary(json!({
+            "schema_version": 2,
+            "checks": {
+                "apt": { "state": "ok" },
+                "flatpak": { "state": "not_installed" },
+                "snap": { "state": "unknown" },
+                "held": { "state": "ok" },
+                "reboot": { "state": "ok" }
+            }
+        }));
+        assert!(!s.check_failed);
     }
 
     #[test]
@@ -448,5 +518,64 @@ mod tests {
         assert!(a.is_some());
         std::fs::write(&f, "{\"a\":1}").expect("w");
         assert_ne!(fingerprint(&f), a);
+    }
+
+    #[test]
+    fn read_best_prefers_fresher_status_file() {
+        let d = TempDir::new("du-tray-best").expect("dir");
+        let primary = d.path().join("user.json");
+        let fallback = d.path().join("system.json");
+
+        std::fs::write(&fallback, r#"{"last_check_ts": 200, "apt_updates": ["bash"]}"#)
+            .expect("w fb");
+        match read_best(&primary, Trust::Any, Some((&fallback, Trust::Any))) {
+            Snapshot::Data(s) => assert_eq!(s.apt, ["bash"]),
+            other => panic!("expected Data from fallback when primary missing, got {other:?}"),
+        }
+
+        std::fs::write(
+            &primary,
+            r#"{"last_check_ts": 100, "apt_updates": [], "reboot_required": true}"#,
+        )
+        .expect("w old primary");
+        match read_best(&primary, Trust::Any, Some((&fallback, Trust::Any))) {
+            Snapshot::Data(s) => {
+                assert_eq!(s.last_check_ts, Some(200.0));
+                assert!(!s.reboot_required);
+            }
+            other => panic!("expected newer fallback Data, got {other:?}"),
+        }
+
+        std::fs::write(&primary, r#"{"last_check_ts": 300, "apt_updates": ["curl"]}"#)
+            .expect("w newer primary");
+        match read_best(&primary, Trust::Any, Some((&fallback, Trust::Any))) {
+            Snapshot::Data(s) => {
+                assert_eq!(s.last_check_ts, Some(300.0));
+                assert_eq!(s.apt, ["curl"]);
+            }
+            other => panic!("expected newer primary Data, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reboot_pending_at_clears_preboot_flag_and_mismatched_boot_id() {
+        let d = TempDir::new("du-tray-uptime").expect("dir");
+        let uptime = d.path().join("uptime");
+        std::fs::write(&uptime, "100.5 200.0\n").expect("w uptime");
+        let boot_ts = boot_started_ts(&uptime, 1000.0);
+        assert_eq!(boot_ts, Some(899.5));
+
+        let pre_boot = summary(json!({"reboot_required": true, "last_check_ts": 800}));
+        assert!(!pre_boot.reboot_pending_at("boot-2", boot_ts));
+
+        let post_boot = summary(json!({"reboot_required": true, "last_check_ts": 910}));
+        assert!(post_boot.reboot_pending_at("boot-2", boot_ts));
+
+        let mismatched_id = summary(json!({
+            "reboot_required": true,
+            "last_check_ts": 910,
+            "boot_id": "boot-1"
+        }));
+        assert!(!mismatched_id.reboot_pending_at("boot-2", boot_ts));
     }
 }

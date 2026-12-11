@@ -2,7 +2,7 @@
 *.deb
 releases/
 target/
-target-swarm-*/
+target-*/
 status.json
 *.tmp
 __pycache__/

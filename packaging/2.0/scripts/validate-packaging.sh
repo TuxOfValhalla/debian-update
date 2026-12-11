@@ -186,10 +186,10 @@ else
             | sed -E 's/^.*>([a-z0-9-]+)<\/annotate>$/\1/'
     )
 
-    if [ "${#rs_verbs[@]}" -ne 47 ]; then
-        fail "Expected 47 HelperVerb entries in helper.rs, found ${#rs_verbs[@]}"
+    if [ "${#rs_verbs[@]}" -ne 48 ]; then
+        fail "Expected 48 HelperVerb entries in helper.rs, found ${#rs_verbs[@]}"
     else
-        pass "Found all 47 HelperVerb entries in helper.rs"
+        pass "Found all 48 HelperVerb entries in helper.rs"
     fi
 
     if [ "${#xml_action_verbs[@]}" -ne "${#rs_verbs[@]}" ] || [ "${#xml_argv1_verbs[@]}" -ne "${#rs_verbs[@]}" ]; then
@@ -203,7 +203,7 @@ else
             fi
         done
         if [ "$parity_ok" -eq 1 ]; then
-            pass "Polkit policy XML matches all 47 HelperVerbs in exact order"
+            pass "Polkit policy XML matches all 48 HelperVerbs in exact order"
         fi
     fi
 
@@ -211,8 +211,8 @@ else
     allow_any_count="$(grep -Fc '<allow_any>no</allow_any>' "$POLICY_XML")"
     allow_inactive_count="$(grep -Fc '<allow_inactive>no</allow_inactive>' "$POLICY_XML")"
     allow_active_count="$(grep -Fc '<allow_active>auth_admin_keep</allow_active>' "$POLICY_XML")"
-    if [ "$exec_path_count" -eq 47 ] && [ "$allow_any_count" -eq 47 ] && [ "$allow_inactive_count" -eq 47 ] && [ "$allow_active_count" -eq 47 ]; then
-        pass "All 47 Polkit actions enforce exec.path, allow_any=no, allow_inactive=no, allow_active=auth_admin_keep"
+    if [ "$exec_path_count" -eq 48 ] && [ "$allow_any_count" -eq 48 ] && [ "$allow_inactive_count" -eq 48 ] && [ "$allow_active_count" -eq 48 ]; then
+        pass "All 48 Polkit actions enforce exec.path, allow_any=no, allow_inactive=no, allow_active=auth_admin_keep"
     else
         fail "Polkit action defaults/exec.path count mismatch (exec=$exec_path_count any=$allow_any_count inactive=$allow_inactive_count active=$allow_active_count)"
     fi
@@ -295,6 +295,46 @@ for ms in "$POSTINST" "$PRERM" "$POSTRM"; do
     fi
     require_grep '#DEBHELPER#' "$ms" "#DEBHELPER# token present in ${ms#"${REPO_ROOT}/"}"
 done
+
+# 9b. Bundled Noctalia v5 builder script must exist, parse cleanly, and be staged in .deb
+NOCTALIA_BUILDER="${SCRIPT_DIR}/build-noctalia-deb.sh"
+BUILD_DEB_SCRIPT="${SCRIPT_DIR}/build-deb.sh"
+if [ -s "$NOCTALIA_BUILDER" ]; then
+    pass "File exists and is non-empty: ${NOCTALIA_BUILDER#"${REPO_ROOT}/"}"
+    if bash -n "$NOCTALIA_BUILDER"; then
+        pass "bash -n syntax OK: ${NOCTALIA_BUILDER#"${REPO_ROOT}/"}"
+    else
+        fail "bash -n syntax failed: ${NOCTALIA_BUILDER#"${REPO_ROOT}/"}"
+    fi
+else
+    fail "Missing or empty file: ${NOCTALIA_BUILDER#"${REPO_ROOT}/"}"
+fi
+require_grep '/usr/share/debian-update/scripts/build-noctalia-deb.sh' "$BUILD_DEB_SCRIPT" \
+    "build-deb.sh stages build-noctalia-deb.sh into /usr/share/debian-update/scripts/"
+
+NOBLE_BUILDER="${SCRIPT_DIR}/build-noble-hyprland-noctalia-opt.sh"
+if [ -s "$NOBLE_BUILDER" ]; then
+    pass "File exists and is non-empty: ${NOBLE_BUILDER#"${REPO_ROOT}/"}"
+    if bash -n "$NOBLE_BUILDER"; then
+        pass "bash -n syntax OK: ${NOBLE_BUILDER#"${REPO_ROOT}/"}"
+    else
+        fail "bash -n syntax failed: ${NOBLE_BUILDER#"${REPO_ROOT}/"}"
+    fi
+else
+    fail "Missing or empty file: ${NOBLE_BUILDER#"${REPO_ROOT}/"}"
+fi
+require_grep '/usr/share/debian-update/scripts/build-noble-hyprland-noctalia-opt.sh' "$BUILD_DEB_SCRIPT" \
+    "build-deb.sh stages build-noble-hyprland-noctalia-opt.sh into /usr/share/debian-update/scripts/"
+
+# 9c. Bundled Norse-Cursor-Type-1 cursor theme must exist and be staged in .deb
+CURSOR_MANIFEST="${REPO_ROOT}/assets/cursors/Norse-Cursor-Type-1/manifest.hl"
+if [ -s "$CURSOR_MANIFEST" ]; then
+    pass "File exists and is non-empty: ${CURSOR_MANIFEST#"${REPO_ROOT}/"}"
+else
+    fail "Missing or empty file: ${CURSOR_MANIFEST#"${REPO_ROOT}/"}"
+fi
+require_grep '/usr/share/icons/Norse-Cursor-Type-1' "$BUILD_DEB_SCRIPT" \
+    "build-deb.sh stages Norse-Cursor-Type-1 into /usr/share/icons/"
 
 # 10. Zero YaST branding anywhere in packaging/2.0/
 if grep -Riq 'yast' "$PKG_DIR" --exclude='validate-packaging.sh'; then

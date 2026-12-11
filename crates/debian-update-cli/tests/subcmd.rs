@@ -1910,6 +1910,45 @@ fn eac_fixture_covers_ready_and_blocked_states() {
     );
     write("/boot/efi/EFI/Microsoft/Boot/bootmgfw.efi", b"MZ-windows");
 
+    // Non-systemd without adapter staged now yields `needs_setup` (with community warning + adapter step)
+    // rather than hard `blocked`.
+    for json in [false, true] {
+        let mut buf = Vec::new();
+        let code =
+            run_diagnostic_with_home(&Command::Eac { json }, &root, &runner, None, None, &mut buf);
+        assert_eq!(code, 1, "needs_setup EAC host should exit 1 (json={json})");
+        let text = String::from_utf8(buf).expect("utf-8");
+        if json {
+            let val = parse_json(&text).expect("valid JSON");
+            assert_eq!(
+                val.get("verdict").and_then(JVal::as_str),
+                Some("needs_setup")
+            );
+            assert_eq!(
+                val.get("readiness")
+                    .and_then(|h| h.get("init_runtime"))
+                    .and_then(JVal::as_str),
+                Some("non_systemd_needs_adapter")
+            );
+            assert_eq!(
+                val.get("recovery_risks")
+                    .and_then(|r| r.get("windows_bitlocker_risk"))
+                    .and_then(JVal::as_bool),
+                Some(true)
+            );
+        } else {
+            assert!(text.contains("Verdict: needs_setup"), "{text}");
+            assert!(text.contains("stage-nonsystemd-eac-adapter"), "{text}");
+            assert!(text.contains("LUKS TPM2 recovery warning"), "{text}");
+            assert!(
+                text.contains("Windows BitLocker recovery warning"),
+                "{text}"
+            );
+        }
+    }
+
+    // Legacy BIOS (removing /sys/firmware/efi) still hard-blocks EAC.
+    std::fs::remove_dir_all(root.path("/sys/firmware/efi")).expect("rm efi");
     for json in [false, true] {
         let mut buf = Vec::new();
         let code =
@@ -1919,19 +1958,8 @@ fn eac_fixture_covers_ready_and_blocked_states() {
         if json {
             let val = parse_json(&text).expect("valid JSON");
             assert_eq!(val.get("verdict").and_then(JVal::as_str), Some("blocked"));
-            assert_eq!(
-                val.get("recovery_risks")
-                    .and_then(|r| r.get("windows_bitlocker_risk"))
-                    .and_then(JVal::as_bool),
-                Some(true)
-            );
         } else {
             assert!(text.contains("Verdict: blocked"), "{text}");
-            assert!(text.contains("LUKS TPM2 recovery warning"), "{text}");
-            assert!(
-                text.contains("Windows BitLocker recovery warning"),
-                "{text}"
-            );
         }
     }
 }

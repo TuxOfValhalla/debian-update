@@ -170,6 +170,8 @@ impl Wake {
 pub struct Ctx<'a> {
     /// The running boot id (empty when unreadable).
     pub boot_now: &'a str,
+    /// Approximate epoch timestamp when the current boot started.
+    pub boot_started_ts: Option<f64>,
     /// "Verified up to date and nothing to do" becomes SNI `Passive`.
     pub passive_when_ok: bool,
     /// Now, seconds since the epoch.
@@ -262,7 +264,7 @@ fn judge_data(s: &Summary, ctx: &Ctx<'_>, base: Verdict) -> Verdict {
         flatpak: s.flatpak.len(),
         snap: s.snap.len(),
         held_back,
-        reboot: s.reboot_pending(ctx.boot_now),
+        reboot: s.reboot_pending_at(ctx.boot_now, ctx.boot_started_ts),
         reboot_unknown: s.reboot_unknown_now(ctx.boot_now),
         dpkg_interrupted: s.dpkg_interrupted,
         dpkg_locked: s.dpkg_locked,
@@ -1124,6 +1126,7 @@ mod tests {
             s,
             &Ctx {
                 boot_now: boot,
+                boot_started_ts: None,
                 passive_when_ok: passive,
                 now: NOW,
                 settling: false,
@@ -1207,6 +1210,7 @@ mod tests {
             &old,
             &Ctx {
                 boot_now: "b",
+                boot_started_ts: None,
                 passive_when_ok: true,
                 now: NOW,
                 settling: true,
@@ -1553,5 +1557,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn preboot_reboot_flag_without_boot_id_clears_when_up_to_date() {
+        let stale_reboot = raw(json!({
+            "schema_version": 2,
+            "apt_updates": [],
+            "reboot_required": true,
+            "last_check_ts": NOW - 600.0
+        }));
+        let v = judge(
+            &stale_reboot,
+            &Ctx {
+                boot_now: "current-boot",
+                boot_started_ts: Some(NOW - 120.0),
+                passive_when_ok: false,
+                now: NOW,
+                settling: false,
+            },
+        );
+        assert!(!v.reboot);
+        assert_eq!(v.kind, Kind::Ok);
+        assert_eq!(v.headline, Headline::UpToDate);
     }
 }

@@ -25,6 +25,7 @@ debian-update-core = { workspace = true, features = ["desktop"] }
 debian-update-i18n.workspace = true
 ksni.workspace = true
 png.workspace = true
+resvg = { version = "=0.45.1", default-features = false }
 zbus.workspace = true
 futures-core.workspace = true
 serde_json.workspace = true

@@ -9,6 +9,7 @@
 //! * [`validate_multilib_package_name`]: enforces the strict `:i386` allowlist and safe Debian
 //!   package name characters before any privileged helper request is accepted.
 
+use crate::distro::{self, DistroProfile};
 use crate::dpkg::Package;
 use crate::sysroot::SysRoot;
 use std::collections::BTreeSet;
@@ -50,10 +51,11 @@ const AMD_OR_INTEL_MULTILIB_PACKAGES: &[&str] =
 /// Optional official Debian `:i386` packages for gaming overlays and 32-bit ALSA/PipeWire audio.
 const GAMING_EXTRA_MULTILIB_PACKAGES: &[&str] = &["mangohud:i386", "libasound2-plugins:i386"];
 
-/// Exhaustive allowlist of official Debian `:i386` packages accepted by `setup-multilib`.
+/// Exhaustive allowlist of official Debian and CachyOS `:i386` packages accepted by
+/// `setup-multilib` (alongside branch-matched Ubuntu `libnvidia-gl-<branch>:i386` packages).
 ///
 /// Includes core base libraries, AMD/Intel Mesa drivers, optional gaming extras, and coherent
-/// official Debian NVIDIA 32-bit userspace libraries (matching [`crate::nvidia`]).
+/// official Debian/CachyOS NVIDIA 32-bit userspace libraries (matching [`crate::nvidia`]).
 pub const ALLOWED_MULTILIB_PACKAGES: &[&str] = &[
     "libc6:i386",
     "libstdc++6:i386",
@@ -69,6 +71,7 @@ pub const ALLOWED_MULTILIB_PACKAGES: &[&str] = &[
     "nvidia-driver-libs:i386",
     "libglx-nvidia0:i386",
     "libnvidia-glcore:i386",
+    "cachyos-nvidia-libs-norse:i386",
 ];
 
 /// GPU class used to tailor safe 32-bit (`i386`) package recommendations.
@@ -143,12 +146,13 @@ pub fn recommended_multilib_packages(
     pkgs
 }
 
-/// Validates that `pkg` is a strictly allowlisted official Debian `:i386` multilib package name.
+/// Validates that `pkg` is a strictly allowlisted official Debian, Ubuntu `libnvidia-gl-*`, or
+/// CachyOS `:i386` multilib package name.
 ///
 /// Enforces:
 /// * Exact `:i386` architecture suffix.
 /// * Safe Debian base package characters (`[a-z0-9][a-z0-9+.-]+`, never starting with `'-'`).
-/// * Exact membership in [`ALLOWED_MULTILIB_PACKAGES`].
+/// * Exact membership in [`ALLOWED_MULTILIB_PACKAGES`] or branch-matched `libnvidia-gl-<branch>:i386`.
 #[must_use]
 pub fn validate_multilib_package_name(pkg: &str) -> bool {
     let Some(base) = pkg.strip_suffix(":i386") else {
@@ -166,7 +170,111 @@ pub fn validate_multilib_package_name(pkg: &str) -> bool {
     if !first_ok || !rest_ok {
         return false;
     }
-    ALLOWED_MULTILIB_PACKAGES.contains(&pkg)
+    ALLOWED_MULTILIB_PACKAGES.contains(&pkg) || is_ubuntu_nvidia_gl_i386_base(base)
+}
+
+fn is_ubuntu_nvidia_gl_i386_base(base: &str) -> bool {
+    let Some(rest) = base.strip_prefix("libnvidia-gl-") else {
+        return false;
+    };
+    let digits = rest.strip_suffix("-server").unwrap_or(rest);
+    digits.len() >= 3 && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn extract_ubuntu_driver_branch(pkg_name: &str) -> Option<String> {
+    for prefix in ["nvidia-driver-", "nvidia-headless-"] {
+        if let Some(rest) = pkg_name.strip_prefix(prefix) {
+            let trimmed = rest.strip_suffix("-open").unwrap_or(rest);
+            let candidate = format!("libnvidia-gl-{trimmed}");
+            if is_ubuntu_nvidia_gl_i386_base(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn ubuntu_gl_branch_key(pkg: &str) -> (u32, bool, &str) {
+    let base = pkg.strip_suffix(":i386").unwrap_or(pkg);
+    let rest = base.strip_prefix("libnvidia-gl-").unwrap_or("");
+    let is_server = rest.ends_with("-server");
+    let digits = rest.strip_suffix("-server").unwrap_or(rest);
+    let branch = digits.parse::<u32>().unwrap_or(0);
+    (branch, !is_server, pkg)
+}
+
+/// Resolves the matching 32-bit (`:i386`) NVIDIA userspace package for the installed 64-bit
+/// NVIDIA driver stack on `root` (`cachyos-nvidia-libs-norse:i386`, Ubuntu
+/// `libnvidia-gl-<branch>:i386`, or Debian `nvidia-driver-libs:i386`).
+#[must_use]
+pub fn recommended_nvidia_i386_package(root: &SysRoot, installed: &[Package]) -> Option<String> {
+    let has_pkg = |name: &str| installed.iter().any(|p| p.is_installed() && p.name == name);
+
+    if has_pkg("cachyos-nvidia-userspace-norse") {
+        return Some("cachyos-nvidia-libs-norse:i386".to_owned());
+    }
+
+    let mut ubuntu_gl_matches: BTreeSet<String> = BTreeSet::new();
+    for pkg in installed
+        .iter()
+        .filter(|p| p.is_installed() && p.arch == "amd64")
+    {
+        if is_ubuntu_nvidia_gl_i386_base(&pkg.name) {
+            ubuntu_gl_matches.insert(format!("{}:i386", pkg.name));
+        }
+    }
+    if let Some(best) = ubuntu_gl_matches
+        .into_iter()
+        .max_by(|a, b| ubuntu_gl_branch_key(a).cmp(&ubuntu_gl_branch_key(b)))
+    {
+        return Some(best);
+    }
+
+    let is_ubuntu_family =
+        distro::has_os_identity(root) && DistroProfile::detect(root).kind.is_ubuntu_family();
+    if is_ubuntu_family {
+        let mut branch_matches: BTreeSet<String> = BTreeSet::new();
+        for pkg in installed.iter().filter(|p| p.is_installed()) {
+            if let Some(lib_base) = extract_ubuntu_driver_branch(&pkg.name) {
+                branch_matches.insert(format!("{lib_base}:i386"));
+            }
+        }
+        return branch_matches
+            .into_iter()
+            .max_by(|a, b| ubuntu_gl_branch_key(a).cmp(&ubuntu_gl_branch_key(b)));
+    }
+
+    if ["nvidia-driver", "nvidia-driver-libs", "nvidia-open", "nvidia-kernel-dkms"]
+        .into_iter()
+        .any(has_pkg)
+    {
+        return Some("nvidia-driver-libs:i386".to_owned());
+    }
+
+    None
+}
+
+/// Host-aware variant of [`recommended_multilib_packages`] that also resolves the matching
+/// 32-bit NVIDIA runtime package (`cachyos-nvidia-libs-norse:i386`, Ubuntu `libnvidia-gl-*:i386`,
+/// or Debian `nvidia-driver-libs:i386`) when `gpu_kind` is [`GpuMultilibKind::Nvidia`].
+#[must_use]
+pub fn recommended_multilib_packages_for_host(
+    root: &SysRoot,
+    installed: &[Package],
+    gpu_kind: GpuMultilibKind,
+    include_gaming_extras: bool,
+) -> Vec<String> {
+    let mut pkgs: Vec<String> = recommended_multilib_packages(gpu_kind, include_gaming_extras)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if gpu_kind == GpuMultilibKind::Nvidia
+        && let Some(nv_pkg) = recommended_nvidia_i386_package(root, installed)
+        && !pkgs.contains(&nv_pkg)
+    {
+        pkgs.push(nv_pkg);
+    }
+    pkgs
 }
 
 /// Passively inspects 32-bit (`i386`) multiarch readiness under `root` without spawning any
@@ -181,11 +289,20 @@ pub fn inspect_multilib(
     let (i386_enabled, foreign_arches) = read_dpkg_arches(root);
     let has_i386_apt_lists = detect_i386_apt_lists(root);
 
-    let recommended_packages: Vec<String> =
+    let nv_i386 = (gpu_kind == GpuMultilibKind::Nvidia)
+        .then(|| recommended_nvidia_i386_package(root, installed))
+        .flatten();
+
+    let mut recommended_packages: Vec<String> =
         recommended_multilib_packages(gpu_kind, include_gaming_extras)
             .into_iter()
             .map(str::to_owned)
             .collect();
+    if let Some(ref nv_pkg) = nv_i386
+        && !recommended_packages.contains(nv_pkg)
+    {
+        recommended_packages.push(nv_pkg.clone());
+    }
 
     let installed_set: BTreeSet<String> = installed
         .iter()
@@ -196,7 +313,18 @@ pub fn inspect_multilib(
 
     let missing_i386: Vec<String> = recommended_packages
         .iter()
-        .filter(|pkg| !installed_set.contains(*pkg))
+        .filter(|pkg| {
+            if installed_set.contains(*pkg) {
+                return false;
+            }
+            if pkg.as_str() == "nvidia-driver-libs:i386"
+                && installed_set.contains("libglx-nvidia0:i386")
+                && installed_set.contains("libnvidia-glcore:i386")
+            {
+                return false;
+            }
+            true
+        })
         .cloned()
         .collect();
 
@@ -236,11 +364,23 @@ pub fn inspect_multilib(
     }
 
     match gpu_kind {
-        GpuMultilibKind::Nvidia => {
-            notes.push(
-                "NVIDIA GPU detected: ensure 32-bit libnvidia-gl / nvidia-driver-libs:i386 packages match the exact installed 64-bit NVIDIA driver version to preserve single-version coherence (see nvidia.rs).".to_owned(),
-            );
-        }
+        GpuMultilibKind::Nvidia => match nv_i386.as_deref() {
+            Some("cachyos-nvidia-libs-norse:i386") => {
+                notes.push(
+                    "NVIDIA GPU detected (CachyOS stack): ensure 32-bit cachyos-nvidia-libs-norse:i386 / libnvidia-gl packages match the exact installed 64-bit NVIDIA driver version to preserve single-version coherence (see nvidia.rs).".to_owned(),
+                );
+            }
+            Some(pkg) if pkg.starts_with("libnvidia-gl-") => {
+                notes.push(format!(
+                    "NVIDIA GPU detected (Ubuntu driver stack): ensure 32-bit {pkg} matches the exact installed 64-bit libnvidia-gl branch to preserve single-version coherence (see nvidia.rs)."
+                ));
+            }
+            _ => {
+                notes.push(
+                    "NVIDIA GPU detected: ensure 32-bit libnvidia-gl / nvidia-driver-libs:i386 packages match the exact installed 64-bit NVIDIA driver version to preserve single-version coherence (see nvidia.rs).".to_owned(),
+                );
+            }
+        },
         GpuMultilibKind::AmdOrIntel => {
             notes.push(
                 "AMD/Intel GPU detected: official Debian Mesa 32-bit drivers (libgl1-mesa-dri:i386, mesa-vulkan-drivers:i386) are included.".to_owned(),
@@ -525,6 +665,114 @@ mod tests {
         assert_eq!(
             rep_empty_idx.state,
             MultilibState::ArchEnabledNeedsIndexUpdate
+        );
+    }
+
+    #[test]
+    fn ubuntu_libnvidia_gl_and_cachyos_nvidia_libs_i386_parity() {
+        assert!(validate_multilib_package_name("cachyos-nvidia-libs-norse:i386"));
+        assert!(validate_multilib_package_name("libnvidia-gl-580:i386"));
+        assert!(validate_multilib_package_name("libnvidia-gl-550-server:i386"));
+        assert!(!validate_multilib_package_name("libnvidia-gl-:i386"));
+        assert!(!validate_multilib_package_name("libnvidia-gl-evil:i386"));
+        assert!(!validate_multilib_package_name("libnvidia-gl-580"));
+
+        let tmp = TempDir::new("multilib-nvidia-parity").expect("tmp");
+        let root = SysRoot::at(tmp.path());
+        fs::create_dir_all(root.path("/var/lib/dpkg")).expect("mkdir dpkg");
+        fs::write(root.path(DPKG_ARCH_FILE), "amd64\ni386\n").expect("write arch");
+        fs::create_dir_all(root.path(APT_LISTS_DIR)).expect("mkdir lists");
+        fs::write(
+            root.path(APT_LISTS_DIR)
+                .join("archive.ubuntu.com_ubuntu_dists_noble_restricted_binary-i386_Packages"),
+            "Package: libnvidia-gl-580\n",
+        )
+        .expect("write list");
+        fs::create_dir_all(root.path("/etc")).expect("mkdir etc");
+        fs::write(
+            root.path("/etc/os-release"),
+            "ID=ubuntu\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble\n",
+        )
+        .expect("write os-release");
+
+        // 1. Ubuntu host with libnvidia-gl-580 (amd64) recommends libnvidia-gl-580:i386
+        let mut ubuntu_installed: Vec<Package> = CORE_MULTILIB_PACKAGES
+            .iter()
+            .map(|p| i386_pkg(p.strip_suffix(":i386").expect(":i386"), "ii "))
+            .collect();
+        ubuntu_installed.push(amd64_pkg("libnvidia-gl-580"));
+        let rep_ubuntu_missing =
+            inspect_multilib(&root, &ubuntu_installed, GpuMultilibKind::Nvidia, false);
+        assert!(
+            rep_ubuntu_missing
+                .recommended_packages
+                .contains(&"libnvidia-gl-580:i386".to_owned())
+        );
+        assert_eq!(
+            rep_ubuntu_missing.missing_i386,
+            vec!["libnvidia-gl-580:i386".to_owned()]
+        );
+        assert_eq!(rep_ubuntu_missing.state, MultilibState::ArchEnabledMissingLibs);
+
+        ubuntu_installed.push(i386_pkg("libnvidia-gl-580", "ii "));
+        let rep_ubuntu_ready =
+            inspect_multilib(&root, &ubuntu_installed, GpuMultilibKind::Nvidia, false);
+        assert_eq!(rep_ubuntu_ready.state, MultilibState::Ready);
+
+        // 2. CachyOS stack recommends cachyos-nvidia-libs-norse:i386
+        let mut cachy_installed: Vec<Package> = CORE_MULTILIB_PACKAGES
+            .iter()
+            .map(|p| i386_pkg(p.strip_suffix(":i386").expect(":i386"), "ii "))
+            .collect();
+        cachy_installed.push(amd64_pkg("cachyos-nvidia-userspace-norse"));
+        let rep_cachy = inspect_multilib(&root, &cachy_installed, GpuMultilibKind::Nvidia, false);
+        assert!(
+            rep_cachy
+                .recommended_packages
+                .contains(&"cachyos-nvidia-libs-norse:i386".to_owned())
+        );
+        assert_eq!(
+            rep_cachy.missing_i386,
+            vec!["cachyos-nvidia-libs-norse:i386".to_owned()]
+        );
+
+        // 3. Debian host with nvidia-driver recommends nvidia-driver-libs:i386
+        fs::write(root.path("/etc/os-release"), "ID=debian\nVERSION_CODENAME=trixie\n")
+            .expect("write debian os-release");
+        let mut deb_installed: Vec<Package> = CORE_MULTILIB_PACKAGES
+            .iter()
+            .map(|p| i386_pkg(p.strip_suffix(":i386").expect(":i386"), "ii "))
+            .collect();
+        deb_installed.push(amd64_pkg("nvidia-driver"));
+        let rep_deb = inspect_multilib(&root, &deb_installed, GpuMultilibKind::Nvidia, false);
+        assert!(
+            rep_deb
+                .recommended_packages
+                .contains(&"nvidia-driver-libs:i386".to_owned())
+        );
+        assert_eq!(
+            rep_deb.missing_i386,
+            vec!["nvidia-driver-libs:i386".to_owned()]
+        );
+
+        // 4. Ubuntu host with multiple branches selects highest branch (620 over 610, 1000 over 620)
+        fs::write(
+            root.path("/etc/os-release"),
+            "ID=ubuntu\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble\n",
+        )
+        .expect("write ubuntu os-release");
+        let multi_gl = vec![amd64_pkg("libnvidia-gl-610"), amd64_pkg("libnvidia-gl-620")];
+        assert_eq!(
+            recommended_nvidia_i386_package(&root, &multi_gl).as_deref(),
+            Some("libnvidia-gl-620:i386")
+        );
+        let multi_meta = vec![
+            amd64_pkg("nvidia-driver-610-open"),
+            amd64_pkg("nvidia-driver-620-open"),
+        ];
+        assert_eq!(
+            recommended_nvidia_i386_package(&root, &multi_meta).as_deref(),
+            Some("libnvidia-gl-620:i386")
         );
     }
 }
